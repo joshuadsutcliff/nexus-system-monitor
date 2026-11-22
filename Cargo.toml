@@ -9,6 +9,7 @@ members = [
     "crates/nexus-automation",
     "crates/nexus-ui",
     "crates/nexus-cli",
+    "crates/nexus-update",
 ]
 
 [workspace.package]
