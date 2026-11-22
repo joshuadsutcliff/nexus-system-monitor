@@ -311,6 +311,37 @@ jobs:
             xcrun stapler staple "$DMG"
           done
 
+      # The portable tar.gz (the in-app updater payload) is built before
+      # notarization, so it holds an un-stapled app. Rebuild it from the
+      # notarized DMG: extract the .app, submit it as its own zip so it has
+      # its own ticket, staple the .app, then overwrite the same tar.gz name.
+      - name: Rebuild portable tar.gz from notarized, stapled app
+        if: env.MACOS_CERT_P12_BASE64 != '' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != ''
+        run: |
+          set -euo pipefail
+          V="${{ steps.ver.outputs.VERSION }}"
+          APP="Nexus System Monitor.app"
+          for LABEL in MacOS MacOS-Intel; do
+            DMG="dist/out/NexusMonitor-${LABEL}-${V}.dmg"
+            TARBALL="dist/out/NexusMonitor-${LABEL}-Portable-${V}.tar.gz"
+            WORK="$(mktemp -d)"
+            MNT="$WORK/mnt"
+            mkdir -p "$MNT" "$WORK/app"
+            hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+            ditto "$MNT/$APP" "$WORK/app/$APP"
+            hdiutil detach "$MNT"
+            ditto -c -k --keepParent "$WORK/app/$APP" "$WORK/app.zip"
+            xcrun notarytool submit "$WORK/app.zip" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            xcrun stapler staple "$WORK/app/$APP"
+            rm -f "$TARBALL"
+            COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$WORK/app" "$APP"
+            rm -rf "$WORK"
+          done
+
       - name: Clean up signing keychain
         if: always() && env.MACOS_CERT_P12_BASE64 != ''
         run: |
