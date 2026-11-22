@@ -2416,6 +2416,7 @@ dependencies = [
  "nexus-collectors-macos",
  "nexus-core",
  "nexus-disk",
+ "nexus-update",
  "parking_lot",
  "png",
  "serde",

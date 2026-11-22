@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod prefs;
 pub mod shaders;
 pub mod theme;
+pub mod update_ui;
 pub mod views;
 
 use nexus_automation::GamingModeVisualThrottle;

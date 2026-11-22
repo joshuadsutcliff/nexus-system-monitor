@@ -12,6 +12,7 @@ unsafe_code = "forbid"
 nexus-core.workspace = true
 nexus-collectors-macos.workspace = true
 nexus-disk.workspace = true
+nexus-update = { path = "../nexus-update" }
 nexus-automation.workspace = true
 thiserror.workspace = true
 serde.workspace = true
