@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nexus_update::apply::{HandOffPlan, HelperArgs, parse_helper_args};
+#[cfg(unix)]
+use nexus_update::apply::HandOffPlan;
+use nexus_update::apply::{HelperArgs, parse_helper_args};
 use nexus_update::install::{InstallKind, current_asset_key, detect_current};
 use nexus_update::state::{UpdateState, should_auto_check};
 use nexus_update::version::{Decision, decide};
