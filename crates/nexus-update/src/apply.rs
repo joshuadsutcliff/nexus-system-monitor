@@ -354,10 +354,23 @@ mod windows_impl {
     /// Helper-mode entry point (binary calls this on `--update-helper`).
     pub fn run_helper(args: &HelperArgs) -> Result<(), UpdateError> {
         wait_pid(args.wait_pid);
-        let bytes = std::fs::read(&args.installer)?;
+        // Hold the installer open with read-only sharing from verify until the
+        // installer exits: other processes cannot write, delete or rename it, so
+        // the verified bytes are the bytes that run. The handle must stay alive.
+        const FILE_SHARE_READ: u32 = 0x1;
+        let installer_handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&args.installer)?
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut &installer_handle, &mut bytes)?;
         let sig = std::fs::read_to_string(&args.minisig)?;
         crate::feed::verify_bytes(&bytes, &sig, crate::PUBLIC_KEY)?;
         drop(bytes);
+        let _keep_open = &installer_handle;
         if args.portable {
             let dir = args
                 .relaunch
