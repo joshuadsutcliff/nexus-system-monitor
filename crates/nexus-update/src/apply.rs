@@ -388,6 +388,7 @@ mod windows_impl {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn plan(kind: InstallKind, target: &str) -> HandOffPlan {
         HandOffPlan {
             wait_pid: 4242,
@@ -399,6 +400,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn mac_script_has_wait_and_quotes() {
         let p = plan(
@@ -420,6 +422,7 @@ mod tests {
         assert!(s.contains("restore"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn appimage_and_portable_scripts() {
         let s = unix_handoff_script(&plan(
@@ -436,6 +439,7 @@ mod tests {
         assert!(unix_handoff_script(&plan(InstallKind::LinuxManaged, "/usr/bin/x")).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn script_parses_with_sh() {
         let s = unix_handoff_script(&plan(InstallKind::LinuxPortable, "/opt/nexus")).unwrap();
