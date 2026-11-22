@@ -481,6 +481,8 @@ jobs:
     name: Publish GitHub Release
     needs: [build-windows, build-macos, build-linux-x64, build-linux-arm64]
     runs-on: ubuntu-latest
+    env:
+      UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -503,8 +505,6 @@ jobs:
 
       - name: Build and sign update feed
         if: env.UPDATE_SIGNING_KEY != ''
-        env:
-          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           TAG_NAME="${GITHUB_REF_NAME}"
