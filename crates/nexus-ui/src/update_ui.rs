@@ -300,10 +300,15 @@ impl UpdateController {
         }
         let phase = self.phase.clone();
         let mut action = DialogAction::None;
-        egui::Modal::new(egui::Id::unique("nexus_update_modal")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            action = draw_dialog(ui, &phase, self.install_error.as_deref());
-        });
+        let style = ctx.global_style();
+        let opaque = style.visuals.window_fill().to_opaque();
+        let frame = egui::Frame::window(&style).fill(opaque);
+        egui::Modal::new(egui::Id::unique("nexus_update_modal"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                action = draw_dialog(ui, &phase, self.install_error.as_deref());
+            });
         match action {
             DialogAction::None => {}
             DialogAction::Close => self.dialog_open = false,

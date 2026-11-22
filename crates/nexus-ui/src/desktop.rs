@@ -8334,7 +8334,10 @@ impl ApplicationHandler<UserEvent> for GuiApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Nexus System Monitor (v0.8.3)")
+            .with_title(format!(
+                "Nexus System Monitor (v{})",
+                env!("CARGO_PKG_VERSION")
+            ))
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_window_icon(load_winit_window_icon());
         let window = Arc::new(
