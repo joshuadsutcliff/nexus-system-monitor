@@ -501,6 +501,38 @@ jobs:
             exit 1
           fi
 
+      - name: Build and sign update feed
+        if: env.UPDATE_SIGNING_KEY != ''
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "${TAG_NAME}" != v* ]]; then
+            TAG_NAME="v${{ github.event.inputs.version || '0.8.3' }}"
+          fi
+          VERSION="${TAG_NAME#v}"
+          if [[ -f "CHANGELOG.md" ]] && awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md | grep -q '[^[:space:]]'; then
+            awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md > "${RUNNER_TEMP}/feed-notes.md"
+          else
+            echo "See the release page." > "${RUNNER_TEMP}/feed-notes.md"
+          fi
+          KEY_FILE="${RUNNER_TEMP}/update-signing.key"
+          (umask 077; printf '%s\n' "${UPDATE_SIGNING_KEY}" > "${KEY_FILE}")
+          mkdir -p feed-out
+          cargo run -p update-feed --release -- \
+            --assets-dir release-assets \
+            --version "${VERSION}" \
+            --notes-file "${RUNNER_TEMP}/feed-notes.md" \
+            --base-url "https://github.com/joshuadsutcliff/nexus-system-monitor/releases/download/${TAG_NAME}" \
+            --secret-key-file "${KEY_FILE}" \
+            --out-dir feed-out
+          cp feed-out/* release-assets/
+
+      - name: Remove update signing key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/update-signing.key"
+
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
