@@ -1,3 +1,4 @@
+use crate::table_header::ShowFilter;
 use compact_str::CompactString;
 use nexus_core::{
     HostPlatform, MetricReading, ProcessKey, ProcessSnapshot, SystemSnapshot, constants,
@@ -208,6 +209,10 @@ pub enum ProcessSortColumn {
     Group,
     Pid,
     Token,
+    Ppid,
+    Resident,
+    DiskRead,
+    DiskWrite,
 }
 
 impl ProcessSortColumn {
@@ -220,13 +225,25 @@ impl ProcessSortColumn {
             "group" => Some(Self::Group),
             "pid" => Some(Self::Pid),
             "token" => Some(Self::Token),
+            "ppid" => Some(Self::Ppid),
+            "resident" => Some(Self::Resident),
+            "disk_read" => Some(Self::DiskRead),
+            "disk_write" => Some(Self::DiskWrite),
             _ => None,
         }
     }
 
     pub const fn default_descending(self) -> bool {
         match self {
-            Self::Cpu | Self::Memory | Self::Impact | Self::Pid | Self::Token => true,
+            Self::Cpu
+            | Self::Memory
+            | Self::Impact
+            | Self::Pid
+            | Self::Token
+            | Self::Ppid
+            | Self::Resident
+            | Self::DiskRead
+            | Self::DiskWrite => true,
             Self::Name | Self::Group => false,
         }
     }
@@ -270,6 +287,7 @@ struct ProcessTableCacheKey {
     grouping_mode: Option<ProcessGroupingMode>,
     search_query: String,
     show_exited: bool,
+    show_filter: ShowFilter,
     highlight_updates: bool,
 }
 
@@ -284,6 +302,9 @@ pub struct ProcessTableState {
     pub sort_column: ProcessSortColumn,
     #[serde(default = "default_sort_descending")]
     pub sort_descending: bool,
+    /// Show filter (step 7a). Persisted in preferences, not in this struct's own save.
+    #[serde(default)]
+    pub show_filter: ShowFilter,
     pub selected_key: Option<ProcessKey>,
     /// Multi-row selection for the table toolbar and context menu (not persisted).
     #[serde(skip)]
@@ -307,6 +328,7 @@ impl ProcessTableState {
             search_query: String::new(),
             sort_column: ProcessSortColumn::Memory,
             sort_descending: true,
+            show_filter: ShowFilter::All,
             selected_key: None,
             selection: crate::selection::SelectionSet::default(),
             inspector_open: false,
@@ -328,6 +350,13 @@ impl ProcessTableState {
             self.sort_column = column;
             self.sort_descending = column.default_descending();
         }
+        self.cached_key = None;
+    }
+
+    /// Sets an explicit sort column and direction (header menu).
+    pub fn set_sort(&mut self, column: ProcessSortColumn, descending: bool) {
+        self.sort_column = column;
+        self.sort_descending = descending;
         self.cached_key = None;
     }
 
@@ -353,6 +382,7 @@ impl ProcessTableState {
             grouping_mode: self.grouping_mode,
             search_query: self.search_query.clone(),
             show_exited: self.show_exited,
+            show_filter: self.show_filter,
             highlight_updates: self.highlight_updates,
         };
         if self.cached_key.as_ref() == Some(&cache_key) {
@@ -374,6 +404,19 @@ impl ProcessTableState {
                 query_lower.is_empty()
                     || p.name.to_ascii_lowercase().contains(&query_lower)
                     || p.key.pid.to_string().contains(&query_lower)
+            })
+            .filter(|p| {
+                let mem_mib = match p.phys_footprint_bytes.reading {
+                    MetricReading::Measured { value, .. } if value.is_finite() => {
+                        value / (1024.0 * 1024.0)
+                    }
+                    _ => 0.0,
+                };
+                let cpu = match p.cpu_percent.reading {
+                    MetricReading::Measured { value, .. } if value.is_finite() => value,
+                    _ => 0.0,
+                };
+                self.show_filter.matches(cpu, mem_mib)
             })
             .cloned()
             .collect();
@@ -438,6 +481,16 @@ impl ProcessTableState {
                 }
                 ProcessSortColumn::Pid => a.key.pid.cmp(&b.key.pid),
                 ProcessSortColumn::Token => a.key.creation_token_us.cmp(&b.key.creation_token_us),
+                ProcessSortColumn::Ppid => a.ppid.cmp(&b.ppid),
+                ProcessSortColumn::Resident => metric_f64(&a.resident_bytes)
+                    .partial_cmp(&metric_f64(&b.resident_bytes))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                ProcessSortColumn::DiskRead => metric_f64(&a.disk_read_bytes)
+                    .partial_cmp(&metric_f64(&b.disk_read_bytes))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                ProcessSortColumn::DiskWrite => metric_f64(&a.disk_write_bytes)
+                    .partial_cmp(&metric_f64(&b.disk_write_bytes))
+                    .unwrap_or(std::cmp::Ordering::Equal),
             };
             let directed = if desc { ord.reverse() } else { ord };
             directed.then_with(|| a.key.pid.cmp(&b.key.pid))

@@ -101,6 +101,8 @@ pub struct UserPreferences {
     #[serde(default = "default_app_columns")]
     pub app_columns: Vec<TableColumnConfig>,
     #[serde(default)]
+    pub process_show_filter: crate::table_header::ShowFilter,
+    #[serde(default)]
     pub popout_pos_x: Option<i32>,
     #[serde(default)]
     pub popout_pos_y: Option<i32>,
@@ -154,6 +156,7 @@ impl Default for UserPreferences {
             saved_custom_presets: Vec::new(),
             process_columns: default_process_columns(),
             app_columns: default_app_columns(),
+            process_show_filter: crate::table_header::ShowFilter::default(),
             popout_pos_x: None,
             popout_pos_y: None,
             density: crate::theme::Density::default(),

@@ -1365,6 +1365,7 @@ pub struct PlatformDataCache {
     pub process_sparklines: HashMap<ProcessKey, ProcessSparklineHistory>,
     pub process_columns: Vec<TableColumnConfig>,
     pub process_columns_open: bool,
+    pub column_catalog_open: bool,
     pub app_columns: Vec<TableColumnConfig>,
     pub app_columns_open: bool,
     pub apps_sort_column: AppSortColumn,
@@ -1420,6 +1421,7 @@ impl PlatformDataCache {
             process_sparklines: HashMap::new(),
             process_columns: default_process_columns(),
             process_columns_open: false,
+            column_catalog_open: false,
             app_columns: default_app_columns(),
             app_columns_open: false,
             apps_sort_column: AppSortColumn::Name,
@@ -6452,6 +6454,60 @@ pub fn metric_mib(m: &Metric<f64>) -> f64 {
         MetricReading::Measured { value, .. } => value / (1024.0 * 1024.0),
         _ => 0.0,
     }
+}
+
+/// Floating column catalog (UX plan step 7a): one checkbox per catalog column.
+/// Returns true when the layout changed.
+pub fn draw_column_catalog_window(
+    ctx: &egui::Context,
+    open: &mut bool,
+    columns: &mut [TableColumnConfig],
+) -> bool {
+    use crate::table_header::{can_hide, column_catalog, set_column_visible};
+    let mut dirty = false;
+    let style = ctx.global_style();
+    let solid = egui::Frame::window(&style).fill(style.visuals.panel_fill.to_opaque());
+    egui::Window::new("Column catalog")
+        .frame(solid)
+        .anchor(egui::Align2::RIGHT_TOP, [-SPACE_LG, 96.0])
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Choose which columns the table shows.")
+                    .font(FontId::proportional(TEXT_CAPTION))
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.add_space(SPACE_SM);
+            let ids: Vec<(CompactString, CompactString)> = columns
+                .iter()
+                .map(|c| (c.id.clone(), c.label.clone()))
+                .collect();
+            for (id, label) in ids {
+                let mut visible = columns
+                    .iter()
+                    .any(|c| c.id == id && c.style != ColumnDisplayStyle::Hidden);
+                let locked = visible && !can_hide(columns, id.as_str());
+                if ui
+                    .add_enabled(!locked, egui::Checkbox::new(&mut visible, label.as_str()))
+                    .changed()
+                    && set_column_visible(columns, id.as_str(), visible)
+                {
+                    dirty = true;
+                }
+            }
+            ui.add_space(SPACE_SM);
+            if ui.button("Restore default columns").clicked() {
+                for c in column_catalog() {
+                    let want = c.style != ColumnDisplayStyle::Hidden;
+                    if set_column_visible(columns, c.id.as_str(), want) {
+                        dirty = true;
+                    }
+                }
+            }
+        });
+    dirty
 }
 
 #[cfg(test)]

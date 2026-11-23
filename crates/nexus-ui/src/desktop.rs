@@ -522,6 +522,7 @@ struct LaunchHarnessOptions {
     screensaver: bool,
     test_edit_drawer: bool,
     test_configure_columns: bool,
+    test_column_catalog: bool,
 }
 
 impl LaunchHarnessOptions {
@@ -532,6 +533,7 @@ impl LaunchHarnessOptions {
             || self.screensaver
             || self.test_edit_drawer
             || self.test_configure_columns
+            || self.test_column_catalog
     }
 }
 
@@ -999,7 +1001,11 @@ impl GuiApp {
 
         let mut platform_cache = PlatformDataCache::new();
         platform_cache.process_columns = saved_prefs.process_columns.clone();
+        crate::table_header::merge_catalog(&mut platform_cache.process_columns);
         platform_cache.app_columns = saved_prefs.app_columns.clone();
+        if harness.test_column_catalog {
+            platform_cache.column_catalog_open = true;
+        }
         if harness.test_configure_columns {
             platform_cache.process_columns_open = true;
             platform_cache.app_columns_open = true;
@@ -1020,6 +1026,7 @@ impl GuiApp {
             );
         }
 
+        app.process_table.show_filter = saved_prefs.process_show_filter;
         let preset_json_buf = app.theme.export_active_preset_json().unwrap_or_default();
         let mut color_wheel = ColorWheelState::new();
         color_wheel.sync_from_meta(&active_meta);
@@ -1371,6 +1378,7 @@ impl GuiApp {
         prefs.autobalance_enabled = self.autobalance.enabled;
         prefs.saved_custom_presets = self.saved_custom_presets.clone();
         prefs.process_columns = self.platform_cache.process_columns.clone();
+        prefs.process_show_filter = self.app.process_table.show_filter;
         prefs.app_columns = self.platform_cache.app_columns.clone();
         prefs.popout_pos_x = self.popout_pos_x;
         prefs.popout_pos_y = self.popout_pos_y;
@@ -5973,6 +5981,32 @@ impl GuiApp {
                     self.app.process_table.grouping_mode =
                         Some(ProcessGroupingMode::CoalitionAppGroup);
                 }
+                ui.separator();
+                ui.label(RichText::new("Show:").strong());
+                let cur_show = self.app.process_table.show_filter;
+                egui::ComboBox::from_id_salt("process_show_filter")
+                    .selected_text(cur_show.label())
+                    .show_ui(ui, |ui| {
+                        for f in crate::table_header::ShowFilter::ALL {
+                            if ui
+                                .selectable_value(
+                                    &mut self.app.process_table.show_filter,
+                                    f,
+                                    f.label(),
+                                )
+                                .changed()
+                            {
+                                cols_dirty = true;
+                            }
+                        }
+                    });
+                if ui
+                    .selectable_label(self.platform_cache.column_catalog_open, "Columns...")
+                    .clicked()
+                {
+                    self.platform_cache.column_catalog_open =
+                        !self.platform_cache.column_catalog_open;
+                }
                 if ui
                     .selectable_label(
                         self.platform_cache.process_columns_open,
@@ -5997,7 +6031,16 @@ impl GuiApp {
                     cols_dirty = true;
                 }
             }
-            ui.add_space(6.0);
+            if self.platform_cache.column_catalog_open
+                && crate::desktop_views::draw_column_catalog_window(
+                    ui.ctx(),
+                    &mut self.platform_cache.column_catalog_open,
+                    &mut self.platform_cache.process_columns,
+                )
+            {
+                cols_dirty = true;
+            }
+            ui.add_space(SPACE_SM);
 
             let rows = self.app.process_table.build_rows(&self.snapshot);
             let visible_cols: Vec<TableColumnConfig> = self
@@ -6049,48 +6092,136 @@ impl GuiApp {
                         .show(ui, |ui| {
                             let cur_sort_col = self.app.process_table.sort_column;
                             let cur_sort_desc = self.app.process_table.sort_descending;
+                            let mut header_sort: Option<(crate::views::ProcessSortColumn, bool)> =
+                                None;
+                            let mut header_hide: Option<CompactString> = None;
+                            let mut open_catalog = false;
+                            let can_hide_cols = crate::table_header::visible_count(
+                                &self.platform_cache.process_columns,
+                            ) > 1;
                             for col in &visible_cols {
-                                if let Some(sc) =
-                                    crate::views::ProcessSortColumn::from_column_id(col.id.as_str())
-                                {
-                                    let is_active = cur_sort_col == sc;
-                                    let arrow = if is_active {
-                                        if cur_sort_desc { " ▼" } else { " ▲" }
-                                    } else {
-                                        ""
-                                    };
-                                    let hdr_txt = format!("{}{arrow}", col.label);
-                                    let hdr_color = if is_active {
-                                        accent
-                                    } else {
-                                        ui.visuals().strong_text_color()
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(hdr_txt).strong().color(hdr_color),
-                                            )
-                                            .frame(false),
+                                let sc = crate::views::ProcessSortColumn::from_column_id(
+                                    col.id.as_str(),
+                                );
+                                let is_active = sc == Some(cur_sort_col);
+                                let hdr_txt = crate::table_header::header_text(
+                                    col.label.as_str(),
+                                    sc,
+                                    Some((cur_sort_col, cur_sort_desc)),
+                                );
+                                let hdr_color = if is_active {
+                                    accent
+                                } else {
+                                    ui.visuals().strong_text_color()
+                                };
+                                let inner = ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = SPACE_XS;
+                                    if is_active {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            Vec2::new(SPACE_SM, SPACE_XS + 2.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let pts = if cur_sort_desc {
+                                            vec![r.left_top(), r.right_top(), r.center_bottom()]
+                                        } else {
+                                            vec![r.left_bottom(), r.right_bottom(), r.center_top()]
+                                        };
+                                        ui.painter().add(egui::Shape::convex_polygon(
+                                            pts,
+                                            hdr_color,
+                                            Stroke::NONE,
+                                        ));
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(hdr_txt).strong().color(hdr_color),
                                         )
-                                        .on_hover_text(
-                                            "Click to sort column (toggles high-to-low / low-to-high)",
+                                        .selectable(false),
+                                    );
+                                });
+                                let resp = ui
+                                    .interact(
+                                        inner.response.rect,
+                                        egui::Id::new(("proc_hdr", col.id.as_str())),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_text(
+                                        "Click to sort. Right-click for column options.",
+                                    );
+                                if resp.clicked()
+                                    && let Some(sc) = sc
+                                {
+                                    self.app.process_table.toggle_sort(sc);
+                                }
+                                resp.context_menu(|ui| {
+                                    if let Some(sc) = sc {
+                                        let (asc_label, desc_label) = if matches!(
+                                            sc,
+                                            crate::views::ProcessSortColumn::Name
+                                                | crate::views::ProcessSortColumn::Group
+                                        ) {
+                                            ("Sort A to Z", "Sort Z to A")
+                                        } else {
+                                            ("Sort low to high", "Sort high to low")
+                                        };
+                                        if ui
+                                            .selectable_label(
+                                                is_active && !cur_sort_desc,
+                                                asc_label,
+                                            )
+                                            .clicked()
+                                        {
+                                            header_sort = Some((sc, false));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                is_active && cur_sort_desc,
+                                                desc_label,
+                                            )
+                                            .clicked()
+                                        {
+                                            header_sort = Some((sc, true));
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            can_hide_cols,
+                                            egui::Button::new("Hide column"),
                                         )
                                         .clicked()
                                     {
-                                        self.app.process_table.toggle_sort(sc);
+                                        header_hide = Some(col.id.clone());
+                                        ui.close();
                                     }
-                                } else {
-                                    ui.label(RichText::new(col.label.as_str()).strong());
-                                }
+                                    if ui.button("Columns...").clicked() {
+                                        open_catalog = true;
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            if let Some((sc, desc)) = header_sort {
+                                self.app.process_table.set_sort(sc, desc);
+                            }
+                            if let Some(id) = header_hide
+                                && crate::table_header::set_column_visible(
+                                    &mut self.platform_cache.process_columns,
+                                    id.as_str(),
+                                    false,
+                                )
+                            {
+                                cols_dirty = true;
+                            }
+                            if open_catalog {
+                                self.platform_cache.column_catalog_open = true;
                             }
                             ui.end_row();
 
                             for row in rows.iter().take(60) {
-                                let is_sel = self
-                                    .app
-                                    .process_table
-                                    .selection
-                                    .contains(&row.snapshot.key);
+                                let is_sel =
+                                    self.app.process_table.selection.contains(&row.snapshot.key);
                                 let name_color = if row.exited_wash.is_some() {
                                     hig_red(ui)
                                 } else if row.rank_glow_rgba.is_some() {
@@ -6102,7 +6233,8 @@ impl GuiApp {
                                     .platform_cache
                                     .process_sparklines
                                     .get(&row.snapshot.key);
-                                let cpu_pct = measured_opt(&row.snapshot.cpu_percent).unwrap_or(0.0);
+                                let cpu_pct =
+                                    measured_opt(&row.snapshot.cpu_percent).unwrap_or(0.0);
                                 let mem_mib = metric_mib(&row.snapshot.phys_footprint_bytes);
 
                                 for col in &visible_cols {
@@ -6111,10 +6243,13 @@ impl GuiApp {
                                             ui.label(row.snapshot.key.pid.to_string());
                                         }
                                         "token" => {
-                                            ui.label(row.snapshot.key.creation_token_us.to_string());
+                                            ui.label(
+                                                row.snapshot.key.creation_token_us.to_string(),
+                                            );
                                         }
                                         "name" => {
-                                            let indent = if row.depth > 0 { "  └─ " } else { "" };
+                                            let indent =
+                                                if row.depth > 0 { "  └─ " } else { "" };
                                             let key = row.snapshot.key;
                                             let resp = ui.selectable_label(
                                                 is_sel,
@@ -6125,9 +6260,10 @@ impl GuiApp {
                                                 .color(name_color),
                                             );
                                             if resp.clicked() {
-                                                self.app.process_table.selection.click(
-                                                    &key, click_mods, &row_order,
-                                                );
+                                                self.app
+                                                    .process_table
+                                                    .selection
+                                                    .click(&key, click_mods, &row_order);
                                                 self.app.process_table.selected_key = self
                                                     .app
                                                     .process_table
@@ -6152,9 +6288,7 @@ impl GuiApp {
                                                     .copied();
                                             }
                                             resp.context_menu(|ui| {
-                                                if let Some(a) =
-                                                    process_action_buttons(ui, true)
-                                                {
+                                                if let Some(a) = process_action_buttons(ui, true) {
                                                     chosen_action = Some(a);
                                                     ui.close();
                                                 }
@@ -6175,6 +6309,27 @@ impl GuiApp {
                                         }
                                         "group" => {
                                             ui.label(row.group_name.as_str());
+                                        }
+                                        "ppid" => {
+                                            ui.label(row.snapshot.ppid.to_string());
+                                        }
+                                        "resident" => {
+                                            ui.label(format!(
+                                                "{:.1} MiB",
+                                                metric_mib(&row.snapshot.resident_bytes)
+                                            ));
+                                        }
+                                        "disk_read" => {
+                                            ui.label(format!(
+                                                "{:.1} MiB",
+                                                metric_mib(&row.snapshot.disk_read_bytes)
+                                            ));
+                                        }
+                                        "disk_write" => {
+                                            ui.label(format!(
+                                                "{:.1} MiB",
+                                                metric_mib(&row.snapshot.disk_write_bytes)
+                                            ));
                                         }
                                         "mem" => {
                                             let label = format!("{mem_mib:.1} MiB");
@@ -9269,6 +9424,9 @@ pub fn run_desktop_app() {
             }
             "--test-configure-columns" => {
                 harness.test_configure_columns = true;
+            }
+            "--test-column-catalog" => {
+                harness.test_column_catalog = true;
             }
             _ => {}
         }
