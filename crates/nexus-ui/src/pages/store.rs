@@ -9,7 +9,7 @@
 
 use super::migrate::migrate_legacy_page;
 use super::model::{
-    ColumnsConfig, Page, PageId, PageParseError, SensorSelector, page_file_to_json, parse_page_file,
+    Page, PageId, PageParseError, SensorSelector, page_file_to_json, parse_page_file,
 };
 use super::model::{PageFile, RowKind};
 use super::patterns::Pattern;
@@ -210,11 +210,6 @@ fn check_tile(tile: &super::model::Tile, registry: &FaceRegistry) -> Result<(), 
             "face `{}` cannot be nested in a grid",
             nested.0
         )));
-    }
-    if let Some(ColumnsConfig::Count { n }) = &tile.face_config.columns
-        && *n > 12
-    {
-        return Err(invalid("grid column count above 12"));
     }
     Ok(())
 }

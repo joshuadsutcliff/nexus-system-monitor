@@ -5073,6 +5073,11 @@ impl GuiApp {
                 });
             }
             match &tile.legacy {
+                // Every binding matched nothing: say so instead of letting the face drawer fall
+                // back to CPU data.
+                Some(_) if tile.all_sensors_missing() => {
+                    ui.label(RichText::new("Missing sensor").weak());
+                }
                 Some(lt) => {
                     self.draw_tile_face_body(
                         ui,

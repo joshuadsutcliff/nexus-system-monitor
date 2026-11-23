@@ -54,6 +54,14 @@ pub enum ResolvedRow {
     Tiles(Vec<ResolvedColumn>),
 }
 
+impl ResolvedTile {
+    /// True when the tile has sensor bindings but none of them matched a sensor. The face
+    /// drawer would then substitute CPU data, so the renderer shows a Missing sensor line.
+    pub fn all_sensors_missing(&self) -> bool {
+        self.members.is_empty() && !self.missing.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedPage {
     pub rows: Vec<ResolvedRow>,
@@ -583,7 +591,7 @@ mod tests {
         let names: Vec<String> = rt.members.iter().map(|(p, _)| p.as_path_string()).collect();
         assert_eq!(names, vec!["network/en0/rx_bps", "network/lo0/rx_bps"]);
         assert_eq!(rt.members[0].1, "L:en0");
-        let a = rt.legacy.expect("line has a drawer");
+        let a = rt.legacy.clone().expect("line has a drawer");
         assert_eq!(a.face, FaceKind::CompressedHistoryGraph);
         // A pattern color covers every member (the group-color gap in the old renderer).
         assert_eq!(a.config.sensor_colors.len(), 2);
@@ -596,6 +604,19 @@ mod tests {
             ]
         );
         assert_eq!(rt.missing, vec!["disk/*/read_bps".to_string()]);
+        assert!(!rt.all_sensors_missing());
+        let only_missing = Tile {
+            face: FaceId("vfdRow".into()),
+            bindings: vec![binding(
+                SensorSelector::Pattern {
+                    expr: "thermal/*/celsius".into(),
+                },
+                BindingRole::Primary,
+                None,
+            )],
+            ..Tile::default()
+        };
+        assert!(resolve_tile(&only_missing, &disc).all_sensors_missing());
         assert_eq!(
             rt.subtitle_path,
             Some(SensorPath::new(
@@ -656,6 +677,7 @@ mod tests {
             };
             let rt = resolve_tile(&tile, &disc);
             assert!(rt.legacy.is_none());
+            assert!(!rt.all_sensors_missing(), "exact paths always resolve");
             assert_eq!(rt.members.len(), 1);
         }
     }
@@ -691,7 +713,7 @@ mod tests {
         );
         assert!(
             view.tiles()
-                .all(|t| t.members.is_empty() && t.missing.is_empty())
+                .all(|t| t.members.is_empty() && t.missing.is_empty() && !t.all_sensors_missing())
         );
     }
 
