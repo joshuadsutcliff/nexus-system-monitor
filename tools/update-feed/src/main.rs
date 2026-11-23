@@ -44,8 +44,7 @@ fn main() {
     };
     for k in &exclude_keys {
         if !ASSET_MAP.iter().any(|(key, _)| key == k) {
-            eprintln!("error: unknown key in exclude-keys file: {k}");
-            std::process::exit(1);
+            eprintln!("note: exclude-keys entry {k} is not a current feed key; ignored");
         }
     }
     let cfg = Config {

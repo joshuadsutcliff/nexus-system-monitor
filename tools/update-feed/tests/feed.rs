@@ -139,3 +139,35 @@ fn no_published_key_is_a_v090_portable_key() {
             .any(|(k, _)| *k == "linux-x86_64-portable2")
     );
 }
+
+#[test]
+fn cli_accepts_stale_keys_in_the_exclude_file() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let exclude = root.join("packaging/feed-exclude-keys.txt");
+    let tmp = std::env::temp_dir().join(format!("feed-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("notes.md"), "notes").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_update-feed"))
+        .arg("--assets-dir")
+        .arg(&tmp)
+        .args([
+            "--version",
+            "9.9.9",
+            "--base-url",
+            "https://example.invalid",
+        ])
+        .arg("--notes-file")
+        .arg(tmp.join("notes.md"))
+        .arg("--secret-key-file")
+        .arg(tmp.join("missing.key"))
+        .arg("--out-dir")
+        .arg(tmp.join("out"))
+        .arg("--exclude-keys-file")
+        .arg(&exclude)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("unknown key"), "{err}");
+    assert!(!err.contains("exclude-keys file"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

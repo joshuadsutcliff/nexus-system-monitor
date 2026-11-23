@@ -104,10 +104,12 @@ pub fn find_payload_root(stage: &Path) -> PathBuf {
     }
 }
 
-/// Entry-by-entry swap of a portable folder. Only entries named in the old
-/// manifest (`dir`) or the new manifest (`new_root`) are backed up (into
-/// `backup`, an existing empty directory), replaced, restored or deleted. Every
-/// other entry in `dir` is never touched. On failure the new entries placed so
+/// Entry-by-entry swap of a portable folder. Only entries named in the new
+/// (signed payload) manifest in `new_root` are backed up (into `backup`, an
+/// existing empty directory), replaced, restored or deleted. The old manifest
+/// in `dir` is user-writable: it only tells which names were shipped before.
+/// A new name that is not in it but already exists in `dir` refuses the update.
+/// Every other entry in `dir` is never touched. On failure the new entries placed so
 /// far are removed and exactly the backed-up entries are moved back.
 pub fn swap_portable_entries(
     dir: &Path,
@@ -135,7 +137,18 @@ pub fn swap_portable_entries_with(
             )));
         }
     }
-    let mut all: Vec<String> = old.iter().chain(new.iter()).cloned().collect();
+    // The install-folder manifest is user-writable, so it never widens what is
+    // touched. A name only the old manifest lists is left in place. A name the
+    // signed payload ships that the old manifest did not, but that already
+    // exists, may be the user's own file: refuse before any change.
+    for n in &new {
+        if !old.contains(n) && entry_exists(&dir.join(n)) {
+            return Err(UpdateError::Install(format!(
+                "install folder already holds {n:?}, which no earlier version shipped; refusing to replace it"
+            )));
+        }
+    }
+    let mut all: Vec<String> = new.clone();
     all.push(PORTABLE_SENTINEL.to_string());
     all.sort();
     all.dedup();
@@ -308,7 +321,12 @@ printf '%s\n' "$NEW_LIST" > "$BACKUP_DIR/new.list" || { cleanup_own; exit 1; }
 while IFS= read -r e; do
   if [ ! -e "$NEW/$e" ] && [ ! -L "$NEW/$e" ]; then echo "nexus-update: update package lacks $e" >&2; cleanup_own; exit 1; fi
 done < "$BACKUP_DIR/new.list"
-{ printf '%s\n' "$OLD_LIST"; printf '%s\n' "$NEW_LIST"; printf '%s\n' "$M"; } | LC_ALL=C sort -u > "$BACKUP_DIR/all.list" || { cleanup_own; exit 1; }
+while IFS= read -r e; do
+  if [ -e "$TARGET/$e" ] || [ -L "$TARGET/$e" ]; then
+    printf '%s\n' "$OLD_LIST" | grep -qxF -- "$e" || { echo "nexus-update: install folder already holds $e, which no earlier version shipped; refusing to replace it" >&2; cleanup_own; exit 1; }
+  fi
+done < "$BACKUP_DIR/new.list"
+{ printf '%s\n' "$NEW_LIST"; printf '%s\n' "$M"; } | LC_ALL=C sort -u > "$BACKUP_DIR/all.list" || { cleanup_own; exit 1; }
 { cat "$BACKUP_DIR/new.list"; printf '%s\n' "$M"; } > "$BACKUP_DIR/inst.src" || { cleanup_own; exit 1; }
 mkdir "$BACKUP_DIR/old" || { cleanup_own; exit 1; }
 : > "$BACKUP_DIR/done.list"
@@ -1050,6 +1068,17 @@ mod tests {
         new_manifest: Option<&str>,
         fail_on: Option<&str>,
     ) -> Swap {
+        run_portable_with(tag, old_manifest, new_manifest, fail_on, false)
+    }
+
+    #[cfg(unix)]
+    fn run_portable_with(
+        tag: &str,
+        old_manifest: Option<&str>,
+        new_manifest: Option<&str>,
+        fail_on: Option<&str>,
+        user_readme: bool,
+    ) -> Swap {
         let base =
             std::env::temp_dir().join(format!("nexus-swap-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -1064,6 +1093,9 @@ mod tests {
         std::fs::write(install.join("Resources/old.txt"), "old").unwrap();
         std::fs::write(install.join("tax.pdf"), "precious").unwrap();
         std::fs::write(install.join("Photos/2026/a.jpg"), "photo").unwrap();
+        if user_readme {
+            std::fs::write(install.join("README.md"), "user-readme").unwrap();
+        }
         if let Some(m) = old_manifest {
             std::fs::write(install.join(PORTABLE_SENTINEL), m).unwrap();
         }
@@ -1160,13 +1192,58 @@ mod tests {
             "new-readme"
         );
         assert!(i.join("Resources/new.txt").exists() && !i.join("Resources/old.txt").exists());
-        // Entry the old version shipped and the new one does not: removed.
-        assert!(!i.join("gone-in-new.txt").exists());
+        // Entry only the old manifest lists: left in place (stale is fine).
+        assert!(i.join("gone-in-new.txt").exists());
         // The new manifest replaced the old one.
         assert_eq!(
             std::fs::read_to_string(i.join(PORTABLE_SENTINEL)).unwrap(),
             NEW_MANIFEST
         );
+        assert_foreign_intact(&sw);
+        assert_no_leftovers(&sw);
+        let _ = std::fs::remove_dir_all(&sw.base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_ignores_forged_old_manifest() {
+        let forged = "nexus-monitor\nLICENSE\nResources\ntax.pdf\nPhotos\n";
+        let sw = run_portable("forged", Some(forged), Some(NEW_MANIFEST), None);
+        assert!(sw.ok);
+        assert_eq!(
+            std::fs::read_to_string(sw.install.join("nexus-monitor")).unwrap(),
+            "new-bin"
+        );
+        assert_foreign_intact(&sw);
+        assert_no_leftovers(&sw);
+        let _ = std::fs::remove_dir_all(&sw.base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_refuses_collision_with_user_file() {
+        let sw = run_portable_with(
+            "collide2",
+            Some(OLD_MANIFEST),
+            Some(NEW_MANIFEST),
+            None,
+            true,
+        );
+        assert!(!sw.ok);
+        let i = &sw.install;
+        assert_eq!(
+            std::fs::read_to_string(i.join("README.md")).unwrap(),
+            "user-readme"
+        );
+        assert_eq!(
+            std::fs::read_to_string(i.join("nexus-monitor")).unwrap(),
+            "old-bin"
+        );
+        assert_eq!(
+            std::fs::read_to_string(i.join(PORTABLE_SENTINEL)).unwrap(),
+            OLD_MANIFEST
+        );
+        assert!(i.join("gone-in-new.txt").exists() && i.join("Resources/old.txt").exists());
         assert_foreign_intact(&sw);
         assert_no_leftovers(&sw);
         let _ = std::fs::remove_dir_all(&sw.base);
@@ -1539,7 +1616,7 @@ mod tests {
         assert_eq!(rd("nexus-monitor.exe"), "new");
         assert_eq!(rd("README.md"), "new");
         assert!(f.dir.join("Resources/n.txt").exists() && !f.dir.join("Resources/o.txt").exists());
-        assert!(!f.dir.join("old-only.dll").exists());
+        assert!(f.dir.join("old-only.dll").exists(), "stale entry stays");
         assert_eq!(rd(PORTABLE_SENTINEL), WNEW);
         assert!(foreign_ok(&f));
         let _ = std::fs::remove_dir_all(&f.base);
@@ -1570,6 +1647,36 @@ mod tests {
             0,
             "backup drained"
         );
+        let _ = std::fs::remove_dir_all(&f.base);
+    }
+
+    #[test]
+    fn entries_ignore_forged_old_manifest() {
+        let f = fx(
+            "forged",
+            Some("nexus-monitor.exe\nResources\ntax.pdf\nPhotos\n"),
+            Some(WNEW),
+        );
+        swap_portable_entries(&f.dir, &f.new_root, &f.backup).unwrap();
+        assert!(foreign_ok(&f));
+        assert_eq!(
+            std::fs::read_to_string(f.dir.join("nexus-monitor.exe")).unwrap(),
+            "new"
+        );
+        let _ = std::fs::remove_dir_all(&f.base);
+    }
+
+    #[test]
+    fn entries_refuse_collision_with_user_file() {
+        let f = fx("collide", Some(WOLD), Some(WNEW));
+        std::fs::write(f.dir.join("README.md"), "user-readme").unwrap();
+        assert!(swap_portable_entries(&f.dir, &f.new_root, &f.backup).is_err());
+        let rd = |n: &str| std::fs::read_to_string(f.dir.join(n)).unwrap();
+        assert_eq!(rd("README.md"), "user-readme");
+        assert_eq!(rd("nexus-monitor.exe"), "old");
+        assert_eq!(rd(PORTABLE_SENTINEL), WOLD);
+        assert!(f.dir.join("old-only.dll").exists() && foreign_ok(&f));
+        assert_eq!(std::fs::read_dir(&f.backup).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&f.base);
     }
 
