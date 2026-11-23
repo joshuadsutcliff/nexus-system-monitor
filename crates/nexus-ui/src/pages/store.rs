@@ -1379,4 +1379,75 @@ mod tests {
         assert_eq!(second.page, first.page, "pages/ is the source of truth");
         let _ = fs::remove_dir_all(&base);
     }
+
+    /// Mirrors the desktop flow: load prefs, take the legacy page, start the store, hold the
+    /// legacy layout when pages/ is not confirmed, then save the way `save_preferences` does.
+    fn first_start_then_save(base: &Path, pages: &Path) -> serde_json::Value {
+        let prefs_path = base.join("preferences.json");
+        fs::write(
+            &prefs_path,
+            include_str!("testdata/legacy_preferences_v3.json"),
+        )
+        .expect("fixture");
+        let mut prefs = crate::prefs::UserPreferences::load_from(&prefs_path).expect("load");
+        let from_prefs = prefs.workspace_profile.take();
+        let legacy = crate::pages::legacy::startup_legacy_page(
+            from_prefs.clone(),
+            &base.join("workspace_profile.json"),
+        );
+        let started = startup(pages, &legacy, &reg(), true);
+        let hold = crate::pages::legacy::legacy_to_hold(from_prefs, &started);
+        let mut fresh = crate::prefs::UserPreferences::default();
+        fresh.workspace_profile.clone_from(&hold);
+        fresh.save_to(&prefs_path).expect("save");
+        serde_json::from_str(&fs::read_to_string(&prefs_path).expect("read")).expect("json")
+    }
+
+    #[test]
+    fn failed_first_write_keeps_the_legacy_layout_in_prefs() {
+        let base = tmp_dir("hold_failed");
+        fs::create_dir_all(&base).expect("dir");
+        // A file where the pages folder should be: the migration write fails.
+        let pages = base.join("pages");
+        fs::write(&pages, b"not a folder").expect("blocker");
+        let v = first_start_then_save(&base, &pages);
+        let wp = v.get("workspaceProfile").expect("legacy page kept");
+        assert!(wp.to_string().contains("Golden Legacy Cores"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn no_write_run_keeps_the_legacy_layout_in_prefs() {
+        let base = tmp_dir("hold_nowrite");
+        fs::create_dir_all(&base).expect("dir");
+        let prefs_path = base.join("preferences.json");
+        fs::write(
+            &prefs_path,
+            include_str!("testdata/legacy_preferences_v3.json"),
+        )
+        .expect("fixture");
+        let mut prefs = crate::prefs::UserPreferences::load_from(&prefs_path).expect("load");
+        let from_prefs = prefs.workspace_profile.take();
+        let legacy = crate::pages::legacy::startup_legacy_page(
+            from_prefs.clone(),
+            &base.join("workspace_profile.json"),
+        );
+        let started = startup(&base.join("pages"), &legacy, &reg(), false);
+        assert!(
+            crate::pages::legacy::legacy_to_hold(from_prefs, &started).is_some(),
+            "a run that never writes pages/ must keep the layout"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn successful_first_write_drops_the_legacy_layout_on_save() {
+        let base = tmp_dir("hold_ok");
+        fs::create_dir_all(&base).expect("dir");
+        let pages = base.join("pages");
+        let v = first_start_then_save(&base, &pages);
+        assert!(v.get("workspaceProfile").is_none(), "legacy field written");
+        assert!(is_migrated(&pages));
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -954,6 +954,8 @@ struct GuiApp {
     layout_probe: String,
     auto_exit_ms: Option<u64>,
     skip_save_prefs: bool,
+    /// Legacy layout kept in preferences until `pages/` is on disk (see `legacy_to_hold`).
+    legacy_hold: Option<crate::pages::legacy::LegacyWorkspace>,
     update: crate::update_ui::UpdateController,
 }
 
@@ -1163,8 +1165,9 @@ impl GuiApp {
         ));
 
         let mut app = TaskManagerApp::new();
+        let legacy_from_prefs = saved_prefs.workspace_profile.take();
         let legacy_page = crate::pages::legacy::startup_legacy_page(
-            saved_prefs.workspace_profile.take(),
+            legacy_from_prefs.clone(),
             &app_support_dir().join("workspace_profile.json"),
         );
         saved_prefs.apply_to_theme(&mut app.theme);
@@ -1302,6 +1305,7 @@ impl GuiApp {
         for note in &page_startup.notes {
             eprintln!("nexus: pages: {note}");
         }
+        let legacy_hold = crate::pages::legacy::legacy_to_hold(legacy_from_prefs, &page_startup);
         let (page_library, library_notes) = crate::pages::library::PageLibrary::open(
             &pages_dir,
             !skip_save_prefs,
@@ -1489,6 +1493,7 @@ impl GuiApp {
             layout_probe: String::new(),
             auto_exit_ms,
             skip_save_prefs,
+            legacy_hold,
         };
         if let Some(t) = harness.test_add_page.as_deref() {
             // Harness: add a page from the template (in memory, harness runs never write)
@@ -1732,6 +1737,7 @@ impl GuiApp {
         prefs.popout_pos_x = self.popout_pos_x;
         prefs.popout_pos_y = self.popout_pos_y;
         prefs.confirm_skips = self.confirm_skips;
+        prefs.workspace_profile.clone_from(&self.legacy_hold);
         let _ = prefs.save_to(&self.prefs_path);
     }
 

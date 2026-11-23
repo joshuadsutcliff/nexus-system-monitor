@@ -12,7 +12,7 @@
 
 use crate::faces::{FaceKind, SensorPath, TileFaceConfig};
 use compact_str::CompactString;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
@@ -21,7 +21,7 @@ fn default_span() -> u8 {
 }
 
 /// One legacy tile (the old `DashboardTile` JSON shape).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LegacyTile {
     pub id: CompactString,
     pub title: CompactString,
@@ -35,13 +35,13 @@ pub struct LegacyTile {
 }
 
 /// The legacy page (the old `PageEngine` JSON shape): a flat tile list.
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct LegacyPage {
     pub tiles: Vec<LegacyTile>,
 }
 
 /// The legacy `workspaceProfile` object. Only `page` is read.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LegacyWorkspace {
     pub page: LegacyPage,
 }
@@ -139,4 +139,20 @@ pub fn startup_legacy_page(from_prefs: Option<LegacyWorkspace>, profile_path: &P
     LegacyWorkspace::load_from(profile_path)
         .map(|wp| wp.page)
         .unwrap_or_else(|_| LegacyPage::default_summary())
+}
+
+/// The legacy layout to keep in `preferences.json` after startup. It is held (written back on
+/// every save) until `pages/` is confirmed on disk: the migration wrote the dashboard page and
+/// index, or `pages/` was already migrated. A failed or skipped write (read-only folder, disk
+/// full, screenshot or test run) keeps it, so the next start can still migrate the user's
+/// layout instead of the default one. Once `pages/` exists the next save drops the field.
+pub fn legacy_to_hold(
+    from_prefs: Option<LegacyWorkspace>,
+    startup: &super::store::Startup,
+) -> Option<LegacyWorkspace> {
+    use super::store::StartupKind;
+    match startup.kind {
+        StartupKind::Migrated if !startup.wrote => from_prefs,
+        _ => None,
+    }
 }

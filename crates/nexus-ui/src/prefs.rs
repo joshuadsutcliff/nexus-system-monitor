@@ -87,14 +87,16 @@ pub struct UserPreferences {
     pub rules: Vec<ProcessRule>,
     #[serde(default)]
     pub custom_preset: Option<ThemePresetMetadata>,
-    /// Legacy page layout, read only. Read leniently: a bad legacy page costs the page, never
-    /// the rest of the preferences (Edit Page spec, Migration step 1). The page store migrates
-    /// it at the first start without `pages/`. It is never written again (legacy removal, PR
-    /// 9), so the next save drops it from the file.
+    /// Legacy page layout. Read leniently: a bad legacy page costs the page, never the rest of
+    /// the preferences (Edit Page spec, Migration step 1). The page store migrates it at the
+    /// first start without `pages/`. It is written only while `Some`: the app sets it only
+    /// when `pages/` is not yet confirmed on disk (`pages::legacy::legacy_to_hold`), so a
+    /// failed first-start write cannot lose the layout. Once `pages/` exists the next save
+    /// drops it (legacy removal, PR 9).
     #[serde(
         default,
         deserialize_with = "lenient_workspace_profile",
-        skip_serializing
+        skip_serializing_if = "Option::is_none"
     )]
     pub workspace_profile: Option<LegacyWorkspace>,
     #[serde(default)]
@@ -491,9 +493,11 @@ mod tests {
     fn save_never_writes_the_legacy_page() {
         let src = tmp_file("legacy_src");
         std::fs::write(&src, LEGACY_PREFS_V3).expect("write");
-        let loaded = UserPreferences::load_from(&src).expect("load");
+        let mut loaded = UserPreferences::load_from(&src).expect("load");
         let _ = std::fs::remove_file(&src);
         assert!(loaded.workspace_profile.is_some());
+        // The app clears the field once `pages/` is confirmed on disk (post-migration save).
+        loaded.workspace_profile = None;
         let out = tmp_file("legacy_out");
         loaded.save_to(&out).expect("save");
         let raw = std::fs::read_to_string(&out).expect("read");
