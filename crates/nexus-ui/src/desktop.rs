@@ -6142,7 +6142,7 @@ impl GuiApp {
                                 let resp = ui
                                     .interact(
                                         inner.response.rect,
-                                        egui::Id::new(("proc_hdr", col.id.as_str())),
+                                        ui.scope_id().with(("proc_hdr", col.id.as_str())),
                                         egui::Sense::click(),
                                     )
                                     .on_hover_text(
