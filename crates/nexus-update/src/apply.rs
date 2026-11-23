@@ -77,9 +77,10 @@ pub const SCRIPT_DIR_PREFIX: &str = "nexus-update-";
 const UNIX_SELF_CLEANUP: &str = "SELF_DIR=\"$(dirname \"$0\")\"\n\
 case \"$(basename \"$SELF_DIR\")\" in\n\
 \x20 nexus-update-[0-9]*-[0-9]*)\n\
-\x20   case \"$(basename \"$SELF_DIR\")\" in\n\
+\x20   REST=\"$(basename \"$SELF_DIR\")\"; REST=\"${REST#nexus-update-}\"\n\
+\x20   case \"$REST\" in\n\
 \x20     *[!0-9-]*) ;;\n\
-\x20     nexus-update-*) rm -rf -- \"$SELF_DIR\" ;;\n\
+\x20     *) rm -rf -- \"$SELF_DIR\" ;;\n\
 \x20   esac ;;\n\
 esac\n";
 
