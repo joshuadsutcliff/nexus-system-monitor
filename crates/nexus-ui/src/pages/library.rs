@@ -11,7 +11,8 @@
 //! - An index saved by a newer Nexus blocks every index action. A page saved by a newer Nexus
 //!   blocks every action that writes or deletes that page.
 //! - A listed page that fails to load never stops the others: it loads through the recovery
-//!   ladder (`.bak`, then its template, then an empty page) and keeps its index entry.
+//!   ladder (`.bak`, then an empty page; the template is unknown when the file is unreadable)
+//!   and keeps its index entry.
 
 use super::model::{Page, PageId, TemplateId};
 use super::registry::FaceRegistry;
@@ -62,6 +63,7 @@ pub struct PageLibrary {
     index_blocked: Option<String>,
     pages: HashMap<PageId, Page>,
     blocked: HashMap<PageId, String>,
+    empty: Page,
 }
 
 impl PageLibrary {
@@ -82,6 +84,7 @@ impl PageLibrary {
             index_blocked: startup.index_newer.then(|| NEWER_INDEX_MESSAGE.to_string()),
             pages: HashMap::new(),
             blocked: HashMap::new(),
+            empty: Page::default(),
         };
         let dash = PageId(DASHBOARD_PAGE_ID.to_string());
         let mut dash_page = startup.page.clone();
@@ -176,6 +179,14 @@ impl PageLibrary {
     /// The saved copy of a listed page.
     pub fn page(&self, id: &PageId) -> Option<&Page> {
         self.pages.get(id)
+    }
+
+    /// The saved copy of `id`, else of the Dashboard page (always loaded), else an empty page.
+    pub fn page_or_dashboard(&self, id: &PageId) -> &Page {
+        self.pages
+            .get(id)
+            .or_else(|| self.pages.get(&PageId(DASHBOARD_PAGE_ID.to_string())))
+            .unwrap_or(&self.empty)
     }
 
     /// The message to show instead of saving `id`, when its file came from a newer Nexus.

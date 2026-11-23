@@ -289,10 +289,9 @@ fn pattern(expr: &str, label: Option<&str>) -> SensorBinding {
     }
 }
 
+/// A line chart. The face draws its own title, so the card title stays off.
 fn line(title: &str, bindings: Vec<SensorBinding>) -> Tile {
-    let mut t = tile(title, "line", bindings, FaceConfig::default());
-    t.show_title = true;
-    t
+    tile(title, "line", bindings, FaceConfig::default())
 }
 
 fn titled(mut t: Tile) -> Tile {
@@ -327,8 +326,8 @@ pub fn builtin_performance() -> Page {
         vec![pattern("cpu/core_*/utilization", None)],
         FaceConfig {
             range: fixed_range(),
-            columns: Some(super::model::ColumnsConfig::Count { n: 0 }),
-            nested_face: Some(FaceId("vfdRow".to_string())),
+            columns: Some(super::model::ColumnsConfig::Count { n: 5 }),
+            nested_face: Some(FaceId("pie".to_string())),
             ..FaceConfig::default()
         },
     ));
@@ -369,7 +368,7 @@ pub fn builtin_thermals() -> Page {
         "grid",
         vec![pattern("thermal/*/celsius", None)],
         FaceConfig {
-            columns: Some(super::model::ColumnsConfig::Count { n: 0 }),
+            columns: Some(super::model::ColumnsConfig::Count { n: 4 }),
             nested_face: Some(FaceId("bigNumber".to_string())),
             ..FaceConfig::default()
         },
