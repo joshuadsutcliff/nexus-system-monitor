@@ -5977,22 +5977,6 @@ pub fn draw_multi_series_history_canvas(
         )
     };
 
-    let draw_live_dot = |pt: Pos2, col: Color32| {
-        let dot_pos = Pos2::new(
-            pt.x.clamp(rect.min.x + 4.0, rect.max.x - 4.0),
-            pt.y.clamp(rect.min.y + 4.0, rect.max.y - 4.0),
-        );
-        if visual_bloom {
-            painter.circle_filled(
-                dot_pos,
-                6.5,
-                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 56),
-            );
-        }
-        painter.circle_filled(dot_pos, 3.4, col);
-        painter.circle_stroke(dot_pos, 4.4, Stroke::new(1.2, Color32::WHITE));
-    };
-
     for &(_, col, graph) in series {
         let subpaths = graph.build_curve_subpaths();
         let top_fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), fill_opacity);
@@ -6030,7 +6014,6 @@ pub fn draw_multi_series_history_canvas(
                     ));
                 }
                 painter.add(egui::Shape::line(pts, stroke));
-                draw_live_dot(Pos2::new(rect.max.x - 4.0, y), col);
             }
             continue;
         }
@@ -6124,7 +6107,6 @@ pub fn draw_multi_series_history_canvas(
                 }
                 painter.line_segment([last_pt, edge], stroke);
             }
-            draw_live_dot(last_pt, col);
         }
     }
 
