@@ -526,6 +526,8 @@ struct LaunchHarnessOptions {
     test_column_catalog: bool,
     /// `--test-add-page <template>`: adds a page from the template in memory and opens it.
     test_add_page: Option<String>,
+    /// `--test-confirm-switch`: dirty edit, then open the Dashboard page (ConfirmLeave check).
+    test_confirm_switch: bool,
 }
 
 impl LaunchHarnessOptions {
@@ -538,6 +540,7 @@ impl LaunchHarnessOptions {
             || self.test_configure_columns
             || self.test_column_catalog
             || self.test_add_page.is_some()
+            || self.test_confirm_switch
     }
 }
 
@@ -1417,12 +1420,6 @@ impl GuiApp {
             auto_exit_ms,
             skip_save_prefs,
         };
-        if harness.test_edit_drawer {
-            // Harness: open the page editor with the tile drawer on the first tile.
-            app_obj.begin_page_edit();
-            app_obj.page_drawer = crate::pages::edit::first_tile_id(app_obj.active_saved_page())
-                .map(PageDrawer::Tile);
-        }
         if let Some(t) = harness.test_add_page.as_deref() {
             // Harness: add a page from the template (in memory, harness runs never write)
             // and open it in Viewing.
@@ -1430,6 +1427,22 @@ impl GuiApp {
             match app_obj.page_library.add_page(&tid, &app_obj.face_registry) {
                 Ok(id) => app_obj.open_page(id),
                 Err(e) => eprintln!("nexus: pages: --test-add-page {t}: {e}"),
+            }
+            if harness.test_edit_drawer {
+                // Harness: open the page editor with the tile drawer on the first tile.
+                app_obj.begin_page_edit();
+                app_obj.page_drawer =
+                    crate::pages::edit::first_tile_id(app_obj.active_saved_page())
+                        .map(PageDrawer::Tile);
+            }
+            if harness.test_confirm_switch {
+                // Harness: a dirty edit (one Add Row) on the shown page, then a sidebar click on the
+                // Dashboard. The ConfirmLeave prompt must open and the edited page stay shown.
+                app_obj.begin_page_edit();
+                app_obj.page_edit_mutate(|p| crate::pages::edit::add_row(p, None));
+                app_obj.request_open_page(crate::pages::model::PageId(
+                    crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
+                ));
             }
         }
         app_obj.refresh_page_view(true);
@@ -3915,9 +3928,17 @@ impl GuiApp {
                                     .selectable_label(false, RichText::new(label).color(accent))
                                     .clicked()
                             {
-                                self.active_view = nav;
-                                self.platform_cache.ensure_loaded_sync_for_view(nav);
                                 self.command_palette_open = false;
+                                if nav == GuiView::Dest(Destination::Summary) {
+                                    // "Go to: Dashboard" opens the Dashboard page, through
+                                    // ConfirmLeave when another page is in Edit.
+                                    self.request_open_page(crate::pages::model::PageId(
+                                        crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
+                                    ));
+                                } else {
+                                    self.active_view = nav;
+                                }
+                                self.platform_cache.ensure_loaded_sync_for_view(nav);
                             }
                         }
                         let sleep_lbl = match HostPlatform::current() {
@@ -6006,7 +6027,7 @@ impl GuiApp {
                 }
                 PageDialog::ConfirmReset(id) => {
                     let name = title_of(&self.page_library, id);
-                    ui.heading(format!("Reset \u{201C}{name}\u{201D} to its template?"));
+                    ui.heading(format!("Reset \"{name}\" to its template?"));
                     ui.add_space(SPACE_SM);
                     ui.label("Its rows and tiles are replaced with the template rows. This cannot be undone.");
                     ui.add_space(SPACE_SM);
@@ -6036,7 +6057,7 @@ impl GuiApp {
                 }
                 PageDialog::ConfirmDelete(id) => {
                     let name = title_of(&self.page_library, id);
-                    ui.heading(format!("Delete \u{201C}{name}\u{201D}?"));
+                    ui.heading(format!("Delete \"{name}\"?"));
                     ui.add_space(SPACE_SM);
                     ui.label("The page and its file are removed. This cannot be undone.");
                     ui.add_space(SPACE_SM);
@@ -11502,6 +11523,10 @@ pub fn run_desktop_app() {
             }
             "--test-column-catalog" => {
                 harness.test_column_catalog = true;
+            }
+            "--test-confirm-switch" => {
+                initial_view = GuiView::Dest(Destination::Summary);
+                harness.test_confirm_switch = true;
             }
             "--test-add-page" => {
                 if let Some(t) = args.next() {

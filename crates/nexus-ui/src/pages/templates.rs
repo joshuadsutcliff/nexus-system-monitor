@@ -340,16 +340,18 @@ pub fn builtin_performance() -> Page {
             ),
         ]),
         row_of(vec![cores]),
-        row_of(vec![
-            line("GPU", vec![binding("gpu/0/utilization", Some("GPU"))]),
-            line(
-                "Disk IO",
-                vec![
-                    pattern("disk/*/read_bps", Some("Read")),
-                    pattern("disk/*/write_bps", Some("Write")),
-                ],
-            ),
-        ]),
+        row_of(vec![line(
+            "GPU",
+            vec![binding("gpu/0/utilization", Some("GPU"))],
+        )]),
+        // Multi-member charts take a full row: their legends do not fit half a row.
+        row_of(vec![line(
+            "Disk IO",
+            vec![
+                pattern("disk/*/read_bps", Some("Read")),
+                pattern("disk/*/write_bps", Some("Write")),
+            ],
+        )]),
         row_of(vec![line(
             "Network",
             vec![
@@ -405,26 +407,24 @@ pub fn builtin_disk() -> Page {
     ));
     let rows = vec![
         row_of(vec![bar]),
-        row_of(vec![
-            line("Read", vec![pattern("disk/*/read_bps", None)]),
-            line("Write", vec![pattern("disk/*/write_bps", None)]),
-        ]),
+        row_of(vec![line("Read", vec![pattern("disk/*/read_bps", None)])]),
+        row_of(vec![line("Write", vec![pattern("disk/*/write_bps", None)])]),
     ];
     template_shell(DISK_TEMPLATE_ID, "Disk", rows)
 }
 
 /// `builtin.network`: per-interface line charts with the total excluded (2 tiles).
 pub fn builtin_network() -> Page {
-    let rows = vec![row_of(vec![
-        line(
+    let rows = vec![
+        row_of(vec![line(
             "Download",
             vec![pattern("network/*/rx_bps !network/[total]/*", None)],
-        ),
-        line(
+        )]),
+        row_of(vec![line(
             "Upload",
             vec![pattern("network/*/tx_bps !network/[total]/*", None)],
-        ),
-    ])];
+        )]),
+    ];
     template_shell(NETWORK_TEMPLATE_ID, "Network", rows)
 }
 
