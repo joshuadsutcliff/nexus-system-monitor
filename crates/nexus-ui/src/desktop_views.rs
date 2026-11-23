@@ -4785,7 +4785,7 @@ pub fn draw_settings_view(
     tokio_handle: &tokio::runtime::Handle,
     status_out: &mut String,
     accent: Color32,
-    extra: &mut dyn FnMut(&mut egui::Ui),
+    extra: &mut dyn FnMut(&mut egui::Ui, &mut ThemeEngine),
 ) -> bool {
     let mut dirty = false;
     hig_view_header(
@@ -5212,7 +5212,7 @@ pub fn draw_settings_view(
                     });
                 });
             });
-            extra(ui);
+            extra(ui, theme);
         });
 
     dirty
