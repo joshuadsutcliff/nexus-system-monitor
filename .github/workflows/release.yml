@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.9.1)'
+        description: 'Release version (e.g. 0.9.2)'
         required: false
-        default: '0.9.1'
+        default: '0.9.2'
       prerelease:
         description: 'Rehearsal: publish as a GitHub prerelease (never served by releases/latest)'
         type: boolean
@@ -34,7 +34,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${INPUT_VERSION:-0.9.1}"
+            V="${INPUT_VERSION:-0.9.2}"
           fi
           if [[ "${INPUT_PRERELEASE}" == "true" && "${V}" != *-* ]]; then
             echo "::error::prerelease=true needs a version with a hyphen (for example 0.9.0-rc.1). Version '${V}' is a full release and must not be a prerelease."
@@ -107,7 +107,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.9.1' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.2' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Rust toolchain (x64 + ARM64)
@@ -287,7 +287,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.9.1' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.2' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Rust toolchain (arm64 + x86_64)
@@ -477,7 +477,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.9.1' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.2' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Linux system dependencies
@@ -561,7 +561,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.9.1' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.2' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Linux system dependencies
@@ -669,7 +669,7 @@ jobs:
           set -euo pipefail
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${TAG_NAME}" != v* ]]; then
-            TAG_NAME="v${{ github.event.inputs.version || '0.9.1' }}"
+            TAG_NAME="v${{ github.event.inputs.version || '0.9.2' }}"
           fi
           VERSION="${TAG_NAME#v}"
           if [[ -f "CHANGELOG.md" ]] && awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md | grep -q '[^[:space:]]'; then
@@ -716,7 +716,7 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${TAG_NAME}" != v* ]]; then
-            TAG_NAME="v${{ github.event.inputs.version || '0.9.1' }}"
+            TAG_NAME="v${{ github.event.inputs.version || '0.9.2' }}"
           fi
           # A release is a prerelease if and only if the version has a hyphen
           # (v0.9.0-rc.1). releases/latest never serves prereleases, so

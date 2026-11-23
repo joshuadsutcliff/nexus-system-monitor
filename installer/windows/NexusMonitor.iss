@@ -2,10 +2,10 @@
 ; =====================================================================
 
 #ifndef AppVersion
-  #define AppVersion "0.9.1"
+  #define AppVersion "0.9.2"
 #endif
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "0.9.1.0"
+  #define AppVersionNumeric "0.9.2.0"
 #endif
 #ifndef AppArch
   #define AppArch "x64"

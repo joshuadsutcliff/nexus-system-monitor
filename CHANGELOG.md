@@ -2,6 +2,18 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.9.2] - 2026-11-23
+
+### Highlights
+- **Dashboard declutter:** The Dashboard has one Edit toggle. Quick Actions moved to Cmd+K and the ... menu.
+- **KDE Breeze theme:** There is a new KDE Breeze theme preset.
+- **Process table:** The process table has a new header, a sort label, a header menu, a column catalog and a Show filter.
+- **Process dialogs and keyboard:** Send Signal, priority and affinity have dialogs. The process table works from the keyboard. Keyboard actions and Send Signal always ask for confirmation. The affinity read is asynchronous.
+- **Process views:** A List/Tree toggle, a CPU history column and a details pane are added. The details pane checks the process start time before it shows details.
+- **Earlier UX steps:** Spacing tokens, a global egui style, a Density preference, a `--window-size` flag, global chrome declutter, a selection toolbar, a context menu and real process actions with a confirm dialog.
+
+**Full Changelog**: https://github.com/joshuadsutcliff/nexus-system-monitor/compare/v0.9.1...v0.9.2
+
 ## [v0.9.1] - 2026-11-23
 
 ### Highlights
