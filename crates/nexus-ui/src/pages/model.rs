@@ -55,11 +55,13 @@ macro_rules! id_newtype {
 
 id_newtype!(
     /// Stable page slug, for example `dashboard` or `p-...`.
-    PageId, "p-"
+    PageId,
+    "p-"
 );
 id_newtype!(
     /// Random node id for rows, columns, sections, tiles and bindings.
-    NodeId, ""
+    NodeId,
+    ""
 );
 
 /// String key for a face. A newtype so a file naming an unknown face still parses.
