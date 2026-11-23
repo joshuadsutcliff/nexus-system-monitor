@@ -6555,7 +6555,7 @@ impl GuiApp {
         let key = self.app.process_table.selection.primary().copied();
         egui::Panel::bottom("nexus_process_details")
             .resizable(true)
-            .default_size(ROW_HEIGHT * 6.0)
+            .default_size(ROW_HEIGHT * 7.0)
             .min_size(ROW_HEIGHT * 3.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -6597,6 +6597,25 @@ impl GuiApp {
                     .id_salt("process_details_scroll")
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                let empty = std::collections::VecDeque::new();
+                                ui.label(RichText::new("CPU history").color(weak));
+                                crate::desktop_views::draw_history_line(
+                                    ui,
+                                    spark.as_ref().map_or(&empty, |s| &s.cpu),
+                                    Vec2::new(ROW_HEIGHT * 5.0, ROW_HEIGHT * 1.25),
+                                    false,
+                                );
+                                ui.add_space(SPACE_XS);
+                                ui.label(RichText::new("Memory history (MiB)").color(weak));
+                                crate::desktop_views::draw_history_line(
+                                    ui,
+                                    spark.as_ref().map_or(&empty, |s| &s.mem_mib),
+                                    Vec2::new(ROW_HEIGHT * 5.0, ROW_HEIGHT * 1.25),
+                                    false,
+                                );
+                            });
+                            ui.add_space(SPACE_LG);
                             egui::Grid::new("process_details_grid")
                                 .num_columns(2)
                                 .spacing([SPACE_MD, SPACE_XS])
@@ -6629,25 +6648,6 @@ impl GuiApp {
                                         format!("{:.1} MiB", metric_mib(&p.phys_footprint_bytes)),
                                     );
                                 });
-                            ui.add_space(SPACE_LG);
-                            ui.vertical(|ui| {
-                                let empty = std::collections::VecDeque::new();
-                                ui.label(RichText::new("CPU history").color(weak));
-                                crate::desktop_views::draw_history_line(
-                                    ui,
-                                    spark.as_ref().map_or(&empty, |s| &s.cpu),
-                                    Vec2::new(ROW_HEIGHT * 7.0, ROW_HEIGHT * 1.5),
-                                    false,
-                                );
-                                ui.add_space(SPACE_XS);
-                                ui.label(RichText::new("Memory history (MiB)").color(weak));
-                                crate::desktop_views::draw_history_line(
-                                    ui,
-                                    spark.as_ref().map_or(&empty, |s| &s.mem_mib),
-                                    Vec2::new(ROW_HEIGHT * 7.0, ROW_HEIGHT * 1.5),
-                                    false,
-                                );
-                            });
                         });
                     });
             });
