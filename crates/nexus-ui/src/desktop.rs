@@ -515,6 +515,7 @@ struct LaunchHarnessOptions {
     preset_query: Option<String>,
     popout_skin_id: Option<String>,
     text_scale: Option<u16>,
+    window_size: Option<(u32, u32)>,
     screensaver: bool,
     test_edit_drawer: bool,
     test_configure_columns: bool,
@@ -554,6 +555,7 @@ struct GuiApp {
     popout_egui_ctx: egui::Context,
     popout_egui_state: Option<egui_winit::State>,
     popout_painter: Option<Painter>,
+    window_size: (u32, u32),
     popout_pos_x: Option<i32>,
     popout_pos_y: Option<i32>,
     popout_last_skin_size: Option<(u32, u32)>,
@@ -927,6 +929,7 @@ impl GuiApp {
         if let Some(pct) = harness.text_scale {
             app.theme.text_size_percent = clamp_text_size_percent(pct);
         }
+        crate::theme::spacing::apply_to_ctx(&egui_ctx, app.theme.density);
         let active_meta = app.theme.active_preset_metadata();
         egui_ctx.set_zoom_factor(
             (f32::from(app.theme.text_size_percent) / 100.0)
@@ -1058,6 +1061,7 @@ impl GuiApp {
             popout_egui_ctx,
             popout_egui_state: None,
             popout_painter: None,
+            window_size: harness.window_size.unwrap_or((1280, 820)),
             popout_pos_x: saved_prefs.popout_pos_x,
             popout_pos_y: saved_prefs.popout_pos_y,
             popout_last_skin_size: None,
@@ -2079,22 +2083,9 @@ impl GuiApp {
         } else {
             egui::Theme::Light
         });
+        let density = self.app.theme.density;
         ui.ctx().all_styles_mut(|style| {
-            style
-                .text_styles
-                .insert(egui::TextStyle::Heading, FontId::proportional(21.0));
-            style
-                .text_styles
-                .insert(egui::TextStyle::Body, FontId::proportional(13.0));
-            style
-                .text_styles
-                .insert(egui::TextStyle::Button, FontId::proportional(13.0));
-            style
-                .text_styles
-                .insert(egui::TextStyle::Monospace, FontId::monospace(12.5));
-            style
-                .text_styles
-                .insert(egui::TextStyle::Small, FontId::proportional(11.5));
+            crate::theme::spacing::apply_to_style(style, density);
             style.spacing.scroll.dormant_handle_opacity = 0.45;
             style.spacing.scroll.dormant_background_opacity = 0.15;
             style.visuals = visuals.clone();
@@ -8338,7 +8329,10 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 "Nexus System Monitor (v{})",
                 env!("CARGO_PKG_VERSION")
             ))
-            .with_inner_size(LogicalSize::new(1280.0, 820.0))
+            .with_inner_size(LogicalSize::new(
+                f64::from(self.window_size.0),
+                f64::from(self.window_size.1),
+            ))
             .with_window_icon(load_winit_window_icon());
         let window = Arc::new(
             event_loop
@@ -9182,6 +9176,14 @@ pub fn run_desktop_app() {
             "--text-scale" => {
                 if let Some(pct) = args.next().and_then(|s| s.parse::<u16>().ok()) {
                     harness.text_scale = Some(pct);
+                }
+            }
+            "--window-size" => {
+                if let Some(v) = args.next() {
+                    match crate::theme::spacing::parse_window_size(&v) {
+                        Ok(size) => harness.window_size = Some(size),
+                        Err(e) => eprintln!("nexus-monitor: {e}; using the default 1280x820"),
+                    }
                 }
             }
             "--screensaver" => {

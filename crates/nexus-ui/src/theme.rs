@@ -5,6 +5,9 @@ use nexus_core::{
     canonical_popout_skin_id, constants,
 };
 use serde::{Deserialize, Serialize};
+
+pub mod spacing;
+pub use spacing::Density;
 use std::collections::HashMap;
 
 /// Exact 19-double VFD segment style table.
@@ -795,6 +798,7 @@ pub struct ThemeEngine {
     pub smooth_graph_curves: bool,
     pub high_frequency_visuals: bool,
     pub text_size_percent: u16,
+    pub density: Density,
     pub system_is_dark: bool,
     pub popout_mode: PopoutMode,
     pub popout_opacity: f32,
@@ -833,6 +837,7 @@ impl ThemeEngine {
             smooth_graph_curves: true,
             high_frequency_visuals: true,
             text_size_percent: 100,
+            density: Density::default(),
             system_is_dark: detect_system_dark_mode(),
             popout_mode: PopoutMode::Off,
             popout_opacity: 1.0,
