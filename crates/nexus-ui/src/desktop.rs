@@ -14,7 +14,7 @@ use crate::desktop_views::{
 };
 use crate::faces::{
     ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind, SensorPath,
-    SensorRegistry, TableColumnConfig, WorkspaceProfile, build_disk_shader_blobs,
+    SensorRegistry, SensorValue, TableColumnConfig, WorkspaceProfile, build_disk_shader_blobs,
     build_vector_tunnel_segments, default_process_columns,
 };
 use crate::ipc::{
@@ -842,6 +842,9 @@ struct GuiApp {
     page_view_sig: Option<u64>,
     tile_histories: HashMap<CompactString, CompressedHistoryGraph>,
     sensor_histories: HashMap<CompactString, CompressedHistoryGraph>,
+    /// The health report of the snapshot with this `sampled_at_ns`, scored once per tick
+    /// (toolbar chip, health gauge and host summary share it).
+    health_cache: Option<(u64, Arc<nexus_core::SystemHealthReport>)>,
     picker_search: String,
     /// Discovered sensors, kinds and lowercased search keys for the tile drawer picker. Built
     /// once per discovery change or tile, never per frame.
@@ -1390,6 +1393,7 @@ impl GuiApp {
             page_view_sig: None,
             tile_histories: HashMap::new(),
             sensor_histories: HashMap::new(),
+            health_cache: None,
             picker_search: String::new(),
             picker_cache: None,
             page_save_warning: None,
@@ -1498,18 +1502,26 @@ impl GuiApp {
                 Ok(id) => app_obj.open_page(id),
                 Err(e) => eprintln!("nexus: pages: --test-add-page {t}: {e}"),
             }
-            if harness.test_edit_drawer {
-                // Harness: open the page editor with the tile drawer on the first tile.
-                app_obj.begin_page_edit();
-                app_obj.page_drawer =
-                    crate::pages::edit::first_tile_id(app_obj.active_saved_page())
-                        .map(PageDrawer::Tile);
-            }
-            if harness.test_confirm_switch {
-                // Harness: a dirty edit (one Add Row) on the shown page, then a sidebar click on the
-                // Dashboard. The ConfirmLeave prompt must open and the edited page stay shown.
-                app_obj.begin_page_edit();
-                app_obj.page_edit_mutate(|p| crate::pages::edit::add_row(p, None));
+        }
+        // The two flags below work alone (on the Dashboard page) and after --test-add-page
+        // (on the added page).
+        if harness.test_edit_drawer {
+            // Harness: open the page editor with the tile drawer on the first tile.
+            app_obj.begin_page_edit();
+            app_obj.page_drawer = crate::pages::edit::first_tile_id(app_obj.active_saved_page())
+                .map(PageDrawer::Tile);
+        }
+        if harness.test_confirm_switch {
+            // Harness: a dirty edit (one Add Row) on the shown page, then a request to leave it
+            // (a sidebar click on the Dashboard page, or on Performance when the Dashboard is the
+            // shown page). The ConfirmLeave prompt must open and the edited page stay shown.
+            app_obj.begin_page_edit();
+            app_obj.page_edit_mutate(|p| crate::pages::edit::add_row(p, None));
+            if app_obj.active_page_is_dashboard() {
+                app_obj.leave_page_edit(EditIntent::OpenView(GuiView::Dest(
+                    Destination::Performance,
+                )));
+            } else {
                 app_obj.request_open_page(crate::pages::model::PageId(
                     crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
                 ));
@@ -2759,6 +2771,20 @@ impl GuiApp {
         }
     }
 
+    /// The health report of the shown snapshot. Scored once per snapshot (the tick handler
+    /// fills the cache); a snapshot swapped in some other way is scored on first use.
+    fn health_report(&mut self) -> Arc<nexus_core::SystemHealthReport> {
+        let at = self.snapshot.sampled_at_ns;
+        if let Some((t, r)) = &self.health_cache
+            && *t == at
+        {
+            return Arc::clone(r);
+        }
+        let r = Arc::new(HealthScoring::evaluate_snapshot(&self.snapshot));
+        self.health_cache = Some((at, Arc::clone(&r)));
+        r
+    }
+
     fn update_live_process_and_health_caches(&mut self, snap: &SystemSnapshot) {
         let live_keys: std::collections::HashSet<ProcessKey> =
             snap.processes.iter().map(|p| p.key).collect();
@@ -2779,7 +2805,9 @@ impl GuiApp {
                 .or_default()
                 .push(cpu_val, mem_mib);
         }
-        let health_score = HealthScoring::evaluate_snapshot(snap).overall_score;
+        let report = Arc::new(HealthScoring::evaluate_snapshot(snap));
+        let health_score = report.overall_score;
+        self.health_cache = Some((snap.sampled_at_ns, report));
         self.platform_cache
             .health_tracker
             .record(snap.sampled_at_ns, health_score);
@@ -3013,7 +3041,7 @@ impl GuiApp {
                 * meta.font_size_multiplier.clamp(0.75, 2.0),
         );
 
-        let health_summary = HealthScoring::evaluate_snapshot(&self.snapshot);
+        let health_summary = self.health_report();
 
         // Clean Apple HIG Top Toolbar: title, health chip, command palette, overflow menu.
         egui::Panel::top("nexus_top_toolbar")
@@ -3300,7 +3328,17 @@ impl GuiApp {
                                     continue;
                                 }
                                 let selected = self.active_view == nav;
-                                let resp = sidebar_nav_row(ui, nav.title(), selected, accent);
+                                // The page host row shows the Dashboard page's title, so a
+                                // rename shows even when it is the only page.
+                                let title = if is_page_host {
+                                    entries
+                                        .iter()
+                                        .find(|e| e.is_dashboard())
+                                        .map_or(nav.title(), |e| e.title.as_str())
+                                } else {
+                                    nav.title()
+                                };
+                                let resp = sidebar_nav_row(ui, title, selected, accent);
                                 if is_page_host {
                                     resp.context_menu(|ui| {
                                         if let Some(a) =
@@ -4977,7 +5015,7 @@ impl GuiApp {
     /// `hostSummary`). Moved from the hand-drawn Dashboard hero card.
     fn draw_host_summary(&mut self, ui: &mut egui::Ui) {
         let snap = Arc::clone(&self.snapshot);
-        let health = HealthScoring::evaluate_snapshot(&snap);
+        let health = self.health_report();
         let sp = &snap.hardware_telemetry.soc_power;
         let th = &snap.hardware_telemetry.thermals;
         let cpu_pct = measured_opt(&snap.system.cpu_percent);
@@ -6034,6 +6072,11 @@ impl GuiApp {
         let (mut save, mut discard, mut add_row, mut add_title, mut configure) =
             (false, false, false, false, false);
         let (mut undo, mut redo, mut reset) = (false, false, false);
+        let can_reset = self
+            .page_editor
+            .session()
+            .and_then(|s| s.current().template.as_ref())
+            .is_some_and(crate::pages::templates::is_known_template);
         let page_drawer_open = self.page_drawer == Some(PageDrawer::Page);
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
@@ -6097,7 +6140,13 @@ impl GuiApp {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Reset to template").clicked() {
+                        if ui
+                            .add_enabled(can_reset, egui::Button::new("Reset to template"))
+                            .on_disabled_hover_text(
+                                "This page was not made from a template this version knows",
+                            )
+                            .clicked()
+                        {
                             reset = true;
                             ui.close();
                         }
@@ -6240,12 +6289,17 @@ impl GuiApp {
         {
             pick(ui, PageMenuAction::SetHidden(id.clone(), true));
         }
-        if entry.template.is_some()
+        if let Some(t) = &entry.template
             && ui
                 .add_enabled(
-                    !editing_this && !blocked,
+                    !editing_this && !blocked && crate::pages::templates::is_known_template(t),
                     egui::Button::new("Reset to template\u{2026}"),
                 )
+                .on_disabled_hover_text(if editing_this || blocked {
+                    "Not available while this page is in Edit or cannot be saved"
+                } else {
+                    "This page was made from a template this version does not know"
+                })
                 .clicked()
         {
             pick(
@@ -6499,8 +6553,8 @@ impl GuiApp {
         // page is in Editing they are disabled, so nothing bypasses ConfirmLeave.
         let enabled = !self.page_editor.is_editing();
         match &tile.view {
-            Some(PageFaceView::VfdStrip) => {
-                self.draw_vfd_strip_tile(ui, tile, positional, accent);
+            Some(PageFaceView::VfdStrip(meters)) => {
+                self.draw_vfd_strip_tile(ui, tile, meters, positional, accent);
                 return;
             }
             Some(PageFaceView::Overview(topic)) => {
@@ -6514,7 +6568,7 @@ impl GuiApp {
                 ui.add_enabled_ui(enabled, |ui| self.draw_top_processes_card(ui, accent));
                 return;
             }
-            Some(PageFaceView::Gauge(_)) | None => {}
+            Some(PageFaceView::Gauge(_) | PageFaceView::GaugeGrid { .. }) | None => {}
         }
         let mut inner_min: Option<egui::Pos2> = None;
         let card = hig_card(ui, |ui| {
@@ -6533,6 +6587,19 @@ impl GuiApp {
                     return;
                 }
                 self.draw_gauge_face(ui, tile, g, accent);
+                return;
+            }
+            if let Some(PageFaceView::GaugeGrid {
+                columns,
+                from,
+                maxima,
+            }) = &tile.view
+            {
+                if tile.all_sensors_missing() {
+                    ui.label(RichText::new("Missing sensor").weak());
+                    return;
+                }
+                self.draw_gauge_grid(ui, tile, usize::from(*columns), *from, maxima, accent);
                 return;
             }
             match &tile.legacy {
@@ -6586,9 +6653,12 @@ impl GuiApp {
             ui.label(RichText::new("No sensor").weak());
             return;
         };
-        let value = sp
-            .resolve_metric(&self.snapshot)
-            .and_then(|m| measured_opt(&m));
+        let value = if g.health {
+            Some(self.health_report().overall_score)
+        } else {
+            sp.resolve_metric(&self.snapshot)
+                .and_then(|m| measured_opt(&m))
+        };
         let max = g
             .total
             .as_ref()
@@ -6618,6 +6688,37 @@ impl GuiApp {
         });
     }
 
+    /// `grid` with nested `gauge`: one ring per member, `columns` wide, each against its own
+    /// maximum (resolved once in `maxima`).
+    fn draw_gauge_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        tile: &crate::pages::view::ResolvedTile,
+        columns: usize,
+        from: f64,
+        maxima: &[f64],
+        accent: Color32,
+    ) {
+        let cols = columns.clamp(1, 6);
+        egui::Grid::new(("page_gauge_grid", tile.id.as_str()))
+            .num_columns(cols)
+            .spacing([self.app.theme.density.card_gap(); 2])
+            .show(ui, |ui| {
+                for (idx, ((sp, label), max)) in tile.members.iter().zip(maxima).enumerate() {
+                    let value = sp
+                        .resolve_metric(&self.snapshot)
+                        .and_then(|m| measured_opt(&m));
+                    let span = (*max - from).max(1e-9);
+                    let frac = value.map(|v| ((v - from) / span).clamp(0.0, 1.0));
+                    let text = value.map_or_else(|| "n/a".to_string(), |v| format!("{v:.0}"));
+                    draw_gauge_ring(ui, frac, &text, label.as_str(), accent);
+                    if (idx + 1).is_multiple_of(cols) {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
     /// `vfdRow` face with layout `strip`: the members side by side with no card (the meter
     /// strip that used to sit above every Dashboard). Uses the app's smoothed meter level
     /// for the sensors it keeps one for.
@@ -6625,9 +6726,11 @@ impl GuiApp {
         &mut self,
         ui: &mut egui::Ui,
         tile: &crate::pages::view::ResolvedTile,
+        meters: &[crate::pages::view::StripMeter],
         positional: bool,
         accent: Color32,
     ) {
+        use crate::pages::view::MeterKind;
         if tile.members.is_empty() {
             hig_card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -6640,25 +6743,25 @@ impl GuiApp {
             .len()
             .min(crate::pages::store::MAX_COLUMNS_PER_ROW);
         ui.columns(n, |cols| {
-            for ((sp, label), col_ui) in tile.members.iter().zip(cols.iter_mut()) {
+            for (((sp, label), meter), col_ui) in
+                tile.members.iter().zip(meters).zip(cols.iter_mut())
+            {
                 let metric = sp.resolve_metric(&self.snapshot);
-                let unit = vfd_unit(sp);
                 let text = metric.map_or_else(
                     || "Unavailable".to_string(),
-                    |m| m.format_with_unit(1, unit),
+                    |m| format_metric_with_unit(&m, meter.unit),
                 );
-                let level = match sp.as_path_string().as_str() {
-                    "cpu/total/utilization" => self.app.cpu_meter.displayed_level,
-                    "memory/system/used_percent" => self.app.mem_meter.displayed_level,
-                    "gpu/0/utilization" => self.app.gpu_meter.displayed_level,
-                    _ => metric
+                let level = match meter.kind {
+                    MeterKind::Cpu => self.app.cpu_meter.displayed_level,
+                    MeterKind::Memory => self.app.mem_meter.displayed_level,
+                    MeterKind::Gpu => self.app.gpu_meter.displayed_level,
+                    MeterKind::Other => metric
                         .and_then(|m| measured_opt(&m))
                         .map_or(0.0, |v| (v / 100.0).clamp(0.0, 1.0)),
                 };
-                let color = tile
-                    .legacy
-                    .as_ref()
-                    .map_or(accent, |lt| self.sensor_accent(lt, sp, 0, accent));
+                let color = meter
+                    .color
+                    .map_or(accent, |[r, g, b]| Color32::from_rgb(r, g, b));
                 draw_single_vfd_bar(
                     col_ui,
                     label.as_str(),
@@ -6728,17 +6831,9 @@ impl GuiApp {
                         .as_ref()
                         .and_then(|v| v.normalized_fraction(100.0))
                         .unwrap_or(0.0);
-                    let unit = if sp.metric.as_str() == "watts" {
-                        "W"
-                    } else if sp.metric.as_str().contains("celsius") {
-                        "C"
-                    } else if sp.metric.as_str() == "mhz" {
-                        "MHz"
-                    } else {
-                        "%"
-                    };
+                    let unit = crate::pages::view::sensor_unit(sp);
                     let text = val
-                        .map(|v| v.format_display(unit))
+                        .map(|v| format_sensor_value(&v, unit))
                         .unwrap_or_else(|| "Unavailable".to_string());
                     let title = if items.len() == 1 {
                         tile.title.as_str()
@@ -6773,22 +6868,9 @@ impl GuiApp {
                     .iter()
                     .map(|(n, c, g)| (n.as_str(), *c, *g))
                     .collect();
-                let unit = expanded.first().map_or("%", |(sp, _)| {
-                    if sp.metric.as_str() == "watts" {
-                        "W"
-                    } else if sp.metric.as_str().contains("celsius") {
-                        "C"
-                    } else if sp.metric.as_str() == "mhz" {
-                        "MHz"
-                    } else if sp.metric.as_str().contains("utilization")
-                        || sp.metric.as_str().contains("percent")
-                        || sp.metric.as_str().contains("residency")
-                    {
-                        "%"
-                    } else {
-                        ""
-                    }
-                });
+                let unit = expanded
+                    .first()
+                    .map_or("%", |(sp, _)| crate::pages::view::chart_unit(sp));
                 let fill_alpha = (tile.config.fill_opacity.clamp(0.0, 1.0) * 255.0) as u8;
                 draw_multi_series_history_canvas(
                     ui,
@@ -6860,7 +6942,7 @@ impl GuiApp {
                         lbl.clone(),
                         col,
                         val_opt
-                            .map(|v| v.format_display("%"))
+                            .map(|v| format_sensor_value(&v, crate::pages::view::sensor_unit(sp)))
                             .unwrap_or_else(|| "n/a".into()),
                     ));
                 }
@@ -7057,18 +7139,10 @@ impl GuiApp {
                     .first()
                     .map(|(s, _)| s.clone())
                     .unwrap_or_else(|| SensorPath::new("soc", "package", "watts"));
-                let unit = if sp.metric.as_str() == "watts" {
-                    "W"
-                } else if sp.metric.as_str().contains("celsius") {
-                    "C"
-                } else if sp.metric.as_str() == "mhz" {
-                    "MHz"
-                } else {
-                    "%"
-                };
+                let unit = crate::pages::view::sensor_unit(&sp);
                 let display = sp
                     .resolve_value_with_hw(&self.snapshot, hw)
-                    .map(|v| v.format_display(unit))
+                    .map(|v| format_sensor_value(&v, unit))
                     .unwrap_or_else(|| "Unavailable".to_string());
                 ui.label(
                     RichText::new(display)
@@ -12453,16 +12527,20 @@ fn draw_stacked_bar(
 }
 
 /// The unit a VFD bar shows for a sensor (same rule as the VFD face).
-fn vfd_unit(sp: &SensorPath) -> &'static str {
-    let m = sp.metric.as_str();
-    if m == "watts" {
-        "W"
-    } else if m.contains("celsius") {
-        "C"
-    } else if m == "mhz" {
-        "MHz"
+/// A metric with its unit. Bytes per second read as KiB/s, MiB/s, GiB/s (`format_bytes`).
+fn format_metric_with_unit(m: &Metric<f64>, unit: &str) -> String {
+    if unit == "B/s" {
+        format!("{}/s", format_metric_bytes(m))
     } else {
-        "%"
+        m.format_with_unit(1, unit)
+    }
+}
+
+/// A sensor value with its unit. Bytes per second read as KiB/s, MiB/s, GiB/s.
+fn format_sensor_value(v: &SensorValue, unit: &str) -> String {
+    match v {
+        SensorValue::Numeric(m) => format_metric_with_unit(m, unit),
+        other => other.format_display(unit),
     }
 }
 

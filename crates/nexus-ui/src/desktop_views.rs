@@ -6048,8 +6048,13 @@ pub fn draw_multi_series_history_canvas(
         );
     }
     if !series.is_empty() && (show_legend || height >= 80.0) {
+        // At most LEGEND_MAX chips, then a "+N" chip; each chip truncates to the tile width
+        // so a long legend never runs past the tile edge.
+        const LEGEND_MAX: usize = 6;
+        let fmt = |v: f64| format_chart_value(v, unit, 1);
+        let chip_max_w = (ui.available_width() - 24.0).max(40.0);
         ui.horizontal_wrapped(|ui| {
-            for &(lbl, col, graph) in series.iter().take(8) {
+            for &(lbl, col, graph) in series.iter().take(LEGEND_MAX) {
                 let mut count = 0usize;
                 let mut sum = 0.0_f64;
                 let mut peak = f64::NEG_INFINITY;
@@ -6069,7 +6074,12 @@ pub fn draw_multi_series_history_canvas(
                     && let Some(cur) = latest
                 {
                     let avg = sum / (count as f64);
-                    format!("{name}: {cur:.1}{unit} (Avg {avg:.1}{unit} · Peak {peak:.1}{unit})")
+                    format!(
+                        "{name}: {} (Avg {} · Peak {})",
+                        fmt(cur),
+                        fmt(avg),
+                        fmt(peak)
+                    )
                 } else {
                     format!("{name}: No data")
                 };
@@ -6085,13 +6095,32 @@ pub fn draw_multi_series_history_canvas(
                             let (dot_r, _) =
                                 ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot_r.center(), 3.6, col);
-                            ui.label(
-                                RichText::new(text)
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(ui.visuals().text_color()),
+                            ui.set_max_width(chip_max_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text)
+                                        .font(FontId::proportional(TEXT_CAPTION))
+                                        .color(ui.visuals().text_color()),
+                                )
+                                .truncate(),
                             );
                         });
                     });
+            }
+            let more = series.len().saturating_sub(LEGEND_MAX);
+            if more > 0 {
+                ui.label(
+                    RichText::new(format!("+{more}"))
+                        .font(FontId::proportional(TEXT_CAPTION))
+                        .color(ui.visuals().weak_text_color()),
+                )
+                .on_hover_text(
+                    series[LEGEND_MAX..]
+                        .iter()
+                        .map(|(l, _, _)| *l)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
             }
         });
         ui.add_space(4.0);
@@ -6212,14 +6241,14 @@ pub fn draw_multi_series_history_canvas(
         painter.text(
             rect.min + Vec2::new(6.0, 4.0),
             egui::Align2::LEFT_TOP,
-            format!("{y_ceiling:.0}{unit}"),
+            format_chart_value(y_ceiling, unit, 0),
             FontId::proportional(TEXT_CAPTION),
             axis_col,
         );
         painter.text(
             Pos2::new(rect.min.x + 6.0, rect.max.y - 4.0),
             egui::Align2::LEFT_BOTTOM,
-            format!("{y_floor:.0}{unit}"),
+            format_chart_value(y_floor, unit, 0),
             FontId::proportional(TEXT_CAPTION),
             axis_col,
         );
@@ -6468,6 +6497,15 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+/// A chart value with its unit. `B/s` reads as KiB/s, MiB/s, GiB/s through `format_bytes`.
+pub fn format_chart_value(v: f64, unit: &str, decimals: usize) -> String {
+    if unit == "B/s" {
+        format!("{}/s", format_bytes(v.max(0.0) as u64))
+    } else {
+        format!("{v:.decimals$}{unit}")
     }
 }
 
