@@ -600,6 +600,10 @@ struct GuiApp {
     /// the Pro tiles; the legacy `page_engine` is kept only for the interim legacy editor.
     dashboard_page: crate::pages::model::Page,
     face_registry: crate::pages::registry::FaceRegistry,
+    /// Render view-model of `dashboard_page`. Rebuilt on page change and on discovery change
+    /// (`page_view_sig`), never per frame (Edit Page spec, risk 8).
+    page_view: Arc<crate::pages::view::ResolvedPage>,
+    page_view_sig: Option<u64>,
     tile_histories: HashMap<CompactString, CompressedHistoryGraph>,
     sensor_histories: HashMap<CompactString, CompressedHistoryGraph>,
     add_tile_title: String,
@@ -1133,6 +1137,8 @@ impl GuiApp {
             pages_dir,
             dashboard_page,
             face_registry,
+            page_view: Arc::default(),
+            page_view_sig: None,
             tile_histories: HashMap::new(),
             sensor_histories: HashMap::new(),
             add_tile_title: "Custom Sensor".to_string(),
@@ -1237,6 +1243,7 @@ impl GuiApp {
             auto_exit_ms,
             skip_save_prefs,
         };
+        app_obj.refresh_page_view(true);
         app_obj.record_all_histories_from_snapshot(&Arc::clone(&app_obj.snapshot), true);
         app_obj.update_live_process_and_health_caches(&Arc::clone(&app_obj.snapshot));
         if initial_view == GuiView::Dest(Destination::DiskSpace) {
@@ -1717,6 +1724,44 @@ impl GuiApp {
 
     fn set_dashboard_page(&mut self, page: crate::pages::model::Page) {
         self.dashboard_page = page;
+        self.refresh_page_view(true);
+    }
+
+    /// Re-resolves the Dashboard page when `force` is set or the set of matchable sensors
+    /// changed. Called where the page or the snapshot changes, never from a draw path.
+    fn refresh_page_view(&mut self, force: bool) {
+        use crate::pages::view::{
+            Discovery, ResolvedRow, core_groups, discovery_signature, legacy_member_label,
+            resolve_page,
+        };
+        let sig = discovery_signature(&self.snapshot);
+        if !force && self.page_view_sig == Some(sig) {
+            return;
+        }
+        let snap = Arc::clone(&self.snapshot);
+        let sensors = SensorRegistry::discover(&snap);
+        let groups = core_groups(&snap);
+        let label = |sp: &SensorPath| legacy_member_label(sp, &snap);
+        let disc = Discovery {
+            sensors: &sensors,
+            groups: &groups,
+            label: &label,
+        };
+        let mut view = resolve_page(&self.dashboard_page, &disc);
+        for row in &mut view.rows {
+            let ResolvedRow::Tiles(cols) = row else {
+                continue;
+            };
+            for tile in cols.iter_mut().flat_map(|c| &mut c.sections).flatten() {
+                tile.subtitle = match (&tile.subtitle_path, &tile.legacy) {
+                    (Some(sp), _) => human_sensor_subtitle(sp, &snap),
+                    (None, Some(lt)) => lt.face.label().to_string(),
+                    (None, None) => tile.face_id.clone(),
+                };
+            }
+        }
+        self.page_view = Arc::new(view);
+        self.page_view_sig = Some(sig);
     }
 
     /// Flip the Dashboard Edit toggle. Returns true when an edit session was committed
@@ -1929,6 +1974,10 @@ impl GuiApp {
             }
         }
 
+        // Sensor keys the legacy tiles record below; the page tiles skip them so one sample is
+        // never pushed twice by the page renderer.
+        let mut legacy_keys: std::collections::HashSet<CompactString> =
+            std::collections::HashSet::new();
         for tile in &self.page_edit.current.tiles {
             for sp in tile
                 .sensors
@@ -1937,10 +1986,12 @@ impl GuiApp {
                 .chain(tile.config.total_sensors.iter())
             {
                 for (expanded_sp, _) in sp.expand(snap) {
+                    let key = CompactString::from(expanded_sp.as_path_string());
+                    legacy_keys.insert(key.clone());
                     if let Some(m) = expanded_sp.resolve_metric(snap) {
                         let hist = self
                             .sensor_histories
-                            .entry(CompactString::from(expanded_sp.as_path_string()))
+                            .entry(key)
                             .or_insert_with(|| CompressedHistoryGraph::new(256));
                         push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
                     }
@@ -1954,6 +2005,37 @@ impl GuiApp {
                 let hist = self
                     .tile_histories
                     .entry(tile.id.clone())
+                    .or_insert_with(|| CompressedHistoryGraph::new(256));
+                push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
+            }
+        }
+
+        // Page tiles: members were expanded when the page view was resolved.
+        let view = Arc::clone(&self.page_view);
+        let mut page_keys: std::collections::HashSet<CompactString> =
+            std::collections::HashSet::new();
+        for tile in view.tiles() {
+            for sp in &tile.all_members {
+                let key = CompactString::from(sp.as_path_string());
+                if legacy_keys.contains(&key) || !page_keys.insert(key.clone()) {
+                    continue;
+                }
+                if let Some(m) = sp.resolve_metric(snap) {
+                    let hist = self
+                        .sensor_histories
+                        .entry(key)
+                        .or_insert_with(|| CompressedHistoryGraph::new(256));
+                    push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
+                }
+            }
+            if let Some(lt) = &tile.legacy
+                && lt.face == FaceKind::CompressedHistoryGraph
+                && let Some((sp, _)) = tile.members.first()
+                && let Some(m) = sp.resolve_metric(snap)
+            {
+                let hist = self
+                    .tile_histories
+                    .entry(lt.id.clone())
                     .or_insert_with(|| CompressedHistoryGraph::new(256));
                 push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
             }
@@ -2032,6 +2114,7 @@ impl GuiApp {
             }
             if self.scrub_index.is_none() {
                 self.snapshot = newest;
+                self.refresh_page_view(false);
                 let snap = Arc::clone(&self.snapshot);
                 self.record_all_histories_from_snapshot(&snap, false);
                 self.update_live_process_and_health_caches(&snap);
@@ -4800,6 +4883,11 @@ impl GuiApp {
 
                     ui.add_space(SPACE_SM);
 
+                    if !self.page_edit.active {
+                        // Viewing: the Pro tiles draw from the Dashboard page.
+                        self.draw_dashboard_page(ui, positional, accent);
+                    } else {
+                    // Editing (interim, until PR 5 parts 3 and 4): the legacy tile grid.
                     let tiles_snapshot = self.page_edit.current.tiles.clone();
                     let mut remove_id: Option<CompactString> = None;
                     let mut move_up_id: Option<CompactString> = None;
@@ -4880,6 +4968,7 @@ impl GuiApp {
                         }
                         self.page_edit.remove_tile(tid.as_str());
                     }
+                    }
                 }
             });
 
@@ -4893,6 +4982,113 @@ impl GuiApp {
         }
 
         dirty
+    }
+
+    /// Draws the Dashboard page rows from the cached view-model. Reads only; no expansion and
+    /// no page clone per frame.
+    fn draw_dashboard_page(&mut self, ui: &mut egui::Ui, positional: bool, accent: Color32) {
+        use crate::pages::view::{ResolvedRow, column_widths, equal_weights};
+        let view = Arc::clone(&self.page_view);
+        for (ri, row) in view.rows.iter().enumerate() {
+            match row {
+                ResolvedRow::Title(text) => {
+                    // The Section header card above already shows the migrated Pro title.
+                    if ri == 0 && text == crate::pages::migrate::PRO_ROW_TITLE {
+                        continue;
+                    }
+                    ui.label(RichText::new(text.as_str()).strong().color(accent));
+                    ui.add_space(SPACE_SM);
+                }
+                ResolvedRow::Tiles(cols) => {
+                    match cols.len() {
+                        0 => continue,
+                        1 => self.draw_page_column(ui, &cols[0], positional, accent),
+                        n if equal_weights(cols) => {
+                            ui.columns(n, |uis| {
+                                for (col, col_ui) in cols.iter().zip(uis.iter_mut()) {
+                                    self.draw_page_column(col_ui, col, positional, accent);
+                                }
+                            });
+                        }
+                        _ => {
+                            let mut weights = [1u8; crate::pages::store::MAX_COLUMNS_PER_ROW];
+                            for (w, c) in weights.iter_mut().zip(cols.iter()) {
+                                *w = c.weight;
+                            }
+                            let k = cols.len().min(weights.len());
+                            let spacing = ui.spacing().item_spacing.x;
+                            let (widths, n) =
+                                column_widths(&weights[..k], ui.available_width(), spacing);
+                            ui.horizontal_top(|ui| {
+                                for (col, width) in cols.iter().zip(widths.iter()).take(n) {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(*width, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_width(*width);
+                                            self.draw_page_column(ui, col, positional, accent);
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(SPACE_SM);
+                }
+            }
+        }
+    }
+
+    fn draw_page_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        col: &crate::pages::view::ResolvedColumn,
+        positional: bool,
+        accent: Color32,
+    ) {
+        let mut first = true;
+        for tile in col.sections.iter().flatten() {
+            if !first {
+                ui.add_space(SPACE_SM);
+            }
+            first = false;
+            self.draw_page_tile(ui, tile, positional, accent);
+        }
+    }
+
+    fn draw_page_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        tile: &crate::pages::view::ResolvedTile,
+        positional: bool,
+        accent: Color32,
+    ) {
+        hig_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if tile.show_title {
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        hig_card_header(ui, tile.title.as_str(), &tile.subtitle, accent);
+                    });
+                });
+            }
+            match &tile.legacy {
+                Some(lt) => {
+                    self.draw_tile_face_body(
+                        ui,
+                        lt,
+                        lt.face,
+                        &tile.members,
+                        positional,
+                        accent,
+                        false,
+                    );
+                }
+                None => {
+                    ui.label(RichText::new("Display style not available").weak());
+                }
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7831,12 +8027,14 @@ impl GuiApp {
                             self.scrub_index = Some(cur_idx);
                             if let Some(f) = self.flight_recorder.get(cur_idx) {
                                 self.snapshot = Arc::clone(f);
+                                self.refresh_page_view(false);
                             }
                         }
                         if ui.button("Resume Live").clicked() {
                             self.scrub_index = None;
                             if let Some(last) = self.flight_recorder.last() {
                                 self.snapshot = Arc::clone(last);
+                                self.refresh_page_view(false);
                             }
                         }
                         if ui.button("Capture & Diff Now").clicked() {

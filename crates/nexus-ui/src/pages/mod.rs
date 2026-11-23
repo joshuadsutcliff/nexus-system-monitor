@@ -8,3 +8,4 @@ pub mod model;
 pub mod patterns;
 pub mod registry;
 pub mod store;
+pub mod view;
