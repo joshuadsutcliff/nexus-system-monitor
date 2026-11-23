@@ -5598,8 +5598,10 @@ impl GuiApp {
             if ranked.is_empty() {
                 ui.label("No active process metrics available in snapshot.");
             } else {
+                // Phase B: no row buttons. A click on the name opens the inspector; the
+                // row's context menu holds Inspect and Throttle.
                 egui::Grid::new("dashboard_top_processes_grid")
-                            .num_columns(5)
+                            .num_columns(4)
                             .striped(true)
                             .spacing([14.0, 0.0])
                             .min_row_height(self.app.theme.density.row_height())
@@ -5608,12 +5610,42 @@ impl GuiApp {
                                 ui.label(RichText::new("Impact").strong());
                                 ui.label(RichText::new("CPU %").strong());
                                 ui.label(RichText::new("Memory").strong());
-                                ui.label(RichText::new("Actions").strong());
                                 ui.end_row();
 
                                 for &(proc_snap, cpu_pct_val, mem_mib, _) in ranked.iter().take(5) {
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(proc_snap.name.as_str()).strong());
+                                        let name = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(proc_snap.name.as_str()).strong(),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(
+                                                "Click to open the Process Inspector. Right-click for more actions.",
+                                            );
+                                        if name.clicked() {
+                                            inspect_action_target = Some(proc_snap.key);
+                                        }
+                                        name.context_menu(|ui| {
+                                            if ui.button("Inspect").clicked() {
+                                                inspect_action_target = Some(proc_snap.key);
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button("Throttle (Nice +10)")
+                                                .on_hover_text(
+                                                    "Lower process scheduling priority (Nice +10, PID+token verified dry-run)",
+                                                )
+                                                .clicked()
+                                            {
+                                                throttle_action_target = Some((
+                                                    proc_snap.key,
+                                                    proc_snap.name.to_string(),
+                                                ));
+                                                ui.close();
+                                            }
+                                        });
                                         ui.label(
                                             RichText::new(format!("PID {}", proc_snap.key.pid))
                                                 .font(FontId::proportional(TEXT_BODY))
@@ -5650,26 +5682,6 @@ impl GuiApp {
                                     let mem_lbl = format!("{mem_mib:.1} MiB");
                                     let mem_frac = (mem_mib / total_mem_mib).clamp(0.0, 1.0) as f32;
                                     draw_inline_hbar(ui, mem_frac, &mem_lbl, accent);
-
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .small_button("Inspect")
-                                            .on_hover_text("Open detailed Process Inspector dossier")
-                                            .clicked()
-                                        {
-                                            inspect_action_target = Some(proc_snap.key);
-                                        }
-                                        if ui
-                                            .small_button("Throttle (Nice +10)")
-                                            .on_hover_text(
-                                                "Lower process scheduling priority (Nice +10, PID+token verified dry-run)",
-                                            )
-                                            .clicked()
-                                        {
-                                            throttle_action_target =
-                                                Some((proc_snap.key, proc_snap.name.to_string()));
-                                        }
-                                    });
                                     ui.end_row();
                                 }
                             });
@@ -7018,7 +7030,7 @@ impl GuiApp {
                     center,
                     egui::Align2::CENTER_CENTER,
                     format!("{total_val:.0}%"),
-                    FontId::new(16.0, FontFamily::Name("led".into())),
+                    FontId::new(TEXT_SECTION, FontFamily::Name("led".into())),
                     accent,
                 );
                 if tile.config.show_legend && !compact {
@@ -7147,7 +7159,7 @@ impl GuiApp {
                 ui.label(
                     RichText::new(display)
                         .font(FontId::new(
-                            if compact { 16.0 } else { 22.0 },
+                            if compact { TEXT_SECTION } else { TEXT_TITLE },
                             FontFamily::Name("led".into()),
                         ))
                         .color(accent),

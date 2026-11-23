@@ -230,7 +230,7 @@ pub fn hig_status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
             ui.add(
                 egui::Label::new(
                     RichText::new(text)
-                        .font(FontId::proportional(12.0))
+                        .font(FontId::proportional(TEXT_CAPTION))
                         .strong()
                         .color(color),
                 )
@@ -6048,13 +6048,18 @@ pub fn draw_multi_series_history_canvas(
         );
     }
     if !series.is_empty() && (show_legend || height >= 80.0) {
-        // At most LEGEND_MAX chips, then a "+N" chip; each chip truncates to the tile width
-        // so a long legend never runs past the tile edge.
+        // One row of chips that fits the tile width; the series that do not fit (or past
+        // LEGEND_MAX) go into a "+N" label that lists them on hover. A first chip wider than
+        // the tile truncates. A long legend never runs past the tile edge.
         const LEGEND_MAX: usize = 6;
         let fmt = |v: f64| format_chart_value(v, unit, 1);
-        let chip_max_w = (ui.available_width() - 24.0).max(40.0);
-        ui.horizontal_wrapped(|ui| {
-            for &(lbl, col, graph) in series.iter().take(LEGEND_MAX) {
+        let font = FontId::proportional(TEXT_CAPTION);
+        let text_col = ui.visuals().text_color();
+        let gap = ui.spacing().item_spacing.x;
+        let avail = ui.available_width();
+        let chips: Vec<(String, Color32, String)> = series
+            .iter()
+            .map(|&(lbl, col, graph)| {
                 let mut count = 0usize;
                 let mut sum = 0.0_f64;
                 let mut peak = f64::NEG_INFINITY;
@@ -6083,6 +6088,35 @@ pub fn draw_multi_series_history_canvas(
                 } else {
                     format!("{name}: No data")
                 };
+                (text, col, name.to_string())
+            })
+            .collect();
+        // Chip width: text + dot (8) + inner gap + margins (2 x 8) + stroke (2).
+        let chip_w = |text: &str| {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), font.clone(), text_col)
+                .size()
+                .x
+                + 8.0
+                + gap
+                + 18.0
+        };
+        let more_w = 36.0;
+        let mut shown = 0usize;
+        let mut used = 0.0_f32;
+        for (i, (text, _, _)) in chips.iter().enumerate().take(LEGEND_MAX) {
+            let w = chip_w(text) + if i > 0 { gap } else { 0.0 };
+            let reserve = if i + 1 < chips.len() { more_w } else { 0.0 };
+            if i > 0 && used + w + reserve > avail {
+                break;
+            }
+            used += w;
+            shown += 1;
+        }
+        let chip_max_w = (avail - 30.0 - if chips.len() > 1 { more_w } else { 0.0 }).max(40.0);
+        ui.horizontal(|ui| {
+            for (text, col, _) in chips.iter().take(shown) {
+                let col = *col;
                 let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28);
                 let border = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 96);
                 egui::Frame::new()
@@ -6098,28 +6132,28 @@ pub fn draw_multi_series_history_canvas(
                             ui.set_max_width(chip_max_w);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(text)
-                                        .font(FontId::proportional(TEXT_CAPTION))
-                                        .color(ui.visuals().text_color()),
+                                    RichText::new(text.as_str())
+                                        .font(font.clone())
+                                        .color(text_col),
                                 )
                                 .truncate(),
                             );
                         });
                     });
             }
-            let more = series.len().saturating_sub(LEGEND_MAX);
+            let more = chips.len().saturating_sub(shown);
             if more > 0 {
                 ui.label(
                     RichText::new(format!("+{more}"))
-                        .font(FontId::proportional(TEXT_CAPTION))
+                        .font(font.clone())
                         .color(ui.visuals().weak_text_color()),
                 )
                 .on_hover_text(
-                    series[LEGEND_MAX..]
+                    chips[shown..]
                         .iter()
-                        .map(|(l, _, _)| *l)
+                        .map(|(t, _, _)| t.as_str())
                         .collect::<Vec<_>>()
-                        .join(", "),
+                        .join("\n"),
                 );
             }
         });
