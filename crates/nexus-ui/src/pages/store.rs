@@ -272,7 +272,7 @@ pub fn sanitize_migrated(page: &mut Page, registry: &FaceRegistry) -> Vec<String
     notes
 }
 
-fn file_name_ok(id: &str) -> bool {
+pub(crate) fn file_name_ok(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -284,7 +284,7 @@ pub fn page_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.json"))
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)
@@ -599,6 +599,10 @@ pub struct Startup {
     pub save_blocked: Option<String>,
     /// Log lines (recoveries, repairs, write failures). Never fatal.
     pub notes: Vec<String>,
+    /// The page index as loaded (or rebuilt), always listing the Dashboard page (PR 7).
+    pub index: PageIndex,
+    /// True when `index.json` was saved by a newer Nexus: no index write is allowed this run.
+    pub index_newer: bool,
 }
 
 /// First-start cutover and normal start in one call.
@@ -623,12 +627,15 @@ pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: 
                 Err(e) => notes.push(format!("could not write {}: {e}", dir.display())),
             }
         }
+        let index = PageIndex::with_pages(vec![page.id.clone()]);
         return Startup {
             page,
             kind: StartupKind::Migrated,
             wrote,
             save_blocked: None,
             notes,
+            index,
+            index_newer: false,
         };
     }
 
@@ -656,6 +663,14 @@ pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: 
             false
         }
     };
+    // The in-memory index always lists the Dashboard page.
+    let dashboard_missing = !index.order.iter().any(|p| p.as_str() == DASHBOARD_PAGE_ID);
+    if dashboard_missing {
+        index.order.insert(0, PageId(DASHBOARD_PAGE_ID.to_string()));
+        if index.start_page.is_none() {
+            index.start_page = Some(PageId(DASHBOARD_PAGE_ID.to_string()));
+        }
+    }
     // A page or index from a newer Nexus: write nothing at all this run.
     if write && !newer && !index_newer {
         if source != PageSource::File || upgraded {
@@ -664,16 +679,7 @@ pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: 
                 Err(e) => notes.push(format!("could not write the recovered page: {e}")),
             }
         }
-        if !index.order.iter().any(|p| p.as_str() == DASHBOARD_PAGE_ID) {
-            index.order.insert(0, PageId(DASHBOARD_PAGE_ID.to_string()));
-            if index.start_page.is_none() {
-                index.start_page = Some(PageId(DASHBOARD_PAGE_ID.to_string()));
-            }
-            match save_index(dir, &index) {
-                Ok(()) => wrote = true,
-                Err(e) => notes.push(format!("could not write the page index: {e}")),
-            }
-        } else if index_rebuilt {
+        if dashboard_missing || index_rebuilt {
             match save_index(dir, &index) {
                 Ok(()) => wrote = true,
                 Err(e) => notes.push(format!("could not write the page index: {e}")),
@@ -686,6 +692,8 @@ pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: 
         wrote,
         save_blocked: newer.then(|| NEWER_PAGE_MESSAGE.to_string()),
         notes,
+        index,
+        index_newer,
     }
 }
 

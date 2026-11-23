@@ -262,9 +262,190 @@ pub fn builtin_dashboard() -> Page {
     page
 }
 
-/// The page a template id builds, for Reset. `None` for an unknown template.
+/// Template ids of the pages Add Page offers (spec, "Pages and templates"). Each template stays
+/// at 8 tiles or fewer.
+pub const PERFORMANCE_TEMPLATE_ID: &str = "builtin.performance";
+pub const THERMALS_TEMPLATE_ID: &str = "builtin.thermals";
+pub const DISK_TEMPLATE_ID: &str = "builtin.disk";
+pub const NETWORK_TEMPLATE_ID: &str = "builtin.network";
+pub const BLANK_TEMPLATE_ID: &str = "builtin.blank";
+
+/// `(template id, page title)` in the order the Add Page dialog lists them. The Dashboard
+/// template is not offered: there is one Dashboard page, and Reset restores it.
+pub const ADD_PAGE_TEMPLATES: &[(&str, &str)] = &[
+    (BLANK_TEMPLATE_ID, "Blank page"),
+    (PERFORMANCE_TEMPLATE_ID, "Performance"),
+    (THERMALS_TEMPLATE_ID, "Thermals"),
+    (DISK_TEMPLATE_ID, "Disk"),
+    (NETWORK_TEMPLATE_ID, "Network"),
+];
+
+fn pattern(expr: &str, label: Option<&str>) -> SensorBinding {
+    SensorBinding {
+        selector: SensorSelector::Pattern {
+            expr: expr.to_string(),
+        },
+        ..binding("cpu/total/utilization", label)
+    }
+}
+
+fn line(title: &str, bindings: Vec<SensorBinding>) -> Tile {
+    let mut t = tile(title, "line", bindings, FaceConfig::default());
+    t.show_title = true;
+    t
+}
+
+fn titled(mut t: Tile) -> Tile {
+    t.show_title = true;
+    t
+}
+
+/// Gives every node a fresh id unique within the page.
+fn unique_ids(page: &mut Page) {
+    let mut taken = HashSet::new();
+    reid_rows(&mut page.rows, &mut taken);
+}
+
+fn template_shell(id: &str, title: &str, rows: Vec<Row>) -> Page {
+    let mut page = Page {
+        title: title.to_string(),
+        template: Some(TemplateId(id.to_string())),
+        template_revision: 1,
+        rows,
+        ..Page::default()
+    };
+    unique_ids(&mut page);
+    page
+}
+
+/// `builtin.performance`: line charts for CPU, memory, GPU, disk IO and network, and a
+/// per-core grid (6 tiles).
+pub fn builtin_performance() -> Page {
+    let cores = titled(tile(
+        "Per-core load",
+        "grid",
+        vec![pattern("cpu/core_*/utilization", None)],
+        FaceConfig {
+            range: fixed_range(),
+            columns: Some(super::model::ColumnsConfig::Count { n: 0 }),
+            nested_face: Some(FaceId("vfdRow".to_string())),
+            ..FaceConfig::default()
+        },
+    ));
+    let rows = vec![
+        row_of(vec![
+            line("CPU", vec![binding("cpu/total/utilization", Some("CPU"))]),
+            line(
+                "Memory",
+                vec![binding("memory/system/used_percent", Some("Used"))],
+            ),
+        ]),
+        row_of(vec![cores]),
+        row_of(vec![
+            line("GPU", vec![binding("gpu/0/utilization", Some("GPU"))]),
+            line(
+                "Disk IO",
+                vec![
+                    pattern("disk/*/read_bps", Some("Read")),
+                    pattern("disk/*/write_bps", Some("Write")),
+                ],
+            ),
+        ]),
+        row_of(vec![line(
+            "Network",
+            vec![
+                pattern("network/*/rx_bps !network/[total]/*", Some("Down")),
+                pattern("network/*/tx_bps !network/[total]/*", Some("Up")),
+            ],
+        )]),
+    ];
+    template_shell(PERFORMANCE_TEMPLATE_ID, "Performance", rows)
+}
+
+/// `builtin.thermals`: thermal grid, package watts and cluster residency (3 tiles).
+pub fn builtin_thermals() -> Page {
+    let grid = titled(tile(
+        "Thermal sensors",
+        "grid",
+        vec![pattern("thermal/*/celsius", None)],
+        FaceConfig {
+            columns: Some(super::model::ColumnsConfig::Count { n: 0 }),
+            nested_face: Some(FaceId("bigNumber".to_string())),
+            ..FaceConfig::default()
+        },
+    ));
+    let watts = titled(tile(
+        "Package watts",
+        "bigNumber",
+        vec![binding("soc/package/watts", Some("Package"))],
+        FaceConfig::default(),
+    ));
+    let clusters = titled(tile(
+        "Cluster residency",
+        "clusterGrid",
+        vec![
+            binding("soc/p_cluster/residency", None),
+            binding("soc/e_cluster/residency", None),
+        ],
+        FaceConfig::default(),
+    ));
+    let rows = vec![row_of(vec![grid]), row_of(vec![watts, clusters])];
+    template_shell(THERMALS_TEMPLATE_ID, "Thermals", rows)
+}
+
+/// `builtin.disk`: per-disk bar, read and write line charts (3 tiles).
+pub fn builtin_disk() -> Page {
+    let bar = titled(tile(
+        "Disk used",
+        "bar",
+        vec![pattern("disk/*/used_percent", None)],
+        FaceConfig {
+            range: fixed_range(),
+            ..FaceConfig::default()
+        },
+    ));
+    let rows = vec![
+        row_of(vec![bar]),
+        row_of(vec![
+            line("Read", vec![pattern("disk/*/read_bps", None)]),
+            line("Write", vec![pattern("disk/*/write_bps", None)]),
+        ]),
+    ];
+    template_shell(DISK_TEMPLATE_ID, "Disk", rows)
+}
+
+/// `builtin.network`: per-interface line charts with the total excluded (2 tiles).
+pub fn builtin_network() -> Page {
+    let rows = vec![row_of(vec![
+        line(
+            "Download",
+            vec![pattern("network/*/rx_bps !network/[total]/*", None)],
+        ),
+        line(
+            "Upload",
+            vec![pattern("network/*/tx_bps !network/[total]/*", None)],
+        ),
+    ])];
+    template_shell(NETWORK_TEMPLATE_ID, "Network", rows)
+}
+
+/// `builtin.blank`: an empty page.
+pub fn builtin_blank() -> Page {
+    template_shell(BLANK_TEMPLATE_ID, "New page", Vec::new())
+}
+
+/// The page a template id builds, for Add Page and Reset. `None` for an unknown template.
+/// The page id is random; the caller sets the real one.
 pub fn template_page(id: &TemplateId) -> Option<Page> {
-    (id.0 == DASHBOARD_TEMPLATE_ID).then(builtin_dashboard)
+    match id.0.as_str() {
+        DASHBOARD_TEMPLATE_ID => Some(builtin_dashboard()),
+        PERFORMANCE_TEMPLATE_ID => Some(builtin_performance()),
+        THERMALS_TEMPLATE_ID => Some(builtin_thermals()),
+        DISK_TEMPLATE_ID => Some(builtin_disk()),
+        NETWORK_TEMPLATE_ID => Some(builtin_network()),
+        BLANK_TEMPLATE_ID => Some(builtin_blank()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -411,5 +592,35 @@ mod tests {
             dashboard_template_rows().len() + migrated_legacy().rows.len()
         );
         assert!(template_page(&TemplateId("builtin.nope".into())).is_none());
+    }
+
+    #[test]
+    fn every_add_page_template_passes_checks_and_round_trips() {
+        let reg = FaceRegistry::builtin();
+        for (id, _) in ADD_PAGE_TEMPLATES {
+            let page = template_page(&TemplateId((*id).to_string())).expect("known template");
+            assert_eq!(page.template.as_ref().map(|t| t.0.as_str()), Some(*id));
+            assert!(tile_count(&page) <= 8, "{id}: {} tiles", tile_count(&page));
+            check_page(&page, &reg).unwrap_or_else(|e| panic!("{id}: {e}"));
+            for r in &page.rows {
+                for c in &r.columns {
+                    for s in &c.sections {
+                        for t in &s.tiles {
+                            assert!(reg.get(&t.face.0).is_some(), "{id}: face {}", t.face.0);
+                        }
+                    }
+                }
+            }
+            let json = page_file_to_json(&PageFile::new(page.clone())).expect("serialize");
+            let back = parse_page_file(json.as_bytes()).expect("parse");
+            assert_eq!(back.page, page, "{id}");
+            // Building a template twice gives distinct node ids.
+            let again = template_page(&TemplateId((*id).to_string())).expect("known");
+            if let (Some(a), Some(b)) = (page.rows.first(), again.rows.first()) {
+                assert_ne!(a.id, b.id, "{id}");
+            }
+        }
+        assert_eq!(builtin_blank().rows.len(), 0);
+        assert!(tile_count(&builtin_performance()) >= 5);
     }
 }

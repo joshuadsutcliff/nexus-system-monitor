@@ -4,6 +4,7 @@
 
 pub mod edit;
 pub mod editor_api;
+pub mod library;
 pub mod migrate;
 pub mod model;
 pub mod patterns;
