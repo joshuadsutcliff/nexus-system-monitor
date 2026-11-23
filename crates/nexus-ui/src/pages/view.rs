@@ -35,10 +35,14 @@ pub enum OverviewTopic {
 pub struct GaugeView {
     /// Lower end of the ring.
     pub from: f64,
-    /// Upper end when there is no Total binding (range maximum, 100 when automatic).
+    /// Upper end when there is no Total binding: the range maximum, or the sensor's default
+    /// maximum when the range is automatic.
     pub to: f64,
     /// The Total binding's first member: its value is the maximum when present.
     pub total: Option<SensorPath>,
+    /// The sensor color of the first Primary member (binding color or member color).
+    /// `None` = the accent color.
+    pub color: Option<[u8; 3]>,
     /// Color the ring by level (high is good) instead of the sensor color.
     pub level_colors: bool,
     /// Draw the plain-language host summary beside the ring.
@@ -300,7 +304,7 @@ pub fn resolve_tile(tile: &Tile, d: &Discovery<'_>) -> ResolvedTile {
         }
     }
 
-    let view = page_face_view(tile, total.first().cloned());
+    let view = page_face_view(tile, total.first().cloned(), &members, &colors, d);
     let legacy = legacy_face(tile).map(|face| {
         let def = TileFaceConfig::default();
         let range = tile.face_config.range.unwrap_or_default();
@@ -369,24 +373,32 @@ fn style_str<'a>(tile: &'a Tile, key: &str) -> Option<&'a str> {
 }
 
 /// The renderer-drawn view of a tile, from its face id and declared style options.
-fn page_face_view(tile: &Tile, total: Option<SensorPath>) -> Option<PageFaceView> {
+fn page_face_view(
+    tile: &Tile,
+    total: Option<SensorPath>,
+    members: &[Member],
+    colors: &HashMap<CompactString, [u8; 3]>,
+    d: &Discovery<'_>,
+) -> Option<PageFaceView> {
     use super::templates::style;
     match tile.face.0.as_str() {
         "gauge" => {
-            let range = tile.face_config.range.unwrap_or(super::model::RangeConfig {
-                auto: true,
-                from: 0.0,
-                to: 100.0,
-            });
-            let (from, to) = if range.auto || range.to <= range.from {
-                (0.0, 100.0)
-            } else {
-                (range.from, range.to)
+            let first = members.first().map(|(sp, _)| sp);
+            let auto_max = first
+                .and_then(|sp| d.sensors.iter().find(|s| &s.path == sp))
+                .map(|s| f64::from(s.default_max))
+                .filter(|m| *m > 0.0)
+                .unwrap_or(100.0);
+            let (from, to) = match tile.face_config.range {
+                Some(r) if !r.auto && r.to > r.from => (r.from, r.to),
+                _ => (0.0, auto_max),
             };
+            let color = first.and_then(|sp| colors.get(sp.as_path_string().as_str()).copied());
             Some(PageFaceView::Gauge(GaugeView {
                 from,
                 to,
                 total,
+                color,
                 level_colors: style_bool(tile, style::GAUGE_LEVEL_COLORS, false),
                 host_summary: style_str(tile, style::GAUGE_CAPTION)
                     == Some(style::GAUGE_CAPTION_HOST_SUMMARY),
@@ -722,7 +734,7 @@ mod tests {
                         path: "cpu/core_0/utilization".into(),
                     },
                     BindingRole::Primary,
-                    None,
+                    Some(Rgb { r: 1, g: 2, b: 3 }),
                 ),
                 binding(
                     SensorSelector::Exact {
@@ -749,6 +761,16 @@ mod tests {
                     Some(SensorPath::new("cpu", "total", "utilization"))
                 );
                 assert!(!g.level_colors && !g.host_summary);
+                assert_eq!(
+                    g.color,
+                    Some([1, 2, 3]),
+                    "the binding color reaches the ring"
+                );
+                assert_eq!(
+                    (g.from, g.to),
+                    (0.0, 100.0),
+                    "automatic range: sensor maximum"
+                );
             }
             other => panic!("gauge expected, got {other:?}"),
         }

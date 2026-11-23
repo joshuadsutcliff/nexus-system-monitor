@@ -5709,13 +5709,8 @@ impl GuiApp {
                 None => ui.visuals().weak_text_color(),
             }
         } else {
-            tile.legacy.as_ref().map_or(accent, |lt| {
-                let key = sp.as_path_string();
-                lt.config
-                    .sensor_colors
-                    .get(key.as_str())
-                    .map_or(accent, |&[r, g, b]| Color32::from_rgb(r, g, b))
-            })
+            g.color
+                .map_or(accent, |[r, gr, b]| Color32::from_rgb(r, gr, b))
         };
         let text = value.map_or_else(|| "n/a".to_string(), |v| format!("{v:.0}"));
         ui.horizontal(|ui| {
