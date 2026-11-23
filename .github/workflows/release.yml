@@ -246,11 +246,14 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
+      # nexus-gui is not built for macOS. Its main() is identical to
+      # nexus-monitor, and the .app never shipped it: Info.plist names
+      # nexus-monitor as CFBundleExecutable.
       - name: Build macOS Apple Silicon (aarch64-apple-darwin)
-        run: cargo build --release --target aarch64-apple-darwin -p nexus-ui --bin nexus-monitor --bin nexus-gui -p nexus-cli --bin nexus --bin nexus-cli
+        run: cargo build --release --target aarch64-apple-darwin -p nexus-ui --bin nexus-monitor -p nexus-cli --bin nexus --bin nexus-cli
 
       - name: Build macOS Intel (x86_64-apple-darwin)
-        run: cargo build --release --target x86_64-apple-darwin -p nexus-ui --bin nexus-monitor --bin nexus-gui -p nexus-cli --bin nexus --bin nexus-cli
+        run: cargo build --release --target x86_64-apple-darwin -p nexus-ui --bin nexus-monitor -p nexus-cli --bin nexus --bin nexus-cli
 
       - name: Install create-dmg
         run: brew install create-dmg || true
@@ -301,6 +304,15 @@ jobs:
           cp README.md LICENSE dist/cli-x64/
           chmod +x dist/cli-x64/nexus dist/cli-x64/nexus-cli
 
+          # Sign the standalone CLI binaries before they are archived, with the
+          # same Developer ID, secure timestamp and hardened runtime as the app.
+          if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+            for BIN in dist/cli-arm64/nexus dist/cli-arm64/nexus-cli dist/cli-x64/nexus dist/cli-x64/nexus-cli; do
+              codesign --force --sign "$CODESIGN_IDENTITY" --timestamp --options runtime "$BIN"
+              codesign --verify --strict --verbose=2 "$BIN"
+            done
+          fi
+
           bash installer/macos/create-app-bundle.sh osx-arm64 "$V" dist/out dist/cli-arm64/nexus target/aarch64-apple-darwin/release
           bash installer/macos/create-app-bundle.sh osx-x64   "$V" dist/out dist/cli-x64/nexus   target/x86_64-apple-darwin/release
 
@@ -322,13 +334,13 @@ jobs:
       - name: Notarize and staple DMGs
         if: env.MACOS_CERT_P12_BASE64 != '' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != ''
         run: |
+          set -euo pipefail
           V="${{ steps.ver.outputs.VERSION }}"
           for DMG in "dist/out/NexusMonitor-MacOS-${V}.dmg" "dist/out/NexusMonitor-MacOS-Intel-${V}.dmg"; do
-            xcrun notarytool submit "$DMG" \
+            bash installer/macos/notarize.sh "$DMG" \
               --apple-id "$APPLE_ID" \
               --team-id "$APPLE_TEAM_ID" \
-              --password "$APPLE_APP_PASSWORD" \
-              --wait
+              --password "$APPLE_APP_PASSWORD"
             xcrun stapler staple "$DMG"
           done
 
@@ -352,15 +364,37 @@ jobs:
             ditto "$MNT/$APP" "$WORK/app/$APP"
             hdiutil detach "$MNT"
             ditto -c -k --keepParent "$WORK/app/$APP" "$WORK/app.zip"
-            xcrun notarytool submit "$WORK/app.zip" \
+            bash installer/macos/notarize.sh "$WORK/app.zip" \
               --apple-id "$APPLE_ID" \
               --team-id "$APPLE_TEAM_ID" \
-              --password "$APPLE_APP_PASSWORD" \
-              --wait
+              --password "$APPLE_APP_PASSWORD"
             xcrun stapler staple "$WORK/app/$APP"
             rm -f "$TARBALL"
             COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$WORK/app" "$APP"
             rm -rf "$WORK"
+          done
+
+      # Notarize the CLI binaries that ship in the NexusCLI tarballs. A bare
+      # Mach-O cannot be stapled, and neither can a tar.gz, so the ticket
+      # stays online only. Gatekeeper fetches it on first run. The binaries
+      # are not changed by notarization, so the tarballs built above already
+      # hold the exact notarized bytes.
+      - name: Notarize CLI binaries
+        if: env.MACOS_CERT_P12_BASE64 != '' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != ''
+        run: |
+          set -euo pipefail
+          for DIR in dist/cli-arm64 dist/cli-x64; do
+            ZIP="$RUNNER_TEMP/$(basename "$DIR")-notarize.zip"
+            rm -f "$ZIP"
+            STAGE="$(mktemp -d)"
+            cp -p "$DIR/nexus" "$DIR/nexus-cli" "$STAGE/"
+            ditto -c -k "$STAGE" "$ZIP"
+            rm -rf "$STAGE"
+            bash installer/macos/notarize.sh "$ZIP" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD"
+            rm -f "$ZIP"
           done
 
       - name: Clean up signing keychain
