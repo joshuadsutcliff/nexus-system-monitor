@@ -104,6 +104,8 @@ pub struct UserPreferences {
     pub popout_pos_x: Option<i32>,
     #[serde(default)]
     pub popout_pos_y: Option<i32>,
+    #[serde(default)]
+    pub density: crate::theme::Density,
 }
 
 impl Default for UserPreferences {
@@ -151,6 +153,7 @@ impl Default for UserPreferences {
             app_columns: default_app_columns(),
             popout_pos_x: None,
             popout_pos_y: None,
+            density: crate::theme::Density::default(),
         }
     }
 }
@@ -331,6 +334,7 @@ impl UserPreferences {
         theme.display_saturation = self.display_saturation.clamp(0.0, 1.5);
         theme.smooth_graph_curves = self.smooth_graph_curves;
         theme.high_frequency_visuals = self.high_frequency_visuals;
+        theme.density = self.density;
     }
 
     pub fn capture_from(
@@ -356,6 +360,7 @@ impl UserPreferences {
             custom_preset: theme.custom_preset.clone(),
             smooth_graph_curves: theme.smooth_graph_curves,
             high_frequency_visuals: theme.high_frequency_visuals,
+            density: theme.density,
             display_saturation: theme.display_saturation.clamp(0.0, 1.5),
             ..Self::default()
         }

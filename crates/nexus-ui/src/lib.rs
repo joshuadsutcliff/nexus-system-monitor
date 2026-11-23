@@ -706,6 +706,32 @@ mod tests {
     }
 
     #[test]
+    fn density_pref_round_trips_and_old_files_default() {
+        use crate::theme::Density;
+        let dir = std::env::temp_dir().join(format!("nexus_density_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        let mut theme = ThemeEngine::new();
+        theme.density = Density::Compact;
+        UserPreferences::capture_from(&theme, 250, &[])
+            .save_to(&path)
+            .unwrap();
+        let loaded = UserPreferences::load_from(&path).unwrap();
+        assert_eq!(loaded.density, Density::Compact);
+        let mut t2 = ThemeEngine::new();
+        loaded.apply_to_theme(&mut t2);
+        assert_eq!(t2.density, Density::Compact);
+        // Old file without the field loads as Comfortable.
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("density");
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        let old = UserPreferences::load_from(&path).unwrap();
+        assert_eq!(old.density, Density::Comfortable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn hig_contrast_palette_and_guidance_card_render_in_dark_and_light() {
         use egui::Color32;
 

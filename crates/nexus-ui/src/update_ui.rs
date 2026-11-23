@@ -37,11 +37,12 @@ pub fn early_action(args: &[String]) -> EarlyAction {
             None => EarlyAction::HelperMalformed,
         };
     }
-    const VALUE_FLAGS: [&str; 4] = [
+    const VALUE_FLAGS: [&str; 5] = [
         "--screenshot-out",
         "--auto-exit-ms",
         "--disk-mode",
         "--view",
+        "--window-size",
     ];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -66,6 +67,7 @@ Options:\n  \
 --disk-mode <1-3>         Initial disk view mode\n  \
 --no-single-instance      Do not use the single-instance guard\n  \
 --view <NAME>             Open a specific view\n  \
+--window-size <WxH>      Initial window size, for example 1280x820\n  \
 -V, --version             Print the version and exit\n  \
 -h, --help                Print this help and exit\n"
     )
@@ -554,6 +556,7 @@ mod tests {
             "--disk-mode",
             "--no-single-instance",
             "--view",
+            "--window-size",
             "--version",
             "--help",
         ] {
