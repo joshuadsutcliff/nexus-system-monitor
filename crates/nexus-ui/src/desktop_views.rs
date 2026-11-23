@@ -6057,40 +6057,37 @@ pub fn draw_multi_series_history_canvas(
         let text_col = ui.visuals().text_color();
         let gap = ui.spacing().item_spacing.x;
         let avail = ui.available_width();
-        let chips: Vec<(String, Color32, String)> = series
-            .iter()
-            .map(|&(lbl, col, graph)| {
-                let mut count = 0usize;
-                let mut sum = 0.0_f64;
-                let mut peak = f64::NEG_INFINITY;
-                let mut latest: Option<f64> = None;
-                for s in &graph.samples {
-                    if let Some(v) = s.value.filter(|v| v.is_finite()) {
-                        count += 1;
-                        sum += v;
-                        if v > peak {
-                            peak = v;
-                        }
-                        latest = Some(v);
+        // Stats are computed only for chips that can be shown (LEGEND_MAX), never for every series.
+        let chip_text = |&(lbl, _col, graph): &(&str, Color32, &CompressedHistoryGraph)| -> String {
+            let mut count = 0usize;
+            let mut sum = 0.0_f64;
+            let mut peak = f64::NEG_INFINITY;
+            let mut latest: Option<f64> = None;
+            for s in &graph.samples {
+                if let Some(v) = s.value.filter(|v| v.is_finite()) {
+                    count += 1;
+                    sum += v;
+                    if v > peak {
+                        peak = v;
                     }
+                    latest = Some(v);
                 }
-                let name = if lbl.is_empty() { "Current" } else { lbl };
-                let text = if count > 0
-                    && let Some(cur) = latest
-                {
-                    let avg = sum / (count as f64);
-                    format!(
-                        "{name}: {} (Avg {} · Peak {})",
-                        fmt(cur),
-                        fmt(avg),
-                        fmt(peak)
-                    )
-                } else {
-                    format!("{name}: No data")
-                };
-                (text, col, name.to_string())
-            })
-            .collect();
+            }
+            let name = if lbl.is_empty() { "Current" } else { lbl };
+            if count > 0
+                && let Some(cur) = latest
+            {
+                let avg = sum / (count as f64);
+                format!(
+                    "{name}: {} (Avg {} · Peak {})",
+                    fmt(cur),
+                    fmt(avg),
+                    fmt(peak)
+                )
+            } else {
+                format!("{name}: No data")
+            }
+        };
         // Chip width: text + dot (8) + inner gap + margins (2 x 8) + stroke (2).
         let chip_w = |text: &str| {
             ui.painter()
@@ -6102,20 +6099,22 @@ pub fn draw_multi_series_history_canvas(
                 + 18.0
         };
         let more_w = 36.0;
-        let mut shown = 0usize;
+        let mut shown_chips: Vec<(String, Color32)> = Vec::new();
         let mut used = 0.0_f32;
-        for (i, (text, _, _)) in chips.iter().enumerate().take(LEGEND_MAX) {
-            let w = chip_w(text) + if i > 0 { gap } else { 0.0 };
-            let reserve = if i + 1 < chips.len() { more_w } else { 0.0 };
+        for (i, item) in series.iter().enumerate().take(LEGEND_MAX) {
+            let text = chip_text(item);
+            let w = chip_w(&text) + if i > 0 { gap } else { 0.0 };
+            let reserve = if i + 1 < series.len() { more_w } else { 0.0 };
             if i > 0 && used + w + reserve > avail {
                 break;
             }
             used += w;
-            shown += 1;
+            shown_chips.push((text, item.1));
         }
-        let chip_max_w = (avail - 30.0 - if chips.len() > 1 { more_w } else { 0.0 }).max(40.0);
+        let shown = shown_chips.len();
+        let chip_max_w = (avail - 30.0 - if series.len() > 1 { more_w } else { 0.0 }).max(40.0);
         ui.horizontal(|ui| {
-            for (text, col, _) in chips.iter().take(shown) {
+            for (text, col) in &shown_chips {
                 let col = *col;
                 let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28);
                 let border = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 96);
@@ -6126,10 +6125,12 @@ pub fn draw_multi_series_history_canvas(
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            // Width is set before the dot is allocated so the truncating
+                            // label starts after the dot instead of under it.
+                            ui.set_max_width(chip_max_w);
                             let (dot_r, _) =
                                 ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot_r.center(), 3.6, col);
-                            ui.set_max_width(chip_max_w);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(text.as_str())
@@ -6141,20 +6142,18 @@ pub fn draw_multi_series_history_canvas(
                         });
                     });
             }
-            let more = chips.len().saturating_sub(shown);
+            let more = series.len().saturating_sub(shown);
             if more > 0 {
                 ui.label(
                     RichText::new(format!("+{more}"))
                         .font(font.clone())
                         .color(ui.visuals().weak_text_color()),
                 )
-                .on_hover_text(
-                    chips[shown..]
-                        .iter()
-                        .map(|(t, _, _)| t.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                );
+                .on_hover_ui(|ui| {
+                    for item in &series[shown..] {
+                        ui.label(chip_text(item));
+                    }
+                });
             }
         });
         ui.add_space(4.0);

@@ -5613,44 +5613,74 @@ impl GuiApp {
                                 ui.end_row();
 
                                 for &(proc_snap, cpu_pct_val, mem_mib, _) in ranked.iter().take(5) {
-                                    ui.horizontal(|ui| {
-                                        let name = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(proc_snap.name.as_str()).strong(),
+                                    // Ids follow the process, not the row slot: the list re-sorts
+                                    // every snapshot, and the menu must not slide to another process.
+                                    ui.push_id(proc_snap.key, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let name = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(proc_snap.name.as_str())
+                                                            .strong(),
+                                                    )
+                                                    .sense(egui::Sense::click()),
                                                 )
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_text(
-                                                "Click to open the Process Inspector. Right-click for more actions.",
-                                            );
-                                        if name.clicked() {
-                                            inspect_action_target = Some(proc_snap.key);
-                                        }
-                                        name.context_menu(|ui| {
-                                            if ui.button("Inspect").clicked() {
-                                                inspect_action_target = Some(proc_snap.key);
-                                                ui.close();
-                                            }
-                                            if ui
-                                                .button("Throttle (Nice +10)")
                                                 .on_hover_text(
-                                                    "Lower process scheduling priority (Nice +10, PID+token verified dry-run)",
-                                                )
-                                                .clicked()
-                                            {
-                                                throttle_action_target = Some((
-                                                    proc_snap.key,
-                                                    proc_snap.name.to_string(),
-                                                ));
-                                                ui.close();
+                                                    "Click to open the Process Inspector. Right-click for more actions.",
+                                                );
+                                            if name.clicked() {
+                                                inspect_action_target = Some(proc_snap.key);
                                             }
-                                        });
-                                        ui.label(
-                                            RichText::new(format!("PID {}", proc_snap.key.pid))
+                                            // Capture the target when the menu opens.
+                                            let target_id = name.id.with("menu_target");
+                                            if name.secondary_clicked() {
+                                                ui.ctx().data_mut(|d| {
+                                                    d.insert_temp(target_id, proc_snap.key)
+                                                });
+                                            }
+                                            name.context_menu(|ui| {
+                                                let captured: Option<ProcessKey> =
+                                                    ui.ctx().data(|d| d.get_temp(target_id));
+                                                let target = resolve_menu_target(
+                                                    captured,
+                                                    self.snapshot.processes.iter().map(|p| p.key),
+                                                );
+                                                let Some(target) = target else {
+                                                    ui.label("Process has exited.");
+                                                    return;
+                                                };
+                                                if ui.button("Inspect").clicked() {
+                                                    inspect_action_target = Some(target);
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .button("Throttle (Nice +10)")
+                                                    .on_hover_text(
+                                                        "Lower process scheduling priority (Nice +10, PID+token verified dry-run)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(p) = self
+                                                        .snapshot
+                                                        .processes
+                                                        .iter()
+                                                        .find(|p| p.key == target)
+                                                    {
+                                                        throttle_action_target =
+                                                            Some((target, p.name.to_string()));
+                                                    }
+                                                    ui.close();
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "PID {}",
+                                                    proc_snap.key.pid
+                                                ))
                                                 .font(FontId::proportional(TEXT_BODY))
                                                 .color(ui.visuals().weak_text_color()),
-                                        );
+                                            );
+                                        });
                                     });
 
                                     let (imp_lbl, imp_col) = if cpu_pct_val >= 35.0 {
@@ -13544,5 +13574,47 @@ fn popout_skin_short_label(skin_id: &str) -> &'static str {
         "mediaPlayer" => "Media Player",
         "com.nexus.wintaskman" => "Win2000",
         _ => "Console",
+    }
+}
+
+/// The process a context-menu action targets: the key captured when the menu opened,
+/// only if that process is still in the live set. `None` means it exited.
+fn resolve_menu_target(
+    captured: Option<ProcessKey>,
+    mut live: impl Iterator<Item = ProcessKey>,
+) -> Option<ProcessKey> {
+    let k = captured?;
+    live.any(|l| l == k).then_some(k)
+}
+
+#[cfg(test)]
+mod menu_target_tests {
+    use super::*;
+
+    fn key(pid: i32) -> ProcessKey {
+        ProcessKey {
+            pid,
+            creation_token_us: 1,
+            uid: None,
+        }
+    }
+
+    #[test]
+    fn menu_action_uses_captured_key_not_row_slot() {
+        let live = [key(2), key(1), key(3)]; // re-sorted since the menu opened
+        assert_eq!(
+            resolve_menu_target(Some(key(1)), live.iter().copied()),
+            Some(key(1))
+        );
+    }
+
+    #[test]
+    fn menu_action_refuses_exited_process() {
+        let live = [key(2), key(3)];
+        assert_eq!(
+            resolve_menu_target(Some(key(1)), live.iter().copied()),
+            None
+        );
+        assert_eq!(resolve_menu_target(None, live.iter().copied()), None);
     }
 }
