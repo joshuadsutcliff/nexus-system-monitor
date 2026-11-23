@@ -9,6 +9,11 @@ on:
         description: 'Release version (e.g. 0.9.0)'
         required: false
         default: '0.9.0'
+      prerelease:
+        description: 'Rehearsal: publish as a GitHub prerelease (never served by releases/latest)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -226,6 +231,7 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -235,7 +241,7 @@ jobs:
       - name: Preflight - require Developer ID and notarization secrets
         run: |
           missing=()
-          for v in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID; do
+          for v in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID UPDATE_SIGNING_KEY; do
             if [[ -z "${!v:-}" ]]; then missing+=("$v"); fi
           done
           if (( ${#missing[@]} > 0 )); then
@@ -610,8 +616,15 @@ jobs:
             exit 1
           fi
 
+      - name: Preflight - require update feed signing key
+        run: |
+          if [[ -z "${UPDATE_SIGNING_KEY:-}" ]]; then
+            echo "::error::Release run (event=${GITHUB_EVENT_NAME}) refuses to publish without a signed update feed. Empty secrets: UPDATE_SIGNING_KEY"
+            exit 1
+          fi
+          echo "UPDATE_SIGNING_KEY is set."
+
       - name: Build and sign update feed
-        if: env.UPDATE_SIGNING_KEY != ''
         run: |
           set -euo pipefail
           TAG_NAME="${GITHUB_REF_NAME}"
@@ -643,10 +656,19 @@ jobs:
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${TAG_NAME}" != v* ]]; then
             TAG_NAME="v${{ github.event.inputs.version || '0.9.0' }}"
+          fi
+          # Rehearsal: a hyphen in the version (v0.9.0-rc.1) or the dispatch
+          # input marks a prerelease. releases/latest never serves those, so
+          # installed apps do not see the rehearsal feed. A full tag never
+          # gets the flag.
+          PRE_ARGS=()
+          if [[ "${TAG_NAME}" == *-* || "${INPUT_PRERELEASE}" == "true" ]]; then
+            PRE_ARGS=(--prerelease)
           fi
           if [[ -f "CHANGELOG.md" ]] && awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md | grep -q '[^[:space:]]'; then
             awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md > /tmp/release-notes.md
@@ -656,12 +678,17 @@ jobs:
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --clobber
+            if (( ${#PRE_ARGS[@]} > 0 )); then
+              gh release edit "$TAG_NAME" --prerelease
+            fi
             if [[ -f /tmp/release-notes.md ]]; then
               gh release edit "$TAG_NAME" --title "Nexus System Monitor $TAG_NAME" --notes-file /tmp/release-notes.md
             fi
           else
             gh release create "$TAG_NAME" \
               --title "Nexus System Monitor $TAG_NAME" \
+              --target "${GITHUB_SHA}" \
+              "${PRE_ARGS[@]}" \
               "${NOTES_ARGS[@]}" \
               $(find release-assets -maxdepth 1 -type f | sort | tr '\n' ' ')
           fi
