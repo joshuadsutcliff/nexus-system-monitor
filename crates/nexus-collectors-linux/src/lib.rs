@@ -1732,6 +1732,164 @@ fn collect_linux_thermals(snap: &mut SystemSnapshot, sampled_at_ns: u64, src_the
     };
 }
 
+/// One GPU row from `nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw`.
+/// Fields the driver reports as `[N/A]` (or that fail to parse) are `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NvidiaGpuSample {
+    pub name: String,
+    pub utilization_percent: Option<f64>,
+    pub memory_used_mib: Option<f64>,
+    pub memory_total_mib: Option<f64>,
+    pub temperature_celsius: Option<f64>,
+    pub power_watts: Option<f64>,
+}
+
+/// `nvidia-smi` arguments used by the poller (one-shot, no header, no units).
+pub const NVIDIA_SMI_ARGS: [&str; 2] = [
+    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+    "--format=csv,noheader,nounits",
+];
+
+fn parse_nvidia_field(field: &str) -> Option<f64> {
+    let f = field.trim();
+    if f.is_empty() || f.starts_with('[') {
+        return None;
+    }
+    f.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Parses `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` output (one line per GPU).
+/// Lines that do not have exactly six comma-separated fields are skipped.
+pub fn parse_nvidia_smi_csv(out: &str) -> Vec<NvidiaGpuSample> {
+    out.lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split(',').collect();
+            if parts.len() != 6 {
+                return None;
+            }
+            let name = parts[0].trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(NvidiaGpuSample {
+                name: name.to_string(),
+                utilization_percent: parse_nvidia_field(parts[1]).map(|v| v.min(100.0)),
+                memory_used_mib: parse_nvidia_field(parts[2]),
+                memory_total_mib: parse_nvidia_field(parts[3]),
+                temperature_celsius: parse_nvidia_field(parts[4]),
+                power_watts: parse_nvidia_field(parts[5]),
+            })
+        })
+        .collect()
+}
+
+/// Background `nvidia-smi` poller. The collector never waits on the child process: it reads the
+/// last cached sample and, when that sample is older than `NVIDIA_REFRESH`, starts a refresh on a
+/// detached thread that kills `nvidia-smi` after `NVIDIA_TIMEOUT`.
+#[cfg(target_os = "linux")]
+mod nvidia_poll {
+    use super::{NVIDIA_SMI_ARGS, NvidiaGpuSample, parse_nvidia_smi_csv};
+    use parking_lot::Mutex;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const NVIDIA_REFRESH: Duration = Duration::from_millis(1500);
+    const NVIDIA_RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
+    const NVIDIA_TIMEOUT: Duration = Duration::from_secs(2);
+    const NVIDIA_MAX_AGE: Duration = Duration::from_secs(10);
+
+    struct Cache {
+        sample: Option<(NvidiaGpuSample, Instant)>,
+        in_flight: bool,
+        last_attempt: Option<Instant>,
+        last_failed: bool,
+    }
+
+    static CACHE: Mutex<Cache> = Mutex::new(Cache {
+        sample: None,
+        in_flight: false,
+        last_attempt: None,
+        last_failed: false,
+    });
+
+    /// True when the proprietary or open NVIDIA kernel driver is loaded.
+    pub fn nvidia_driver_present() -> bool {
+        std::path::Path::new("/proc/driver/nvidia/version").exists()
+    }
+
+    fn run_nvidia_smi() -> Option<Vec<NvidiaGpuSample>> {
+        let mut child = Command::new("nvidia-smi")
+            .args(NVIDIA_SMI_ARGS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + NVIDIA_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let mut out = String::new();
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        Some(parse_nvidia_smi_csv(&out))
+    }
+
+    /// Returns the most recent sample (first GPU) without blocking; kicks off a refresh when due.
+    pub fn latest_sample() -> Option<NvidiaGpuSample> {
+        let now = Instant::now();
+        let mut cache = CACHE.lock();
+        let interval = if cache.last_failed {
+            NVIDIA_RETRY_AFTER_FAILURE
+        } else {
+            NVIDIA_REFRESH
+        };
+        let due = cache
+            .last_attempt
+            .is_none_or(|t| now.duration_since(t) >= interval);
+        if due && !cache.in_flight {
+            cache.in_flight = true;
+            cache.last_attempt = Some(now);
+            let spawned = std::thread::Builder::new()
+                .name("nexus-nvidia-smi".into())
+                .spawn(|| {
+                    let result = run_nvidia_smi().and_then(|v| v.into_iter().next());
+                    let mut c = CACHE.lock();
+                    c.in_flight = false;
+                    c.last_failed = result.is_none();
+                    if let Some(s) = result {
+                        c.sample = Some((s, Instant::now()));
+                    }
+                })
+                .is_ok();
+            if !spawned {
+                cache.in_flight = false;
+                cache.last_failed = true;
+            }
+        }
+        cache
+            .sample
+            .as_ref()
+            .filter(|(_, at)| now.duration_since(*at) <= NVIDIA_MAX_AGE)
+            .map(|(s, _)| s.clone())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn collect_linux_drm_gpu(snap: &mut SystemSnapshot, sampled_at_ns: u64) {
     let src_drm = snap.intern_source("linux.sysfs.drm");
@@ -1762,6 +1920,7 @@ fn collect_linux_drm_gpu(snap: &mut SystemSnapshot, sampled_at_ns: u64) {
     };
 
     let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        apply_nvidia_smi_sample(snap, sampled_at_ns);
         return;
     };
     for entry in entries.flatten() {
@@ -1822,6 +1981,62 @@ fn collect_linux_drm_gpu(snap: &mut SystemSnapshot, sampled_at_ns: u64) {
             }
         }
         break;
+    }
+    apply_nvidia_smi_sample(snap, sampled_at_ns);
+}
+
+/// Fills GPU model, utilization, memory, temperature and power from the cached `nvidia-smi` sample.
+/// The DRM sysfs values win when they were already measured (AMD/Intel); nvidia-smi fills the rest.
+#[cfg(target_os = "linux")]
+fn apply_nvidia_smi_sample(snap: &mut SystemSnapshot, sampled_at_ns: u64) {
+    if !nvidia_poll::nvidia_driver_present() {
+        return;
+    }
+    let Some(sample) = nvidia_poll::latest_sample() else {
+        return;
+    };
+    let src = snap.intern_source("linux.nvidia-smi");
+    let prov = |unit_tag| MetricProvenance {
+        source: src,
+        unit_tag: Some(unit_tag),
+        sampled_at_ns,
+        window_ns: 0,
+        quality: MetricQuality::Authoritative,
+        contributed_by_stale: false,
+    };
+    let is_measured = |m: &Metric<f64>| matches!(m.reading, MetricReading::Measured { .. });
+    snap.system.gpu_model = CompactString::from(sample.name.as_str());
+    if let Some(pct) = sample.utilization_percent
+        && !is_measured(&snap.system.gpu_utilization_percent)
+    {
+        snap.system.gpu_utilization_percent = Metric::measured(pct, prov(UnitTag::PERCENT));
+    }
+    const MIB: f64 = 1024.0 * 1024.0;
+    if let Some(used) = sample.memory_used_mib
+        && !is_measured(&snap.system.gpu_in_use_memory_bytes)
+    {
+        snap.system.gpu_in_use_memory_bytes = Metric::measured(used * MIB, prov(UnitTag::BYTES));
+    }
+    if let Some(total) = sample.memory_total_mib
+        && total > 0.0
+        && !is_measured(&snap.system.gpu_alloc_memory_bytes)
+    {
+        snap.system.gpu_alloc_memory_bytes = Metric::measured(total * MIB, prov(UnitTag::BYTES));
+    }
+    if let Some(w) = sample.power_watts
+        && w > 0.0
+        && !is_measured(&snap.hardware_telemetry.soc_power.gpu_watts)
+    {
+        snap.hardware_telemetry.soc_power.gpu_watts = Metric::measured(w, prov(UnitTag::WATTS));
+    }
+    if let Some(t) = sample.temperature_celsius {
+        snap.hardware_telemetry
+            .thermals
+            .sensors
+            .push(ThermalSensorReading {
+                name: CompactString::const_new("GPU (nvidia-smi)"),
+                celsius: Metric::measured(t, prov(UnitTag::CELSIUS)),
+            });
     }
 }
 
@@ -1923,6 +2138,37 @@ fn freq_mhz_to_band_channel(freq: u32) -> (WifiBand, u32) {
 mod tests {
     use super::*;
     use nexus_core::ValueState;
+
+    #[test]
+    fn nvidia_smi_csv_parses_real_output() {
+        // Captured from an RTX 4070 Ti SUPER (driver with fractional temperature/power).
+        let out = "NVIDIA GeForce RTX 4070 Ti SUPER, 27, 3446, 16376, 38.88, 8.79\n";
+        let v = parse_nvidia_smi_csv(out);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].name, "NVIDIA GeForce RTX 4070 Ti SUPER");
+        assert_eq!(v[0].utilization_percent, Some(27.0));
+        assert_eq!(v[0].memory_used_mib, Some(3446.0));
+        assert_eq!(v[0].memory_total_mib, Some(16376.0));
+        assert_eq!(v[0].temperature_celsius, Some(38.88));
+        assert_eq!(v[0].power_watts, Some(8.79));
+    }
+
+    #[test]
+    fn nvidia_smi_csv_handles_na_multi_gpu_and_garbage() {
+        let out = "NVIDIA A, 5, 100, 8000, 40, [N/A]\nNVIDIA B, [Not Supported], 1, 2, 3, 4\nno fields here\n\n";
+        let v = parse_nvidia_smi_csv(out);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].power_watts, None);
+        assert_eq!(v[1].utilization_percent, None);
+        assert_eq!(v[1].memory_total_mib, Some(2.0));
+        assert!(parse_nvidia_smi_csv("").is_empty());
+        assert!(
+            parse_nvidia_smi_csv(
+                "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."
+            )
+            .is_empty()
+        );
+    }
 
     #[test]
     fn linux_proc_stat_and_meminfo_parsers_preserve_provenance() {
