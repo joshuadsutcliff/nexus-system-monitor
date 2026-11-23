@@ -1,0 +1,31 @@
+[package]
+name = "nexus-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Signed in-app update checks, downloads and install hand-off for Nexus"
+
+[features]
+# Swap the compiled production key for a TEST key read at build time from
+# env NEXUS_UPDATE_TEST_PUBKEY. Never enable in release builds.
+test-feed-key = []
+
+[dependencies]
+ureq = "3"
+minisign-verify = "0.3"
+semver = "1"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+minisign = "=0.10.0"

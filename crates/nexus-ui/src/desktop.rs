@@ -94,6 +94,7 @@ struct TrayMenuState {
     id_open_main: MenuId,
     id_toggle_popout: MenuId,
     id_toggle_gaming: MenuId,
+    id_update: MenuId,
     id_quit: MenuId,
     last_title: String,
 }
@@ -688,6 +689,7 @@ struct GuiApp {
     screenshot_saved: bool,
     auto_exit_ms: Option<u64>,
     skip_save_prefs: bool,
+    update: crate::update_ui::UpdateController,
 }
 
 impl GuiApp {
@@ -883,6 +885,10 @@ impl GuiApp {
         let egui_ctx = egui::Context::default();
         configure_bundled_fonts(&egui_ctx);
         let popout_egui_ctx = egui::Context::default();
+        let mut update = crate::update_ui::UpdateController::new(egui_ctx.clone());
+        if screenshot_out.is_none() && auto_exit_ms.is_none() && !harness.is_test_mode() {
+            update.start_auto_check();
+        }
 
         let painter = tokio_rt.block_on(Painter::new(
             egui_ctx.clone(),
@@ -1111,6 +1117,7 @@ impl GuiApp {
             trace_path_input: String::new(),
             trace_saved_files: list_trace_files(&default_traces_dir()),
             shutdown_done: false,
+            update,
             gaming_mode: GamingModeService::new(journal_path),
             rules_engine,
             autobalance: AutoBalanceService {
@@ -1366,11 +1373,13 @@ impl GuiApp {
         let open_item = MenuItem::new("Open Nexus System Monitor", true, None);
         let popout_item = MenuItem::new("Toggle Popout Mini-Monitor", true, None);
         let gaming_item = MenuItem::new("Toggle Gaming Mode", true, None);
+        let update_item = MenuItem::new("Check for Updates...", true, None);
         let quit_item = MenuItem::new("Quit Nexus System Monitor", true, None);
 
         let id_open_main = open_item.id().clone();
         let id_toggle_popout = popout_item.id().clone();
         let id_toggle_gaming = gaming_item.id().clone();
+        let id_update = update_item.id().clone();
         let id_quit = quit_item.id().clone();
 
         let _ = menu.append(&summary_item);
@@ -1379,6 +1388,7 @@ impl GuiApp {
         let _ = menu.append(&popout_item);
         let _ = menu.append(&gaming_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&update_item);
         let _ = menu.append(&quit_item);
 
         let mut rgba = vec![0u8; 22 * 22 * 4];
@@ -1420,6 +1430,7 @@ impl GuiApp {
                 id_open_main,
                 id_toggle_popout,
                 id_toggle_gaming,
+                id_update,
                 id_quit,
                 last_title: String::new(),
             });
@@ -2897,6 +2908,7 @@ impl GuiApp {
                         self.tokio_rt.handle(),
                         &mut self.action_status,
                         accent,
+                        &mut |ui| self.update.settings_controls(ui),
                     ) {
                         prefs_dirty = true;
                     }
@@ -2909,6 +2921,9 @@ impl GuiApp {
         if self.command_palette_open {
             self.draw_command_palette_modal(ui, accent);
         }
+
+        let update_ctx = ui.ctx().clone();
+        self.update.show(&update_ctx);
 
         if prefs_dirty {
             self.save_preferences();
@@ -8319,7 +8334,10 @@ impl ApplicationHandler<UserEvent> for GuiApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Nexus System Monitor (v0.8.3)")
+            .with_title(format!(
+                "Nexus System Monitor (v{})",
+                env!("CARGO_PKG_VERSION")
+            ))
             .with_inner_size(LogicalSize::new(1280.0, 820.0))
             .with_window_icon(load_winit_window_icon());
         let window = Arc::new(
@@ -8412,12 +8430,13 @@ impl ApplicationHandler<UserEvent> for GuiApp {
             },
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             UserEvent::TrayMenu(menu_id) => {
-                let (open_id, pop_id, gm_id, quit_id) = match &self.tray {
+                let (open_id, pop_id, gm_id, quit_id, update_id) = match &self.tray {
                     Some(t) => (
                         t.id_open_main.clone(),
                         t.id_toggle_popout.clone(),
                         t.id_toggle_gaming.clone(),
                         t.id_quit.clone(),
+                        t.id_update.clone(),
                     ),
                     None => return,
                 };
@@ -8428,6 +8447,12 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     self.sync_popout_window(event_loop);
                 } else if menu_id == gm_id {
                     self.toggle_gaming_mode();
+                } else if menu_id == update_id {
+                    self.activate_main_window();
+                    self.update.request_manual_check();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 } else if menu_id == quit_id {
                     self.on_shutdown();
                     event_loop.exit();
@@ -8670,6 +8695,12 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 let mut full_output = egui_ctx.run_ui(raw_input.take(), |ui| {
                     self.draw_ui(ui);
                 });
+
+                if self.update.take_quit() {
+                    self.on_shutdown();
+                    event_loop.exit();
+                    return;
+                }
 
                 if (
                     self.show_popout_overlay,
@@ -9101,6 +9132,10 @@ fn save_color_image_png(image: &egui::ColorImage, path: &PathBuf) {
 
 /// Entrypoint for `nexus-monitor` / `nexus-gui` desktop binaries.
 pub fn run_desktop_app() {
+    let early_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = crate::update_ui::handle_early_args(&early_args) {
+        std::process::exit(code);
+    }
     let mut screenshot_out: Option<PathBuf> = None;
     let mut auto_exit_ms: Option<u64> = None;
     let mut initial_view = GuiView::Dest(Destination::Summary);

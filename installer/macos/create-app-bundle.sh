@@ -121,6 +121,11 @@ cp -R "${APP_DEST}" "${DMG_STAGING}/${BUNDLE_NAME}"
 if [[ -n "${CLI_BINARY}" && -f "${CLI_BINARY}" ]]; then
   cp "${CLI_BINARY}" "${DMG_STAGING}/nexus"
   chmod +x "${DMG_STAGING}/nexus"
+  # Notarization scans every Mach-O in the DMG, including this root CLI copy.
+  # It needs a Developer ID signature, secure timestamp and hardened runtime.
+  if [[ "${CODESIGN_IDENTITY}" != "-" ]]; then
+    codesign --force --sign "${CODESIGN_IDENTITY}" --timestamp --options runtime "${DMG_STAGING}/nexus"
+  fi
   cat > "${DMG_STAGING}/INSTALL-CLI.txt" << 'EOF'
 Nexus System Monitor — CLI installation
 ========================================
