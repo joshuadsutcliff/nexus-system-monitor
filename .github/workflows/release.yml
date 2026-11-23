@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.8.3)'
+        description: 'Release version (e.g. 0.9.0)'
         required: false
-        default: '0.8.3'
+        default: '0.9.0'
 
 permissions:
   contents: write
@@ -82,7 +82,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.8.3' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Rust toolchain (x64 + ARM64)
@@ -251,7 +251,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.8.3' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Rust toolchain (arm64 + x86_64)
@@ -441,7 +441,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.8.3' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Linux system dependencies
@@ -520,7 +520,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.8.3' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Linux system dependencies
@@ -616,7 +616,7 @@ jobs:
           set -euo pipefail
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${TAG_NAME}" != v* ]]; then
-            TAG_NAME="v${{ github.event.inputs.version || '0.8.3' }}"
+            TAG_NAME="v${{ github.event.inputs.version || '0.9.0' }}"
           fi
           VERSION="${TAG_NAME#v}"
           if [[ -f "CHANGELOG.md" ]] && awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md | grep -q '[^[:space:]]'; then
@@ -646,7 +646,7 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${TAG_NAME}" != v* ]]; then
-            TAG_NAME="v${{ github.event.inputs.version || '0.8.3' }}"
+            TAG_NAME="v${{ github.event.inputs.version || '0.9.0' }}"
           fi
           if [[ -f "CHANGELOG.md" ]] && awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md | grep -q '[^[:space:]]'; then
             awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md > /tmp/release-notes.md
