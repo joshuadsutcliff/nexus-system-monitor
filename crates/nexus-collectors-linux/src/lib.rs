@@ -1413,6 +1413,64 @@ pub fn parse_thermal_millidegrees(content: &str) -> Option<f64> {
     }
 }
 
+/// Reads the CPU package temperature from an hwmon root (normally `/sys/class/hwmon`).
+///
+/// Preference order: AMD `k10temp` `Tctl` (then `Tdie`, then `temp1`), Intel `coretemp`
+/// `Package id 0` (then any `Package id N`). Returns `None` when no such chip exists so callers can
+/// fall back to a generic maximum. Other chips (wifi, nvme, GPU) are never considered.
+pub fn read_cpu_package_temp(hwmon_root: &std::path::Path) -> Option<f64> {
+    let mut best: Option<(u8, f64)> = None;
+    let mut consider = |rank: u8, celsius: f64| {
+        if best.is_none_or(|(r, _)| rank < r) {
+            best = Some((rank, celsius));
+        }
+    };
+    for hw in std::fs::read_dir(hwmon_root).ok()?.flatten() {
+        let dir = hw.path();
+        let Ok(chip) = std::fs::read_to_string(dir.join("name")) else {
+            continue;
+        };
+        let chip = chip.trim();
+        if chip != "k10temp" && chip != "coretemp" {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let fname = f.file_name();
+            let Some(fname) = fname.to_str() else {
+                continue;
+            };
+            let Some(prefix) = fname
+                .strip_prefix("temp")
+                .and_then(|r| r.strip_suffix("_input"))
+            else {
+                continue;
+            };
+            let Some(celsius) = std::fs::read_to_string(f.path())
+                .ok()
+                .and_then(|t| parse_thermal_millidegrees(&t))
+            else {
+                continue;
+            };
+            let label = std::fs::read_to_string(dir.join(format!("temp{prefix}_label")))
+                .map(|l| l.trim().to_string())
+                .unwrap_or_default();
+            let rank = match (chip, label.as_str(), prefix) {
+                ("k10temp", "Tctl", _) => 0,
+                ("k10temp", "Tdie", _) => 1,
+                ("k10temp", "", "1") => 2,
+                ("coretemp", "Package id 0", _) => 0,
+                ("coretemp", l, _) if l.starts_with("Package id") => 1,
+                _ => continue,
+            };
+            consider(rank, celsius);
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
 #[cfg(target_os = "linux")]
 fn linux_page_and_clk_tck() -> (u64, u64) {
     // SAFETY: `sysconf(_SC_PAGESIZE)` and `sysconf(_SC_CLK_TCK)` are thread-safe POSIX queries.
@@ -1725,6 +1783,16 @@ fn collect_linux_thermals(snap: &mut SystemSnapshot, sampled_at_ns: u64, src_the
             acc
         }
     });
+    // The CPU value must come from the CPU package sensor; a wifi or nvme chip can be hotter than
+    // the die and must not drive it. Fall back to the generic maximum only when no CPU chip exists.
+    let cpu_temp = read_cpu_package_temp(std::path::Path::new("/sys/class/hwmon"));
+    if let Some(t) = cpu_temp {
+        sensors.push(ThermalSensorReading {
+            name: CompactString::const_new("CPU Package"),
+            celsius: Metric::measured(t, prov),
+        });
+    }
+    let max_temp = cpu_temp.or(max_temp);
     snap.hardware_telemetry.thermals.sensors = sensors;
     snap.hardware_telemetry.thermals.max_die_celsius = match max_temp {
         Some(t) => Metric::measured(t, prov),
@@ -2138,6 +2206,84 @@ fn freq_mhz_to_band_channel(freq: u32) -> (WifiBand, u32) {
 mod tests {
     use super::*;
     use nexus_core::ValueState;
+
+    fn fake_hwmon(root: &std::path::Path, idx: u32, chip: &str, temps: &[(&str, &str, &str)]) {
+        let d = root.join(format!("hwmon{idx}"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("name"), format!("{chip}\n")).unwrap();
+        for (n, label, milli) in temps {
+            std::fs::write(d.join(format!("temp{n}_input")), format!("{milli}\n")).unwrap();
+            if !label.is_empty() {
+                std::fs::write(d.join(format!("temp{n}_label")), format!("{label}\n")).unwrap();
+            }
+        }
+    }
+
+    fn fake_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("nexus-hwmon-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn cpu_temp_prefers_k10temp_tctl_over_hotter_wifi_and_nvme() {
+        let root = fake_root("amd");
+        fake_hwmon(&root, 0, "nvme", &[("1", "Composite", "61900")]);
+        fake_hwmon(&root, 1, "iwlwifi_1", &[("1", "", "72000")]);
+        fake_hwmon(
+            &root,
+            2,
+            "k10temp",
+            &[("1", "Tctl", "50000"), ("3", "Tccd1", "48500")],
+        );
+        assert_eq!(read_cpu_package_temp(&root), Some(50.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cpu_temp_uses_coretemp_package_id_0() {
+        let root = fake_root("intel");
+        fake_hwmon(&root, 0, "iwlwifi_1", &[("1", "", "80000")]);
+        fake_hwmon(
+            &root,
+            1,
+            "coretemp",
+            &[
+                ("1", "Package id 0", "55000"),
+                ("2", "Core 0", "70000"),
+                ("3", "Core 1", "52000"),
+            ],
+        );
+        assert_eq!(read_cpu_package_temp(&root), Some(55.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cpu_temp_none_without_cpu_chip() {
+        let root = fake_root("none");
+        fake_hwmon(&root, 0, "iwlwifi_1", &[("1", "", "37000")]);
+        fake_hwmon(&root, 1, "nvme", &[("1", "Composite", "41000")]);
+        assert_eq!(read_cpu_package_temp(&root), None);
+        assert_eq!(
+            read_cpu_package_temp(std::path::Path::new("/nonexistent-nexus-hwmon")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cpu_temp_falls_back_within_k10temp() {
+        let root = fake_root("tdie");
+        fake_hwmon(
+            &root,
+            0,
+            "k10temp",
+            &[("1", "Tdie", "45000"), ("2", "Tccd1", "60000")],
+        );
+        assert_eq!(read_cpu_package_temp(&root), Some(45.0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn nvidia_smi_csv_parses_real_output() {
