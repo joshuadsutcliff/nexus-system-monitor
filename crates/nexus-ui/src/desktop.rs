@@ -5933,8 +5933,19 @@ impl GuiApp {
                 hig_status_pill(ui, &format!("Total Processes: {total_procs}"), accent);
                 hig_status_pill(ui, &format!("User Apps: {user_procs}"), hig_blue(ui));
                 hig_status_pill(ui, &format!("System Daemons: {daemon_procs}"), hig_gray(ui));
-                hig_status_pill(ui, &format!("CPU Leader: {cpu_leader}"), hig_amber(ui));
-                hig_status_pill(ui, &format!("Memory Leader: {mem_leader}"), hig_purple(ui));
+            });
+            ui.add_space(SPACE_XS);
+            ui.horizontal_wrapped(|ui| {
+                hig_status_pill(
+                    ui,
+                    &format!("CPU Leader: {}", shorten_leader(&cpu_leader)),
+                    hig_amber(ui),
+                );
+                hig_status_pill(
+                    ui,
+                    &format!("Memory Leader: {}", shorten_leader(&mem_leader)),
+                    hig_purple(ui),
+                );
             });
         });
         ui.add_space(8.0);
@@ -8205,6 +8216,18 @@ impl GuiApp {
                 self.action_status = format!("Refused action on PID {}: {e}", key.pid);
             }
         }
+    }
+}
+
+/// Keeps a "name (value)" leader chip short so it never wraps inside a narrow card.
+fn shorten_leader(text: &str) -> String {
+    const MAX_CHARS: usize = 28;
+    match text.rsplit_once(" (") {
+        Some((name, value)) if name.chars().count() > MAX_CHARS - 8 => {
+            let head: String = name.chars().take(MAX_CHARS - 9).collect();
+            format!("{head}… ({value}")
+        }
+        _ => text.to_string(),
     }
 }
 
