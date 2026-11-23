@@ -81,6 +81,7 @@ fn catalog_extras() -> Vec<TableColumnConfig> {
         mk("resident", "Resident Memory"),
         mk("disk_read", "Disk Read"),
         mk("disk_write", "Disk Write"),
+        mk("cpu_history", "CPU History"),
     ]
 }
 

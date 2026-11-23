@@ -102,6 +102,9 @@ pub struct UserPreferences {
     pub app_columns: Vec<TableColumnConfig>,
     #[serde(default)]
     pub process_show_filter: crate::table_header::ShowFilter,
+    /// Processes table shows the parent-child tree (step 7c). Off means List.
+    #[serde(default)]
+    pub process_tree_mode: bool,
     #[serde(default)]
     pub popout_pos_x: Option<i32>,
     #[serde(default)]
@@ -157,6 +160,7 @@ impl Default for UserPreferences {
             process_columns: default_process_columns(),
             app_columns: default_app_columns(),
             process_show_filter: crate::table_header::ShowFilter::default(),
+            process_tree_mode: false,
             popout_pos_x: None,
             popout_pos_y: None,
             density: crate::theme::Density::default(),

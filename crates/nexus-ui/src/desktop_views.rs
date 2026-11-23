@@ -1152,23 +1152,50 @@ pub struct ProcessSparklineHistory {
 
 impl ProcessSparklineHistory {
     pub fn push(&mut self, cpu_pct: f64, mem_mib: f64) {
-        if self.cpu.len() >= 30 {
-            self.cpu.pop_front();
-        }
-        self.cpu.push_back(if cpu_pct.is_finite() {
-            cpu_pct.max(0.0)
-        } else {
-            0.0
-        });
-        if self.mem_mib.len() >= 30 {
-            self.mem_mib.pop_front();
-        }
-        self.mem_mib.push_back(if mem_mib.is_finite() {
-            mem_mib.max(0.0)
-        } else {
-            0.0
-        });
+        use crate::process_details::{HISTORY_SAMPLES, push_bounded};
+        push_bounded(&mut self.cpu, cpu_pct, HISTORY_SAMPLES);
+        push_bounded(&mut self.mem_mib, mem_mib, HISTORY_SAMPLES);
     }
+}
+
+/// History line in chart colours: View background for the track, the focus colour for the line.
+/// Under a KDE scheme these are the scheme roles. `scale_100` pins the top to 100.
+pub fn draw_history_line(
+    ui: &mut egui::Ui,
+    values: &VecDeque<f64>,
+    size: Vec2,
+    scale_100: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(3), chart_bar_canvas_bg(ui));
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, chart_bar_grid(ui)),
+    );
+    if values.len() >= 2 {
+        let y_max = if scale_100 {
+            100.0
+        } else {
+            values.iter().copied().fold(1.0_f64, f64::max)
+        };
+        let n = values.len();
+        let pts: Vec<Pos2> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let nx = (i as f32) / ((n - 1) as f32);
+                let ny = (v / y_max).clamp(0.0, 1.0) as f32;
+                Pos2::new(
+                    rect.min.x + nx * rect.width(),
+                    rect.max.y - ny * rect.height(),
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(1.4, hig_blue(ui))));
+    }
+    resp
 }
 
 pub fn draw_inline_sparkline(

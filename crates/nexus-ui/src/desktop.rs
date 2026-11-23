@@ -29,7 +29,8 @@ use crate::shaders::{
     SHADER_VECTOR_TUNNEL_WGSL,
 };
 use crate::theme::spacing::{
-    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, TEXT_TITLE,
+    ROW_HEIGHT, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION,
+    TEXT_TITLE,
 };
 use crate::theme::{CrystalGlassPreset, ResolvedPopoutView, ThemePresetMetadata};
 use crate::views::{Destination, ProcessGroupingMode};
@@ -680,6 +681,7 @@ struct GuiApp {
     disk_hovered_category: Option<DiskCategory>,
     disk_scan_path_input: String,
     storage_inspector: Vec<StorageInspectorEntry>,
+    proc_details: crate::process_details::DetailsCache,
     storage_inspector_slot: Arc<Mutex<Option<Vec<StorageInspectorEntry>>>>,
     storage_inspector_loading: bool,
     treemap_rects: Vec<TreemapRect>,
@@ -1029,6 +1031,7 @@ impl GuiApp {
         }
 
         app.process_table.show_filter = saved_prefs.process_show_filter;
+        app.process_table.set_tree(saved_prefs.process_tree_mode);
         let preset_json_buf = app.theme.export_active_preset_json().unwrap_or_default();
         let mut color_wheel = ColorWheelState::new();
         color_wheel.sync_from_meta(&active_meta);
@@ -1189,6 +1192,7 @@ impl GuiApp {
             disk_hovered_category: None,
             disk_scan_path_input: scan_target.display().to_string(),
             storage_inspector: Vec::new(),
+            proc_details: crate::process_details::DetailsCache::default(),
             storage_inspector_slot: Arc::new(Mutex::new(None)),
             storage_inspector_loading: false,
             treemap_rects: Vec::new(),
@@ -1383,6 +1387,7 @@ impl GuiApp {
         prefs.saved_custom_presets = self.saved_custom_presets.clone();
         prefs.process_columns = self.platform_cache.process_columns.clone();
         prefs.process_show_filter = self.app.process_table.show_filter;
+        prefs.process_tree_mode = self.app.process_table.is_tree();
         prefs.app_columns = self.platform_cache.app_columns.clone();
         prefs.popout_pos_x = self.popout_pos_x;
         prefs.popout_pos_y = self.popout_pos_y;
@@ -1900,15 +1905,13 @@ impl GuiApp {
     }
 
     fn update_live_process_and_health_caches(&mut self, snap: &SystemSnapshot) {
-        let live_keys: std::collections::HashSet<ProcessKey> = snap
-            .processes
-            .iter()
-            .chain(snap.exited_processes.iter())
-            .map(|p| p.key)
-            .collect();
-        self.platform_cache
-            .process_sparklines
-            .retain(|k, _| live_keys.contains(k));
+        let live_keys: std::collections::HashSet<ProcessKey> =
+            snap.processes.iter().map(|p| p.key).collect();
+        crate::process_details::evict_missing(
+            &mut self.platform_cache.process_sparklines,
+            &live_keys,
+        );
+        self.proc_details.retain_live(&live_keys);
         for p in &snap.processes {
             let cpu_val = match p.cpu_percent.reading {
                 MetricReading::Measured { value, .. } if value.is_finite() => value,
@@ -2608,6 +2611,13 @@ impl GuiApp {
                         });
                     });
                 });
+        }
+
+        // Bottom details pane for the Processes table (step 7c)
+        if self.active_view == GuiView::Dest(Destination::Processes)
+            && self.app.process_table.details_open
+        {
+            self.draw_process_details_pane(ui);
         }
 
         // Right Non-Modal Tile Configure Drawer (`PageEditSession`) in Summary View
@@ -5961,20 +5971,25 @@ impl GuiApp {
                     .grouping_mode
                     .unwrap_or(ProcessGroupingMode::Flat);
                 if ui
-                    .selectable_label(cur_mode == ProcessGroupingMode::Flat, "Flat")
+                    .selectable_label(cur_mode == ProcessGroupingMode::Flat, "List")
+                    .on_hover_text("One row per process.")
                     .clicked()
                 {
-                    self.app.process_table.grouping_mode = Some(ProcessGroupingMode::Flat);
+                    self.app.process_table.set_tree(false);
+                    cols_dirty = true;
                 }
                 if ui
                     .selectable_label(
                         cur_mode == ProcessGroupingMode::ParentChildHierarchy,
-                        "Parent-Child Tree",
+                        "Tree",
+                    )
+                    .on_hover_text(
+                        "Processes under their parent. A closed node adds up its children.",
                     )
                     .clicked()
                 {
-                    self.app.process_table.grouping_mode =
-                        Some(ProcessGroupingMode::ParentChildHierarchy);
+                    self.app.process_table.set_tree(true);
+                    cols_dirty = true;
                 }
                 if ui
                     .selectable_label(
@@ -6005,6 +6020,13 @@ impl GuiApp {
                             }
                         }
                     });
+                if ui
+                    .selectable_label(self.app.process_table.details_open, "Details")
+                    .on_hover_text("Show details for the selected process. Enter also opens it.")
+                    .clicked()
+                {
+                    self.app.process_table.details_open = !self.app.process_table.details_open;
+                }
                 if ui
                     .selectable_label(self.platform_cache.column_catalog_open, "Columns...")
                     .clicked()
@@ -6059,6 +6081,7 @@ impl GuiApp {
             let row_order: Vec<ProcessKey> = rows.iter().take(60).map(|r| r.snapshot.key).collect();
             self.app.process_table.selection.prune(&row_order);
             let mut chosen_action: Option<ProcessRowAction> = None;
+            let mut toggle_node: Option<ProcessKey> = None;
             {
                 let n_sel = self.app.process_table.selection.len();
                 ui.horizontal_wrapped(|ui| {
@@ -6241,6 +6264,11 @@ impl GuiApp {
                                 let cpu_pct =
                                     measured_opt(&row.snapshot.cpu_percent).unwrap_or(0.0);
                                 let mem_mib = metric_mib(&row.snapshot.phys_footprint_bytes);
+                                // A closed tree node shows its own numbers plus its children.
+                                let is_agg = row.agg_cpu_percent.is_some();
+                                let cpu_disp = row.agg_cpu_percent.unwrap_or(cpu_pct);
+                                let mem_disp =
+                                    row.agg_mem_bytes.map_or(mem_mib, |b| b / (1024.0 * 1024.0));
 
                                 for col in &visible_cols {
                                     match col.id.as_str() {
@@ -6253,17 +6281,86 @@ impl GuiApp {
                                             );
                                         }
                                         "name" => {
-                                            let indent =
-                                                if row.depth > 0 { "  └─ " } else { "" };
                                             let key = row.snapshot.key;
-                                            let resp = ui.selectable_label(
-                                                is_sel,
-                                                RichText::new(format!(
-                                                    "{indent}{}",
-                                                    row.snapshot.name
-                                                ))
-                                                .color(name_color),
-                                            );
+                                            let tree_mode = self.app.process_table.is_tree();
+                                            let resp = ui
+                                                .horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = SPACE_XS;
+                                                    if tree_mode {
+                                                        ui.add_space(row.depth as f32 * SPACE_MD);
+                                                        if row.tree_child_count > 0 {
+                                                            let (r, d) = ui.allocate_exact_size(
+                                                                Vec2::splat(SPACE_MD),
+                                                                egui::Sense::click(),
+                                                            );
+                                                            let col = if d.hovered() {
+                                                                ui.visuals().strong_text_color()
+                                                            } else {
+                                                                ui.visuals().weak_text_color()
+                                                            };
+                                                            let c = r.center();
+                                                            let h = SPACE_XS;
+                                                            let pts = if row.tree_collapsed {
+                                                                vec![
+                                                                    Pos2::new(
+                                                                        c.x - h * 0.5,
+                                                                        c.y - h,
+                                                                    ),
+                                                                    Pos2::new(
+                                                                        c.x - h * 0.5,
+                                                                        c.y + h,
+                                                                    ),
+                                                                    Pos2::new(c.x + h * 0.75, c.y),
+                                                                ]
+                                                            } else {
+                                                                vec![
+                                                                    Pos2::new(
+                                                                        c.x - h,
+                                                                        c.y - h * 0.5,
+                                                                    ),
+                                                                    Pos2::new(
+                                                                        c.x + h,
+                                                                        c.y - h * 0.5,
+                                                                    ),
+                                                                    Pos2::new(c.x, c.y + h * 0.75),
+                                                                ]
+                                                            };
+                                                            ui.painter().add(
+                                                                egui::Shape::convex_polygon(
+                                                                    pts,
+                                                                    col,
+                                                                    Stroke::NONE,
+                                                                ),
+                                                            );
+                                                            if d.on_hover_text(
+                                                                if row.tree_collapsed {
+                                                                    "Expand"
+                                                                } else {
+                                                                    "Collapse"
+                                                                },
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                toggle_node = Some(key);
+                                                            }
+                                                        } else {
+                                                            ui.add_space(SPACE_MD);
+                                                        }
+                                                    }
+                                                    let label = if row.tree_collapsed {
+                                                        format!(
+                                                            "{}  ({} children)",
+                                                            row.snapshot.name, row.tree_child_count
+                                                        )
+                                                    } else {
+                                                        row.snapshot.name.to_string()
+                                                    };
+                                                    ui.selectable_label(
+                                                        is_sel,
+                                                        RichText::new(label).color(name_color),
+                                                    )
+                                                })
+                                                .inner;
                                             if resp.clicked() {
                                                 self.app
                                                     .process_table
@@ -6324,6 +6421,18 @@ impl GuiApp {
                                                 metric_mib(&row.snapshot.resident_bytes)
                                             ));
                                         }
+                                        "cpu_history" => {
+                                            if let Some(sp) = spark {
+                                                crate::desktop_views::draw_history_line(
+                                                    ui,
+                                                    &sp.cpu,
+                                                    Vec2::new(ROW_HEIGHT * 2.5, SPACE_LG),
+                                                    false,
+                                                );
+                                            } else {
+                                                ui.label("-");
+                                            }
+                                        }
                                         "disk_read" => {
                                             ui.label(format!(
                                                 "{:.1} MiB",
@@ -6337,7 +6446,7 @@ impl GuiApp {
                                             ));
                                         }
                                         "mem" => {
-                                            let label = format!("{mem_mib:.1} MiB");
+                                            let label = format!("{mem_disp:.1} MiB");
                                             let mem_bg = srgb_rgba_to_color32(row.mem_heat_rgba);
                                             egui::Frame::new()
                                                 .fill(mem_bg)
@@ -6345,7 +6454,9 @@ impl GuiApp {
                                                 .inner_margin(egui::Margin::symmetric(4, 2))
                                                 .show(ui, |ui| match col.style {
                                                     ColumnDisplayStyle::LineChart
-                                                    | ColumnDisplayStyle::LineChartScaled100 => {
+                                                    | ColumnDisplayStyle::LineChartScaled100
+                                                        if !is_agg =>
+                                                    {
                                                         if let Some(sp) = spark {
                                                             draw_inline_sparkline(
                                                                 ui,
@@ -6359,7 +6470,7 @@ impl GuiApp {
                                                         }
                                                     }
                                                     ColumnDisplayStyle::HorizontalBar => {
-                                                        let frac = (mem_mib / total_mem_mib)
+                                                        let frac = (mem_disp / total_mem_mib)
                                                             .clamp(0.0, 1.0)
                                                             as f32;
                                                         draw_inline_hbar(ui, frac, &label, accent);
@@ -6370,15 +6481,18 @@ impl GuiApp {
                                                 });
                                         }
                                         "cpu" => {
-                                            let label =
-                                                row.snapshot.cpu_percent.format_with_unit(1, "%");
+                                            let label = if is_agg {
+                                                format!("{cpu_disp:.1}%")
+                                            } else {
+                                                row.snapshot.cpu_percent.format_with_unit(1, "%")
+                                            };
                                             let cpu_bg = srgb_rgba_to_color32(row.cpu_heat_rgba);
                                             egui::Frame::new()
                                                 .fill(cpu_bg)
                                                 .corner_radius(CornerRadius::same(4))
                                                 .inner_margin(egui::Margin::symmetric(4, 2))
                                                 .show(ui, |ui| match col.style {
-                                                    ColumnDisplayStyle::LineChart => {
+                                                    ColumnDisplayStyle::LineChart if !is_agg => {
                                                         if let Some(sp) = spark {
                                                             draw_inline_sparkline(
                                                                 ui, &sp.cpu, false, &label, accent,
@@ -6387,7 +6501,9 @@ impl GuiApp {
                                                             ui.label(label);
                                                         }
                                                     }
-                                                    ColumnDisplayStyle::LineChartScaled100 => {
+                                                    ColumnDisplayStyle::LineChartScaled100
+                                                        if !is_agg =>
+                                                    {
                                                         if let Some(sp) = spark {
                                                             draw_inline_sparkline(
                                                                 ui, &sp.cpu, true, &label, accent,
@@ -6399,7 +6515,7 @@ impl GuiApp {
                                                     ColumnDisplayStyle::HorizontalBar => {
                                                         draw_inline_hbar(
                                                             ui,
-                                                            (cpu_pct / 100.0) as f32,
+                                                            (cpu_disp / 100.0) as f32,
                                                             &label,
                                                             accent,
                                                         );
@@ -6419,6 +6535,9 @@ impl GuiApp {
                         });
                 });
 
+            if let Some(k) = toggle_node {
+                self.app.process_table.toggle_tree_node(&k);
+            }
             if chosen_action.is_none() {
                 chosen_action = self.handle_process_keys(ui.ctx(), &row_order);
             }
@@ -6428,6 +6547,110 @@ impl GuiApp {
             }
         });
         cols_dirty
+    }
+
+    /// Resizable bottom pane for the primary selection. Slow facts come from a worker thread.
+    fn draw_process_details_pane(&mut self, ui: &mut egui::Ui) {
+        self.proc_details.poll();
+        let key = self.app.process_table.selection.primary().copied();
+        egui::Panel::bottom("nexus_process_details")
+            .resizable(true)
+            .default_size(ROW_HEIGHT * 6.0)
+            .min_size(ROW_HEIGHT * 3.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Details")
+                            .font(FontId::proportional(TEXT_SECTION))
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            self.app.process_table.details_open = false;
+                        }
+                    });
+                });
+                let weak = ui.visuals().weak_text_color();
+                let proc_snap = key.and_then(|k| {
+                    self.snapshot
+                        .processes
+                        .iter()
+                        .chain(self.snapshot.exited_processes.iter())
+                        .find(|p| p.key == k)
+                        .cloned()
+                });
+                let (Some(key), Some(p)) = (key, proc_snap) else {
+                    ui.label(RichText::new("Select a process to see its details.").color(weak));
+                    return;
+                };
+                self.proc_details.request(key, ui.ctx());
+                let det = self.proc_details.get(&key).cloned();
+                let spark = self.platform_cache.process_sparklines.get(&key).cloned();
+                let pending = det.is_none();
+                let det = det.unwrap_or_default();
+                let na = if pending {
+                    "Loading..."
+                } else {
+                    "Not available"
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("process_details_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            egui::Grid::new("process_details_grid")
+                                .num_columns(2)
+                                .spacing([SPACE_MD, SPACE_XS])
+                                .show(ui, |ui| {
+                                    let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                                        ui.label(RichText::new(k).color(weak));
+                                        ui.add(egui::Label::new(v).wrap().selectable(true));
+                                        ui.end_row();
+                                    };
+                                    row(ui, "Name", p.name.to_string());
+                                    row(ui, "PID / Parent", format!("{} / {}", p.key.pid, p.ppid));
+                                    row(ui, "User", det.user.clone().unwrap_or_else(|| na.into()));
+                                    row(
+                                        ui,
+                                        "Started",
+                                        det.started.clone().unwrap_or_else(|| na.into()),
+                                    );
+                                    row(
+                                        ui,
+                                        "Command",
+                                        det.command.clone().unwrap_or_else(|| na.into()),
+                                    );
+                                    if let Some(n) = det.open_files {
+                                        row(ui, "Open files", n.to_string());
+                                    }
+                                    row(ui, "CPU", p.cpu_percent.format_with_unit(1, "%"));
+                                    row(
+                                        ui,
+                                        "Memory",
+                                        format!("{:.1} MiB", metric_mib(&p.phys_footprint_bytes)),
+                                    );
+                                });
+                            ui.add_space(SPACE_LG);
+                            ui.vertical(|ui| {
+                                let empty = std::collections::VecDeque::new();
+                                ui.label(RichText::new("CPU history").color(weak));
+                                crate::desktop_views::draw_history_line(
+                                    ui,
+                                    spark.as_ref().map_or(&empty, |s| &s.cpu),
+                                    Vec2::new(ROW_HEIGHT * 7.0, ROW_HEIGHT * 1.5),
+                                    false,
+                                );
+                                ui.add_space(SPACE_XS);
+                                ui.label(RichText::new("Memory history (MiB)").color(weak));
+                                crate::desktop_views::draw_history_line(
+                                    ui,
+                                    spark.as_ref().map_or(&empty, |s| &s.mem_mib),
+                                    Vec2::new(ROW_HEIGHT * 7.0, ROW_HEIGHT * 1.5),
+                                    false,
+                                );
+                            });
+                        });
+                    });
+            });
     }
 
     /// Keyboard for the Processes table. Quit and Force Quit only return an action, so the
@@ -6670,6 +6893,7 @@ impl GuiApp {
                 if let Some(k) = keys.first().copied() {
                     self.app.process_table.selected_key = Some(k);
                     self.app.process_table.inspector_open = true;
+                    self.app.process_table.details_open = true;
                     self.editing_tile_id = None;
                 }
             }
