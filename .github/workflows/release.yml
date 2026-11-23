@@ -524,7 +524,10 @@ jobs:
           chmod +x dist/stage/linux-x64-cli/nexus dist/stage/linux-x64-cli/nexus-cli
           cp README.md LICENSE dist/stage/linux-x64-cli/
 
+          # Ownership marker: the in-app updater swaps a portable folder only if it has this.
+          touch dist/stage/linux-x64-ui/.nexus-portable
           tar -czf "dist/out/NexusMonitor-Linux-Portable-${V}.tar.gz" -C dist/stage/linux-x64-ui .
+          rm -f dist/stage/linux-x64-ui/.nexus-portable
           tar -czf "dist/out/NexusCLI-Linux-${V}.tar.gz"              -C dist/stage/linux-x64-cli .
 
           bash installer/linux/create-appimage.sh "$V" dist/out dist/stage/linux-x64-ui
@@ -601,7 +604,10 @@ jobs:
           chmod +x dist/stage/linux-arm64-cli/nexus dist/stage/linux-arm64-cli/nexus-cli
           cp README.md LICENSE dist/stage/linux-arm64-cli/
 
+          # Ownership marker: the in-app updater swaps a portable folder only if it has this.
+          touch dist/stage/linux-arm64-ui/.nexus-portable
           tar -czf "dist/out/NexusMonitor-Linux-ARM-Portable-${V}.tar.gz" -C dist/stage/linux-arm64-ui .
+          rm -f dist/stage/linux-arm64-ui/.nexus-portable
           tar -czf "dist/out/NexusCLI-Linux-ARM-${V}.tar.gz"              -C dist/stage/linux-arm64-cli .
 
       - name: Upload Linux ARM64 artifacts

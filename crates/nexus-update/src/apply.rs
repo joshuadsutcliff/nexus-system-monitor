@@ -6,6 +6,27 @@ use std::path::{Path, PathBuf};
 use crate::UpdateError;
 use crate::install::InstallKind;
 
+/// Marker file at the root of a Linux Portable folder. The release tarball ships
+/// it; the updater swaps a portable folder only when it is present, so a mixed
+/// folder (for example `~/Downloads`) is never moved or deleted.
+pub const PORTABLE_SENTINEL: &str = ".nexus-portable";
+
+/// Refuse to swap a folder this app does not own: it must hold a regular
+/// (non-symlink) `.nexus-portable` file.
+pub fn check_portable_target(dir: &Path) -> Result<(), UpdateError> {
+    let ok = std::fs::symlink_metadata(dir.join(PORTABLE_SENTINEL))
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(UpdateError::Unsupported(format!(
+            "this folder ({}) is not a Nexus portable install (no {PORTABLE_SENTINEL} marker), so the in-app update would be unsafe. Download the new version and replace it by hand.",
+            dir.display()
+        )))
+    }
+}
+
 /// What the hand-off must do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandOffPlan {
@@ -42,6 +63,9 @@ impl HandOffPlan {
             }
             InstallKind::Unknown => return Err(UpdateError::Unsupported("unknown install".into())),
         };
+        if matches!(kind, InstallKind::LinuxPortable) {
+            check_portable_target(&target)?;
+        }
         let relaunch = match &kind {
             InstallKind::MacApp { bundle } => bundle.clone(),
             InstallKind::LinuxAppImage { path } => path.clone(),
@@ -68,7 +92,7 @@ pub fn sh_quote(p: &Path) -> String {
 }
 
 /// Prefix of the temp folder that holds the generated hand-off script
-/// (`nexus-update-<pid>-<stamp>`). The download folder uses `nexus-update-dl-`.
+/// (`nexus-update-<pid>-<digits>`). The download folder uses `nexus-update-dl-`.
 pub const SCRIPT_DIR_PREFIX: &str = "nexus-update-";
 
 /// Last step of the hand-off script: remove the folder holding the script, but
@@ -116,7 +140,7 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
          restore() {\n\
          \x20 if [ \"$HAVE_BACKUP\" = 1 ] && [ -e \"$BACKUP_DIR/old\" ]; then\n\
          \x20   if [ -e \"$TARGET\" ]; then rm -rf -- \"$TARGET\"; fi\n\
-         \x20   mv \"$BACKUP_DIR/old\" \"$TARGET\" || { echo \"nexus-update: restore failed, previous version kept in $BACKUP_DIR\" >&2; rm -rf -- \"$STAGE\"; exit 1; }\n\
+         \x20   mv \"$BACKUP_DIR/old\" \"$TARGET\" || { echo \"nexus-update: restore failed, previous version kept in $BACKUP_DIR\" >&2; if [ -n \"$STAGE\" ]; then rm -rf -- \"$STAGE\"; fi; exit 1; }\n\
          \x20 fi\n\
          \x20 cleanup_own\n\
          \x20 echo 'nexus-update: swap failed, restored previous version' >&2\n\
@@ -129,6 +153,14 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
     );
     match &plan.kind {
         InstallKind::MacApp { .. } | InstallKind::LinuxPortable => {
+            if matches!(plan.kind, InstallKind::LinuxPortable) {
+                // Last line of defence: never swap a folder the app does not own.
+                s.push_str(&format!(
+                    "if [ ! -f \"$TARGET/{PORTABLE_SENTINEL}\" ] || [ -L \"$TARGET/{PORTABLE_SENTINEL}\" ]; then\n\
+                     \x20 echo 'nexus-update: not a Nexus portable folder, refusing to swap' >&2; cleanup_own; exit 1\n\
+                     fi\n"
+                ));
+            }
             s.push_str(
                 "STAGE=\"$(mktemp -d \"$PARENT/.nexus-update-stage.XXXXXX\")\" || { cleanup_own; exit 1; }\n\
                  tar -xzf \"$PAYLOAD\" -C \"$STAGE\" || { cleanup_own; exit 1; }\n\
@@ -809,7 +841,9 @@ mod tests {
         std::fs::create_dir_all(&install).unwrap();
         std::fs::create_dir_all(&newsrc).unwrap();
         std::fs::write(install.join("old.txt"), "old").unwrap();
+        std::fs::write(install.join(PORTABLE_SENTINEL), "").unwrap();
         std::fs::write(newsrc.join("new.txt"), "new").unwrap();
+        std::fs::write(newsrc.join(PORTABLE_SENTINEL), "").unwrap();
         // Bystanders that the old script's fixed names would have destroyed.
         let bystander = base.join(".nexus-update-7");
         std::fs::create_dir_all(&bystander).unwrap();
@@ -893,6 +927,67 @@ mod tests {
             .unwrap();
         assert!(!st.success());
         assert!(install.join("old.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_portable_target_needs_sentinel() {
+        let base = std::env::temp_dir().join(format!("nexus-sent-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(check_portable_target(&base).is_err());
+        std::fs::write(base.join(PORTABLE_SENTINEL), "").unwrap();
+        assert!(check_portable_target(&base).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_refuses_folder_without_sentinel() {
+        // A Downloads-like folder: other files, no marker. Nothing may move.
+        let base = std::env::temp_dir().join(format!("nexus-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src/Nexus");
+        let dl = base.join("Downloads");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::write(src.join("new.txt"), "new").unwrap();
+        std::fs::write(dl.join("tax.pdf"), "precious").unwrap();
+        std::fs::write(dl.join("nexus-monitor"), "bin").unwrap();
+        let payload = base.join("p.tar.gz");
+        let ok = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&payload)
+            .arg("-C")
+            .arg(base.join("src"))
+            .arg("Nexus")
+            .status();
+        assert!(ok.unwrap().success());
+        let mut p = plan(InstallKind::LinuxPortable, "/opt/nexus");
+        p.target = dl.clone();
+        p.payload = payload;
+        p.relaunch = "/bin/true".into();
+        p.wait_pid = 999_999_999;
+        let sp = base.join("h.sh");
+        std::fs::write(&sp, unix_handoff_script(&p).unwrap()).unwrap();
+        let st = std::process::Command::new("/bin/sh")
+            .arg(&sp)
+            .status()
+            .unwrap();
+        assert!(!st.success());
+        assert_eq!(
+            std::fs::read_to_string(dl.join("tax.pdf")).unwrap(),
+            "precious"
+        );
+        assert!(dl.join("nexus-monitor").exists() && !dl.join("new.txt").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".bak.") || n.contains("stage"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
