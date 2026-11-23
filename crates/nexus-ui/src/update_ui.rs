@@ -443,12 +443,10 @@ fn install_blocking(feed: &Feed) -> Result<(), UpdateError> {
     let kind = detect_current();
     let key = current_asset_key(&kind).ok_or(UpdateError::NoAsset)?;
     let asset = feed.assets.get(key).ok_or(UpdateError::NoAsset)?;
-    let dir = std::env::temp_dir().join(format!(
-        "nexus-update-dl-{}-{}",
-        std::process::id(),
-        now_unix()
-    ));
-    std::fs::create_dir_all(&dir)?;
+    // Exclusive create, random name, mode 0700: nobody else can pre-create or
+    // swap the payload between verification and the hand-off.
+    let dir =
+        nexus_update::apply::create_private_dir(&std::env::temp_dir(), "nexus-update-dl-", false)?;
     let name = asset
         .url
         .rsplit('/')

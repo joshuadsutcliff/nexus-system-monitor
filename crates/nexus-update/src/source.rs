@@ -123,7 +123,10 @@ fn download_inner(asset: &Asset, tmp: &Path, dest: &Path, pubkey: &str) -> Resul
         .with_config()
         .limit(asset.size.saturating_add(1))
         .reader();
-    let mut file = std::fs::File::create(tmp)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut total: u64 = 0;
     loop {

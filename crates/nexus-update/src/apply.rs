@@ -87,7 +87,6 @@ esac\n";
 /// Render the POSIX sh hand-off script (pure).
 pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
     let q = sh_quote;
-    let ts = plan.stamp;
     let target = &plan.target;
     let parent = target
         .parent()
@@ -98,35 +97,47 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
     s.push_str(&format!("TARGET={}\n", q(target)));
     s.push_str(&format!("PAYLOAD={}\n", q(&plan.payload)));
     s.push_str(&format!("RELAUNCH={}\n", q(&plan.relaunch)));
-    s.push_str(&format!("BACKUP=\"$TARGET.bak-{ts}\"\n"));
-    s.push_str(&format!(
-        "STAGE={}\n",
-        q(&parent.join(format!(".nexus-update-{ts}")))
-    ));
+    // STAGE and BACKUP_DIR are created by the script itself with `mktemp -d`
+    // (random name, mode 0700, fails if it exists). The script deletes only
+    // those two directories, never a path it did not create.
+    s.push_str(&format!("PARENT={}\n", q(parent)));
     s.push_str(
-        "i=0\n\
+        "STAGE=\"\"\nBACKUP_DIR=\"\"\nHAVE_BACKUP=0\n\
+         i=0\n\
          while kill -0 \"$PID\" 2>/dev/null; do\n\
          \x20 i=$((i+1))\n\
          \x20 if [ \"$i\" -ge 120 ]; then echo 'nexus-update: app did not exit' >&2; exit 1; fi\n\
          \x20 sleep 0.5\n\
          done\n\
+         cleanup_own() {\n\
+         \x20 if [ -n \"$STAGE\" ]; then rm -rf -- \"$STAGE\"; fi\n\
+         \x20 if [ -n \"$BACKUP_DIR\" ]; then rm -rf -- \"$BACKUP_DIR\"; fi\n\
+         }\n\
          restore() {\n\
-         \x20 if [ -e \"$BACKUP\" ]; then rm -rf \"$TARGET\"; mv \"$BACKUP\" \"$TARGET\"; fi\n\
-         \x20 rm -rf \"$STAGE\"\n\
+         \x20 if [ \"$HAVE_BACKUP\" = 1 ] && [ -e \"$BACKUP_DIR/old\" ]; then\n\
+         \x20   if [ -e \"$TARGET\" ]; then rm -rf -- \"$TARGET\"; fi\n\
+         \x20   mv \"$BACKUP_DIR/old\" \"$TARGET\" || { echo \"nexus-update: restore failed, previous version kept in $BACKUP_DIR\" >&2; rm -rf -- \"$STAGE\"; exit 1; }\n\
+         \x20 fi\n\
+         \x20 cleanup_own\n\
          \x20 echo 'nexus-update: swap failed, restored previous version' >&2\n\
          \x20 exit 1\n\
-         }\n",
+         }\n\
+         if [ ! -f \"$PAYLOAD\" ] || [ -L \"$PAYLOAD\" ] || [ ! -O \"$PAYLOAD\" ]; then\n\
+         \x20 echo 'nexus-update: payload missing or not owned by this user' >&2; exit 1\n\
+         fi\n\
+         BACKUP_DIR=\"$(mktemp -d \"$TARGET.bak.XXXXXX\")\" || exit 1\n",
     );
     match &plan.kind {
         InstallKind::MacApp { .. } | InstallKind::LinuxPortable => {
             s.push_str(
-                "mkdir -p \"$STAGE\" || exit 1\n\
-                 tar -xzf \"$PAYLOAD\" -C \"$STAGE\" || { rm -rf \"$STAGE\"; exit 1; }\n\
+                "STAGE=\"$(mktemp -d \"$PARENT/.nexus-update-stage.XXXXXX\")\" || { cleanup_own; exit 1; }\n\
+                 tar -xzf \"$PAYLOAD\" -C \"$STAGE\" || { cleanup_own; exit 1; }\n\
                  set -- \"$STAGE\"/*\n\
                  if [ \"$#\" -eq 1 ] && [ -d \"$1\" ]; then NEW=\"$1\"; else NEW=\"$STAGE\"; fi\n\
-                 mv \"$TARGET\" \"$BACKUP\" || { rm -rf \"$STAGE\"; exit 1; }\n\
+                 mv \"$TARGET\" \"$BACKUP_DIR/old\" || { cleanup_own; exit 1; }\n\
+                 HAVE_BACKUP=1\n\
                  mv \"$NEW\" \"$TARGET\" || restore\n\
-                 rm -rf \"$BACKUP\" \"$STAGE\"\n",
+                 cleanup_own\n",
             );
             if matches!(plan.kind, InstallKind::MacApp { .. }) {
                 s.push_str("open \"$TARGET\"\n");
@@ -136,10 +147,11 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
         }
         InstallKind::LinuxAppImage { .. } => {
             s.push_str(
-                "chmod +x \"$PAYLOAD\" || exit 1\n\
-                 mv -f \"$TARGET\" \"$BACKUP\" || exit 1\n\
+                "chmod +x \"$PAYLOAD\" || { cleanup_own; exit 1; }\n\
+                 mv \"$TARGET\" \"$BACKUP_DIR/old\" || { cleanup_own; exit 1; }\n\
+                 HAVE_BACKUP=1\n\
                  mv -f \"$PAYLOAD\" \"$TARGET\" || restore\n\
-                 rm -f \"$BACKUP\"\n\
+                 cleanup_own\n\
                  nohup \"$RELAUNCH\" >/dev/null 2>&1 &\n",
             );
         }
@@ -156,11 +168,63 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
             .is_some_and(|n| n.to_string_lossy().starts_with("nexus-update-dl-"))
     }) {
         s.push_str(&format!("DLDIR={}\n", q(dl)));
-        s.push_str("rm -rf -- \"$DLDIR\"\n");
+        // Only a real directory owned by this user (made 0700 by the app).
+        s.push_str(
+            "if [ -d \"$DLDIR\" ] && [ ! -L \"$DLDIR\" ] && [ -O \"$DLDIR\" ]; then rm -rf -- \"$DLDIR\"; fi\n",
+        );
     }
     s.push_str(UNIX_SELF_CLEANUP);
     s.push_str("exit 0\n");
     Ok(s)
+}
+
+/// Create `<parent>/<prefix><random>` exclusively: it fails if the name exists,
+/// and on Unix the mode is 0700. Retries with a new random part on a collision.
+/// `digits_only` makes the random part decimal digits (for the script-dir guard).
+pub fn create_private_dir(
+    parent: &Path,
+    prefix: &str,
+    digits_only: bool,
+) -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut last = None;
+    for _ in 0..32 {
+        // RandomState is seeded from the OS RNG per instance.
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        let r = h.finish();
+        let name = if digits_only {
+            format!("{prefix}{r}")
+        } else {
+            format!("{prefix}{r:016x}")
+        };
+        let path = parent.join(name);
+        #[allow(unused_mut)]
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        match b.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("could not create private dir")))
+}
+
+#[cfg(unix)]
+trait OpenMode {
+    fn mode_0700(&mut self) -> &mut Self;
+}
+#[cfg(unix)]
+impl OpenMode for std::fs::OpenOptions {
+    fn mode_0700(&mut self) -> &mut Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        self.mode(0o700)
+    }
 }
 
 /// Write the hand-off script into a fresh temp dir and return its path.
@@ -168,13 +232,22 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
 pub fn write_unix_handoff_script(plan: &HandOffPlan) -> Result<PathBuf, UpdateError> {
     use std::os::unix::fs::PermissionsExt;
     let text = unix_handoff_script(plan)?;
-    let dir = std::env::temp_dir().join(format!(
-        "{SCRIPT_DIR_PREFIX}{}-{}",
-        plan.wait_pid, plan.stamp
-    ));
-    std::fs::create_dir_all(&dir)?;
+    // Digits-only random part keeps the self-cleanup name guard satisfied.
+    let dir = create_private_dir(
+        &std::env::temp_dir(),
+        &format!("{SCRIPT_DIR_PREFIX}{}-", plan.wait_pid),
+        true,
+    )?;
     let path = dir.join("handoff.sh");
-    std::fs::write(&path, text)?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode_0700()
+            .open(&path)?;
+        f.write_all(text.as_bytes())?;
+    }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
     Ok(path)
 }
@@ -603,7 +676,10 @@ mod tests {
         assert!(s.contains("sleep 0.5"));
         assert!(s.contains("TARGET='/Applications/Nexus Monitor.app'"));
         assert!(s.contains(r"PAYLOAD='/tmp/dl dir/it'\''s.tar.gz'"));
-        assert!(s.contains("STAGE='/Applications/.nexus-update-7'"));
+        assert!(s.contains("PARENT='/Applications'"));
+        assert!(s.contains("mktemp -d \"$PARENT/.nexus-update-stage.XXXXXX\""));
+        assert!(s.contains("mktemp -d \"$TARGET.bak.XXXXXX\""));
+        assert!(!s.contains("mkdir -p"));
         assert!(s.contains("tar -xzf \"$PAYLOAD\""));
         assert!(s.contains("open \"$TARGET\""));
         assert!(s.contains("restore"));
@@ -619,7 +695,7 @@ mod tests {
         p.payload = "/tmp/nexus-update-dl-1-7/n.tar.gz".into();
         let s = unix_handoff_script(&p).unwrap();
         let tail = s.split("nohup \"$RELAUNCH\"").nth(1).unwrap();
-        assert!(tail.contains("DLDIR='/tmp/nexus-update-dl-1-7'\nrm -rf -- \"$DLDIR\"\n"));
+        assert!(tail.contains("DLDIR='/tmp/nexus-update-dl-1-7'\nif [ -d \"$DLDIR\" ] && [ ! -L \"$DLDIR\" ] && [ -O \"$DLDIR\" ]; then rm -rf -- \"$DLDIR\"; fi\n"));
         assert!(tail.ends_with(&format!("{UNIX_SELF_CLEANUP}exit 0\n")));
         // Failure paths (restore) never touch DLDIR.
         let head = s.split("nohup \"$RELAUNCH\"").next().unwrap();
@@ -691,6 +767,133 @@ mod tests {
         assert!(!run_cleanup_in("nexus-update-"));
         assert!(!run_cleanup_in("nexus-update-9x-9y"));
         assert!(!run_cleanup_in("nexus-update-12-3x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_exclusive_random_and_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("nexus-priv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let a = create_private_dir(&base, "nexus-update-dl-", false).unwrap();
+        let b = create_private_dir(&base, "nexus-update-dl-", false).unwrap();
+        assert_ne!(a, b);
+        let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // Digits-only variant still satisfies the self-cleanup guard.
+        let d = create_private_dir(&base, "nexus-update-4242-", true).unwrap();
+        let rest = d
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace("nexus-update-", "");
+        assert!(rest.chars().all(|c| c.is_ascii_digit() || c == '-'));
+        // A pre-existing directory is never accepted: mkdir without -p semantics.
+        assert!(std::fs::DirBuilder::new().create(&a).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Run the rendered script under sh for a LinuxPortable swap; returns
+    /// (exit ok, target dir contents) with the payload built from `files`.
+    #[cfg(unix)]
+    fn run_swap(break_mv: bool) -> (bool, std::path::PathBuf, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "nexus-swap-test-{}-{}",
+            std::process::id(),
+            if break_mv { "fail" } else { "ok" }
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("install");
+        let newsrc = base.join("src/Nexus");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&newsrc).unwrap();
+        std::fs::write(install.join("old.txt"), "old").unwrap();
+        std::fs::write(newsrc.join("new.txt"), "new").unwrap();
+        // Bystanders that the old script's fixed names would have destroyed.
+        let bystander = base.join(".nexus-update-7");
+        std::fs::create_dir_all(&bystander).unwrap();
+        std::fs::write(bystander.join("keep"), "x").unwrap();
+        let payload = base.join("p.tar.gz");
+        let ok = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&payload)
+            .args(["-C"])
+            .arg(base.join("src"))
+            .arg("Nexus")
+            .status();
+        assert!(ok.unwrap().success());
+        let mut p = plan(InstallKind::LinuxPortable, "/opt/nexus");
+        p.target = install.clone();
+        p.payload = payload;
+        p.relaunch = "/bin/true".into();
+        p.wait_pid = 999_999_999;
+        let mut text = unix_handoff_script(&p).unwrap();
+        if break_mv {
+            // Simulate the final rename failing after the backup exists.
+            text = text.replace("mv \"$NEW\" \"$TARGET\" ||", "false ||");
+        }
+        let sp = base.join("h.sh");
+        std::fs::write(&sp, text).unwrap();
+        let st = std::process::Command::new("/bin/sh")
+            .arg(&sp)
+            .status()
+            .unwrap();
+        (st.success(), install, base)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_swaps_and_keeps_bystanders() {
+        let (ok, install, base) = run_swap(false);
+        assert!(ok);
+        assert!(install.join("new.txt").exists() && !install.join("old.txt").exists());
+        assert!(base.join(".nexus-update-7/keep").exists());
+        // Own temp dirs are gone.
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".bak.") || n.contains("stage"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_restores_old_version_when_swap_fails() {
+        let (ok, install, base) = run_swap(true);
+        assert!(!ok);
+        assert!(install.join("old.txt").exists(), "old version restored");
+        assert!(!install.join("new.txt").exists());
+        assert!(base.join(".nexus-update-7/keep").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_never_touches_target_without_backup() {
+        // Pre-existing hostile names cannot make the script delete TARGET:
+        // when the payload is rejected the script exits before any rm/mv.
+        let base = std::env::temp_dir().join(format!("nexus-nobak-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let install = base.join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("old.txt"), "old").unwrap();
+        let mut p = plan(InstallKind::LinuxPortable, "/opt/nexus");
+        p.target = install.clone();
+        p.payload = base.join("missing.tar.gz");
+        p.wait_pid = 999_999_999;
+        let sp = base.join("h.sh");
+        std::fs::write(&sp, unix_handoff_script(&p).unwrap()).unwrap();
+        let st = std::process::Command::new("/bin/sh")
+            .arg(&sp)
+            .status()
+            .unwrap();
+        assert!(!st.success());
+        assert!(install.join("old.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
