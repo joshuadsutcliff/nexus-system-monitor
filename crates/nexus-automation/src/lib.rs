@@ -51,12 +51,28 @@ fn default_cooldown_secs() -> u64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcessActionType {
-    Terminate = 0,   // SIGTERM (15)
-    ForceKill = 1,   // SIGKILL (9)
-    Suspend = 2,     // SIGSTOP (17)
-    Resume = 3,      // SIGCONT (19)
+    Terminate = 0,   // SIGTERM
+    ForceKill = 1,   // SIGKILL
+    Suspend = 2,     // SIGSTOP
+    Resume = 3,      // SIGCONT
     Signal = 4,      // Custom signal 1..=31
     SetPriority = 5, // Nice -20..=20
+}
+
+#[cfg(unix)]
+const fn standard_signal(action: ProcessActionType) -> Option<i32> {
+    match action {
+        ProcessActionType::Terminate => Some(libc::SIGTERM),
+        ProcessActionType::ForceKill => Some(libc::SIGKILL),
+        ProcessActionType::Suspend => Some(libc::SIGSTOP),
+        ProcessActionType::Resume => Some(libc::SIGCONT),
+        ProcessActionType::Signal | ProcessActionType::SetPriority => None,
+    }
+}
+
+#[cfg(not(unix))]
+const fn standard_signal(_action: ProcessActionType) -> Option<i32> {
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,10 +146,12 @@ impl ActionCoordinator {
         }
 
         match req.action_type {
-            ProcessActionType::Terminate => Self::dispatch_signal(live.pid, 15, dry_run),
-            ProcessActionType::ForceKill => Self::dispatch_signal(live.pid, 9, dry_run),
-            ProcessActionType::Suspend => Self::dispatch_signal(live.pid, 17, dry_run),
-            ProcessActionType::Resume => Self::dispatch_signal(live.pid, 19, dry_run),
+            ProcessActionType::Terminate
+            | ProcessActionType::ForceKill
+            | ProcessActionType::Suspend
+            | ProcessActionType::Resume => {
+                Self::dispatch_standard_action(live.pid, req.action_type, dry_run)
+            }
             ProcessActionType::Signal => {
                 let sig = req.signal.unwrap_or(0);
                 if !(1..=31).contains(&sig) {
@@ -213,6 +231,44 @@ impl ActionCoordinator {
         }
     }
 
+    fn dispatch_standard_action(
+        pid: i32,
+        action: ProcessActionType,
+        dry_run: bool,
+    ) -> Result<(), ActionError> {
+        if let Some(signal) = standard_signal(action) {
+            return Self::dispatch_signal(pid, signal, dry_run);
+        }
+        if dry_run {
+            return Ok(());
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(
+            action,
+            ProcessActionType::Terminate | ProcessActionType::ForceKill
+        ) {
+            let status = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .creation_flags(0x0800_0000)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            return match status {
+                Ok(s) if s.success() => Ok(()),
+                _ => Err(ActionError::ExecutionFailed {
+                    code: 3,
+                    errno: 1,
+                    tag: "action.signal.failed",
+                }),
+            };
+        }
+        Err(ActionError::ExecutionFailed {
+            code: 3,
+            errno: 1,
+            tag: "action.signal.unsupported_on_windows",
+        })
+    }
+
     fn dispatch_signal(pid: i32, signal: i32, dry_run: bool) -> Result<(), ActionError> {
         if dry_run {
             return Ok(());
@@ -232,27 +288,20 @@ impl ActionCoordinator {
             .stderr(Stdio::null())
             .status();
         #[cfg(target_os = "windows")]
-        let status = {
-            if signal == 15 || signal == 9 {
-                Command::new("taskkill")
-                    .args(["/PID", &pid.to_string(), "/F"])
-                    .creation_flags(0x0800_0000)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-            } else {
-                return Err(ActionError::ExecutionFailed {
-                    code: 3,
-                    errno: 1,
-                    tag: "action.signal.unsupported_on_windows",
-                });
-            }
-        };
+        {
+            let _ = (pid, signal);
+            return Err(ActionError::ExecutionFailed {
+                code: 3,
+                errno: 1,
+                tag: "action.signal.unsupported_on_windows",
+            });
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let status: std::io::Result<std::process::ExitStatus> = Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "unsupported",
         ));
+        #[cfg(not(target_os = "windows"))]
         match status {
             Ok(s) if s.success() => Ok(()),
             _ => Err(ActionError::ExecutionFailed {
@@ -1987,6 +2036,59 @@ mod tests {
             disk_write_bytes: Metric::unavailable(UnavailableReason::NotYetAvailable, test_prov()),
             exited_at_ns: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn standard_signal_mapping_uses_macos_constants() {
+        assert_eq!((libc::SIGSTOP, libc::SIGCONT), (17, 19));
+        assert_eq!(
+            standard_signal(ProcessActionType::Terminate),
+            Some(libc::SIGTERM)
+        );
+        assert_eq!(
+            standard_signal(ProcessActionType::ForceKill),
+            Some(libc::SIGKILL)
+        );
+        assert_eq!(
+            standard_signal(ProcessActionType::Suspend),
+            Some(libc::SIGSTOP)
+        );
+        assert_eq!(
+            standard_signal(ProcessActionType::Resume),
+            Some(libc::SIGCONT)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standard_signal_mapping_uses_linux_constants() {
+        assert_eq!((libc::SIGSTOP, libc::SIGCONT), (19, 18));
+        assert_eq!(
+            standard_signal(ProcessActionType::Terminate),
+            Some(libc::SIGTERM)
+        );
+        assert_eq!(
+            standard_signal(ProcessActionType::ForceKill),
+            Some(libc::SIGKILL)
+        );
+        assert_eq!(
+            standard_signal(ProcessActionType::Suspend),
+            Some(libc::SIGSTOP)
+        );
+        assert_eq!(
+            standard_signal(ProcessActionType::Resume),
+            Some(libc::SIGCONT)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn standard_actions_have_no_windows_signal_mapping() {
+        assert_eq!(standard_signal(ProcessActionType::Terminate), None);
+        assert_eq!(standard_signal(ProcessActionType::ForceKill), None);
+        assert_eq!(standard_signal(ProcessActionType::Suspend), None);
+        assert_eq!(standard_signal(ProcessActionType::Resume), None);
     }
 
     #[test]
