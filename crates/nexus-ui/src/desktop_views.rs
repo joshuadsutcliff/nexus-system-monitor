@@ -4785,7 +4785,8 @@ pub fn draw_settings_view(
     tokio_handle: &tokio::runtime::Handle,
     status_out: &mut String,
     accent: Color32,
-    extra: &mut dyn FnMut(&mut egui::Ui),
+    chrome: &mut dyn FnMut(&mut egui::Ui, &mut ThemeEngine),
+    extra: &mut dyn FnMut(&mut egui::Ui, &mut ThemeEngine),
 ) -> bool {
     let mut dirty = false;
     hig_view_header(
@@ -4798,6 +4799,7 @@ pub fn draw_settings_view(
     egui::ScrollArea::vertical()
         .id_salt("settings_view_scroll")
         .show(ui, |ui| {
+            chrome(ui, theme);
             ui.columns(2, |cols| {
                 cols[0].vertical(|ui| {
                     // Card 1: Appearance & 20 Curated Themes
@@ -5212,7 +5214,7 @@ pub fn draw_settings_view(
                     });
                 });
             });
-            extra(ui);
+            extra(ui, theme);
         });
 
     dirty

@@ -989,7 +989,10 @@ impl GuiApp {
                 rec.valid_restores.len(),
                 rec.discarded_stale_count
             ),
-            _ => "Ready. Double-verified ProcessKey & Single-Instance Lock active.".to_string(),
+            _ if cfg!(debug_assertions) => {
+                "Ready. Double-verified ProcessKey & Single-Instance Lock active.".to_string()
+            }
+            _ => String::new(),
         };
 
         let mut platform_cache = PlatformDataCache::new();
@@ -2100,10 +2103,8 @@ impl GuiApp {
         );
 
         let health_summary = HealthScoring::evaluate_snapshot(&self.snapshot);
-        let pill_bg = surf_col;
-        let pill_border = ui.visuals().widgets.noninteractive.bg_stroke;
 
-        // Clean Apple HIG Top Toolbar
+        // Clean Apple HIG Top Toolbar: title, health chip, command palette, overflow menu.
         egui::Panel::top("nexus_top_toolbar")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
@@ -2111,7 +2112,7 @@ impl GuiApp {
                     .inner_margin(egui::Margin::symmetric(SPACE_MD as i8, SPACE_SM as i8)),
             )
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Nexus System Monitor")
                             .font(FontId::proportional(TEXT_SECTION))
@@ -2131,185 +2132,100 @@ impl GuiApp {
                         h_col,
                     );
                     ui.add_space(SPACE_SM);
-
-                    // Segmented Display Pill Group
-                    egui::Frame::new()
-                        .fill(pill_bg)
-                        .stroke(pill_border)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Display:")
-                                        .font(FontId::proportional(TEXT_CAPTION))
-                                        .color(ui.visuals().weak_text_color()),
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Overflow menu (rightmost). Gaming, Popout, F12 and text zoom live here;
+                        // Display, VFD, Rate and popout skin live in Settings.
+                        ui.menu_button("···", |ui| {
+                            let gm_label = if self.gaming_mode.active {
+                                "Gaming Mode: ON"
+                            } else {
+                                "Gaming Mode"
+                            };
+                            if ui
+                                .button(gm_label)
+                                .on_hover_text(
+                                    "Gaming Mode: pause background shaders and throttle background hogs for maximum frame rate",
+                                )
+                                .clicked()
+                            {
+                                self.toggle_gaming_mode();
+                                ui.close();
+                            }
+                            let popout_on = self.show_popout_overlay
+                                && self.app.theme.popout_mode != PopoutMode::Off;
+                            let popout_lbl = if popout_on {
+                                "Dock Popout (On Desktop)"
+                            } else {
+                                "Launch Popout Window"
+                            };
+                            if ui
+                                .button(popout_lbl)
+                                .on_hover_text(
+                                    "Open or close the independent floating .nexusskin desktop mini-monitor window",
+                                )
+                                .clicked()
+                            {
+                                self.toggle_popout_mode();
+                                ui.close();
+                            }
+                            if ui
+                                .button("Fullscreen Screensaver (F12)")
+                                .on_hover_text(
+                                    "Launch fullscreen 3D Vector Tunnel telemetry screensaver (F12)",
+                                )
+                                .clicked()
+                            {
+                                self.screensaver_active = true;
+                                self.screensaver_last_pointer_activity = Instant::now();
+                                ui.close();
+                            }
+                            if ui
+                                .button(format!(
+                                    "Text Zoom: {}%",
+                                    self.app.theme.text_size_percent
+                                ))
+                                .on_hover_text("Cycle interface text zoom scale (100% - 200%)")
+                                .clicked()
+                            {
+                                let pct = if self.app.theme.text_size_percent >= 200 {
+                                    self.app.theme.text_size_percent = 100;
+                                    100
+                                } else {
+                                    self.app.theme.increase_text_size()
+                                };
+                                ui.ctx().set_zoom_factor(
+                                    (f32::from(pct) / 100.0)
+                                        * meta.font_size_multiplier.clamp(0.75, 2.0),
                                 );
-                                let is_tint = !matches!(
-                                    self.app.theme.display_mode,
-                                    DisplayMode::Color | DisplayMode::Mono
-                                );
-                                if ui
-                                    .selectable_label(
-                                        self.app.theme.display_mode == DisplayMode::Color,
-                                        "Color",
-                                    )
-                                    .on_hover_text("Use full-color Crystal Glass theme palette")
-                                    .clicked()
-                                {
-                                    self.app.theme.display_mode = DisplayMode::Color;
-                                    prefs_dirty = true;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        self.app.theme.display_mode == DisplayMode::Mono,
-                                        "Mono",
-                                    )
-                                    .on_hover_text("Desaturate display to neutral monochrome")
-                                    .clicked()
-                                {
-                                    self.app.theme.display_mode = DisplayMode::Mono;
-                                    prefs_dirty = true;
-                                }
-                                if ui
-                                    .selectable_label(is_tint, "Tint")
-                                    .on_hover_text("Apply phosphor monochrome color tint")
-                                    .clicked()
-                                {
-                                    self.app.theme.display_mode = self.last_tint_mode;
-                                    prefs_dirty = true;
-                                }
-                                if is_tint {
-                                    egui::ComboBox::from_id_salt("toolbar_tint_picker")
-                                        .width(68.0)
-                                        .selected_text(self.app.theme.display_mode.title())
-                                        .show_ui(ui, |ui| {
-                                            for tint in [
-                                                DisplayMode::Green,
-                                                DisplayMode::Amber,
-                                                DisplayMode::Blue,
-                                                DisplayMode::Red,
-                                                DisplayMode::Purple,
-                                            ] {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.app.theme.display_mode,
-                                                        tint,
-                                                        tint.title(),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.last_tint_mode = tint;
-                                                    prefs_dirty = true;
-                                                }
-                                            }
-                                        })
-                                        .response
-                                        .on_hover_text("Choose phosphor tint hue");
-                                }
-                            });
-                        });
-
-                    // Segmented VFD Pill Group
-                    egui::Frame::new()
-                        .fill(pill_bg)
-                        .stroke(pill_border)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("VFD:")
-                                        .font(FontId::proportional(TEXT_CAPTION))
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                for (vc, label) in [
-                                    (VfdTextColor::Automatic, "Auto"),
-                                    (VfdTextColor::Amber, "Amber"),
-                                    (VfdTextColor::Green, "Green"),
-                                    (VfdTextColor::Blue, "Cyan"),
-                                ] {
-                                    if ui
-                                        .selectable_label(self.app.theme.vfd_text_color == vc, label)
-                                        .on_hover_text("Set VFD instrument phosphor color")
-                                        .clicked()
-                                    {
-                                        self.app.theme.vfd_text_color = vc;
+                                prefs_dirty = true;
+                            }
+                            ui.menu_button("Theme Preset", |ui| {
+                                for preset in CrystalGlassPreset::ALL {
+                                    let pmeta = preset.metadata();
+                                    let selected = self.app.theme.glass_preset == preset
+                                        && self.app.theme.custom_preset.is_none();
+                                    if ui.selectable_label(selected, pmeta.name.as_str()).clicked() {
+                                        self.app.theme.glass_preset = preset;
+                                        self.app.theme.custom_preset = None;
+                                        self.color_wheel.sync_from_meta(&pmeta);
                                         prefs_dirty = true;
+                                        ui.close();
                                     }
                                 }
                             });
-                        });
-
-                    // Segmented Refresh Rate Pill Group
-                    egui::Frame::new()
-                        .fill(pill_bg)
-                        .stroke(pill_border)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Rate:")
-                                        .font(FontId::proportional(TEXT_CAPTION))
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                for (ms, label, tip) in [
-                                    (250u64, "4Hz", "Fast telemetry sampling (250 ms)"),
-                                    (500, "2Hz", "Normal telemetry sampling (500 ms)"),
-                                    (1000, "1Hz", "Low-overhead telemetry sampling (1000 ms)"),
-                                    (2000, "0.5Hz", "Eco telemetry sampling (2000 ms)"),
-                                ] {
-                                    if ui
-                                        .selectable_label(self.preferred_interval_ms == ms, label)
-                                        .on_hover_text(tip)
-                                        .clicked()
-                                    {
-                                        self.preferred_interval_ms = ms;
-                                        if !self.gaming_mode.active {
-                                            self._cadence_lease.update(
-                                                Duration::from_millis(ms),
-                                                DomainMask::CPU_MEM_GPU
-                                                    | DomainMask::SOC_POWER
-                                                    | DomainMask::THERMALS
-                                                    | DomainMask::DISK_NET_IO
-                                                    | DomainMask::PROCESSES,
-                                            );
-                                        }
-                                        prefs_dirty = true;
-                                    }
-                                }
-                            });
-                        });
-
-                    // Quick Action Pills (right-aligned when room exists, wraps cleanly when narrow)
-                    let mut draw_quick_actions = |ui: &mut egui::Ui| {
-                        let gm_text = if self.gaming_mode.active {
-                            RichText::new("Gaming: ON")
-                                .strong()
-                                .color(hig_green(ui))
-                        } else {
-                            RichText::new("Gaming").color(ui.visuals().text_color())
-                        };
-                        if ui
-                            .button(gm_text)
-                            .on_hover_text(
-                                "Gaming Mode: pause background shaders and throttle background hogs for maximum frame rate",
-                            )
-                            .clicked()
-                        {
-                            self.toggle_gaming_mode();
-                        }
-                        if ui
-                            .button("F12")
-                            .on_hover_text(
-                                "Launch fullscreen 3D Vector Tunnel telemetry screensaver (F12)",
-                            )
-                            .clicked()
-                        {
-                            self.screensaver_active = true;
-                            self.screensaver_last_pointer_activity = Instant::now();
-                        }
+                            ui.separator();
+                            if ui
+                                .button("Settings: Display, VFD, Rate, Popout…")
+                                .clicked()
+                            {
+                                self.active_view = GuiView::Dest(Destination::Settings);
+                                self.platform_cache
+                                    .ensure_loaded_sync_for_view(self.active_view);
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("More: gaming mode, popout, screensaver, text zoom, theme, settings");
                         if ui
                             .button("Cmd+K")
                             .on_hover_text(
@@ -2320,31 +2236,7 @@ impl GuiApp {
                             self.command_palette_open = !self.command_palette_open;
                             self.command_palette_query.clear();
                         }
-                        if ui
-                            .button(format!("{}%", self.app.theme.text_size_percent))
-                            .on_hover_text("Cycle interface text zoom scale (100% - 200%)")
-                            .clicked()
-                        {
-                            let pct = if self.app.theme.text_size_percent >= 200 {
-                                self.app.theme.text_size_percent = 100;
-                                100
-                            } else {
-                                self.app.theme.increase_text_size()
-                            };
-                            ui.ctx().set_zoom_factor(
-                                (f32::from(pct) / 100.0)
-                                    * meta.font_size_multiplier.clamp(0.75, 2.0),
-                            );
-                            prefs_dirty = true;
-                        }
-                    };
-                    if ui.available_width() >= 230.0 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            draw_quick_actions(ui);
-                        });
-                    } else {
-                        draw_quick_actions(ui);
-                    }
+                    });
                 });
             });
 
@@ -2362,8 +2254,8 @@ impl GuiApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
+                    let status_text = if cfg!(debug_assertions) {
+                        format!(
                             "Gen #{} · Procs: {} ({} exited) · CPU: {} · Mem: {} · Pkg: {} · Die: {} · Alerts: {} · {}",
                             self.snapshot.generation,
                             self.snapshot.processes.len(),
@@ -2382,14 +2274,36 @@ impl GuiApp {
                                 .format_with_unit(1, "C"),
                             rt_state.recent_alerts.len(),
                             self.action_status
-                        ))
-                        .font(FontId::proportional(TEXT_BODY))
-                        .color(ui.visuals().weak_text_color()),
+                        )
+                    } else {
+                        // Release: only what the user acts on. Transient action messages
+                        // (Gaming Mode, crash recovery) append when present.
+                        let mut line = format!(
+                            "Alerts: {} · CPU: {} · Mem: {} · Temp: {}",
+                            rt_state.recent_alerts.len(),
+                            self.snapshot.system.cpu_percent.format_with_unit(1, "%"),
+                            self.snapshot.system.mem_used_percent.format_with_unit(1, "%"),
+                            self.snapshot
+                                .hardware_telemetry
+                                .thermals
+                                .max_die_celsius
+                                .format_with_unit(1, "C"),
+                        );
+                        if !self.action_status.is_empty() {
+                            line.push_str(" · ");
+                            line.push_str(&self.action_status);
+                        }
+                        line
+                    };
+                    ui.label(
+                        RichText::new(status_text)
+                            .font(FontId::proportional(TEXT_BODY))
+                            .color(ui.visuals().weak_text_color()),
                     );
                 });
             });
 
-        // Left 4-Section Grouped macOS Sidebar + Popout Launcher + Theme Preset Selector
+        // Left 4-Section Grouped macOS Sidebar (navigation only)
         let sidebar_rgb = self
             .app
             .theme
@@ -2408,7 +2322,7 @@ impl GuiApp {
             .default_size(226.0)
             .min_size(210.0)
             .show(ui, |ui| {
-                let nav_height = (ui.available_height() - 210.0).max(200.0);
+                let nav_height = ui.available_height().max(200.0);
                 egui::ScrollArea::vertical()
                     .id_salt("nav_scroll")
                     .max_height(nav_height)
@@ -2465,7 +2379,10 @@ impl GuiApp {
                                     .fill(row_fill)
                                     .stroke(row_stroke)
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
+                                    .inner_margin(egui::Margin::symmetric(
+                                        SPACE_SM as i8,
+                                        SPACE_XS as i8,
+                                    ))
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.add(egui::Label::new(text).selectable(false));
@@ -2478,151 +2395,6 @@ impl GuiApp {
                                 }
                             }
                         }
-                    });
-
-                ui.add_space(SPACE_SM);
-
-                // Compact Popout Mini-Monitor Launcher Card
-                egui::Frame::new()
-                    .fill(surf_col)
-                    .stroke(pill_border)
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(egui::Margin::same(SPACE_MD as i8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Popout Mini-Monitor")
-                                    .font(FontId::proportional(TEXT_BODY))
-                                    .strong(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if self.show_popout_overlay
-                                        && self.app.theme.popout_mode != PopoutMode::Off
-                                    {
-                                        hig_status_pill(ui, "Active", hig_green(ui));
-                                    } else {
-                                        hig_status_pill(ui, "Off", hig_gray(ui));
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(SPACE_XS);
-                        let toggle_lbl = if self.show_popout_overlay
-                            && self.app.theme.popout_mode != PopoutMode::Off
-                        {
-                            "Dock Popout (On Desktop)"
-                        } else {
-                            "Launch Popout Window"
-                        };
-                        if ui
-                            .button(toggle_lbl)
-                            .on_hover_text(
-                                "Open or close the independent floating .nexusskin desktop mini-monitor window",
-                            )
-                            .clicked()
-                        {
-                            self.toggle_popout_mode();
-                        }
-                        ui.add_space(SPACE_XS);
-                        let cur_skin_label =
-                            popout_skin_short_label(self.app.theme.active_skin_id.as_str());
-                        egui::ComboBox::from_id_salt("sidebar_popout_skin_combo")
-                            .width(ui.available_width())
-                            .selected_text(format!("Skin: {cur_skin_label}"))
-                            .show_ui(ui, |ui| {
-                                for (skin_id, skin_label) in [
-                                    ("com.nexus.console", "Console (Default)"),
-                                    ("com.nexus.traces", "Traces (Graphs)"),
-                                    ("winamp", "Winamp (Positional)"),
-                                    ("mediaPlayer", "Media Player"),
-                                    ("com.nexus.wintaskman", "Win2000 Task Manager"),
-                                ] {
-                                    if ui
-                                        .selectable_label(
-                                            self.app.theme.active_skin_id.as_str() == skin_id,
-                                            skin_label,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.app.theme.active_skin_id =
-                                            CompactString::from(skin_id);
-                                        prefs_dirty = true;
-                                    }
-                                }
-                            });
-                        ui.add_space(SPACE_XS);
-                        if ui
-                            .small_button("Reset Popout Position")
-                            .on_hover_text(
-                                "Move the floating desktop mini-monitor back to its default screen position",
-                            )
-                            .clicked()
-                        {
-                            self.popout_pos_x = None;
-                            self.popout_pos_y = None;
-                            self.popout_pos_dirty_at = None;
-                            if let Some(pop_win) = &self.popout_window {
-                                pop_win.set_outer_position(winit::dpi::LogicalPosition::new(
-                                    960.0, 96.0,
-                                ));
-                            }
-                            prefs_dirty = true;
-                        }
-                    });
-
-                ui.add_space(SPACE_SM);
-
-                // Compact Theme Preset Selector
-                egui::Frame::new()
-                    .fill(surf_col)
-                    .stroke(pill_border)
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(egui::Margin::same(SPACE_MD as i8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new(format!(
-                                "Theme Preset ({})",
-                                CrystalGlassPreset::ALL.len()
-                            ))
-                            .font(FontId::proportional(TEXT_BODY))
-                            .strong(),
-                        );
-                        ui.add_space(SPACE_XS);
-                        let active_name = meta.name.to_string();
-                        egui::ComboBox::from_id_salt("sidebar_theme_preset_combo")
-                            .width(ui.available_width())
-                            .selected_text(&active_name)
-                            .show_ui(ui, |ui| {
-                                for preset in CrystalGlassPreset::ALL {
-                                    let pmeta = preset.metadata();
-                                    let selected = self.app.theme.glass_preset == preset
-                                        && self.app.theme.custom_preset.is_none();
-                                    ui.horizontal(|ui| {
-                                        let (sw_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(10.0, 10.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            sw_rect,
-                                            CornerRadius::same(2),
-                                            srgb_to_color32(pmeta.accent_srgb),
-                                        );
-                                        if ui
-                                            .selectable_label(selected, pmeta.name.as_str())
-                                            .clicked()
-                                        {
-                                            self.app.theme.glass_preset = preset;
-                                            self.app.theme.custom_preset = None;
-                                            self.color_wheel.sync_from_meta(&pmeta);
-                                            prefs_dirty = true;
-                                        }
-                                    });
-                                }
-                            });
                     });
             });
 
@@ -2784,8 +2556,10 @@ impl GuiApp {
 
         // Main Central Panel dispatching all 18 views
         egui::CentralPanel::default().show(ui, |ui| {
-            self.draw_vfd_meter_strip(ui, accent);
-            ui.add_space(SPACE_SM);
+            if self.active_view == GuiView::Dest(Destination::Summary) {
+                self.draw_vfd_meter_strip(ui, accent);
+                ui.add_space(SPACE_SM);
+            }
 
             match self.active_view {
                 GuiView::Dest(Destination::Summary) => {
@@ -2881,7 +2655,13 @@ impl GuiApp {
                     }
                 }
                 GuiView::Dest(Destination::Settings) => {
-                    if draw_settings_view(
+                    let mut chrome_actions: Vec<ChromeAction> = Vec::new();
+                    let mut chrome_dirty = false;
+                    let rate_ms = self.preferred_interval_ms;
+                    let gaming_active = self.gaming_mode.active;
+                    let popout_active =
+                        self.show_popout_overlay && self.app.theme.popout_mode != PopoutMode::Off;
+                    let settings_dirty = draw_settings_view(
                         ui,
                         &mut self.app.theme,
                         &mut self.color_wheel,
@@ -2902,8 +2682,24 @@ impl GuiApp {
                         self.tokio_rt.handle(),
                         &mut self.action_status,
                         accent,
-                        &mut |ui| self.update.settings_controls(ui),
-                    ) {
+                        &mut |ui, theme| {
+                            let (dirty, actions) = draw_chrome_controls(
+                                ui,
+                                theme,
+                                &mut self.last_tint_mode,
+                                rate_ms,
+                                gaming_active,
+                                popout_active,
+                            );
+                            chrome_dirty |= dirty;
+                            chrome_actions.extend(actions);
+                        },
+                        &mut |ui, _theme| self.update.settings_controls(ui),
+                    );
+                    if settings_dirty || chrome_dirty {
+                        prefs_dirty = true;
+                    }
+                    if self.apply_chrome_actions(chrome_actions) {
                         prefs_dirty = true;
                     }
                 }
@@ -2922,6 +2718,41 @@ impl GuiApp {
         if prefs_dirty {
             self.save_preferences();
         }
+    }
+
+    /// Applies actions requested from the Settings chrome card. Returns true when prefs changed.
+    fn apply_chrome_actions(&mut self, actions: Vec<ChromeAction>) -> bool {
+        let mut dirty = false;
+        for action in actions {
+            match action {
+                ChromeAction::SetRate(ms) => {
+                    self.preferred_interval_ms = ms;
+                    if !self.gaming_mode.active {
+                        self._cadence_lease.update(
+                            Duration::from_millis(ms),
+                            DomainMask::CPU_MEM_GPU
+                                | DomainMask::SOC_POWER
+                                | DomainMask::THERMALS
+                                | DomainMask::DISK_NET_IO
+                                | DomainMask::PROCESSES,
+                        );
+                    }
+                    dirty = true;
+                }
+                ChromeAction::ToggleGaming => self.toggle_gaming_mode(),
+                ChromeAction::TogglePopout => self.toggle_popout_mode(),
+                ChromeAction::ResetPopoutPosition => {
+                    self.popout_pos_x = None;
+                    self.popout_pos_y = None;
+                    self.popout_pos_dirty_at = None;
+                    if let Some(pop_win) = &self.popout_window {
+                        pop_win.set_outer_position(winit::dpi::LogicalPosition::new(960.0, 96.0));
+                    }
+                    dirty = true;
+                }
+            }
+        }
+        dirty
     }
 
     fn draw_native_popout_window(&mut self, pop_win: &Arc<Window>, event_loop: &ActiveEventLoop) {
@@ -10516,6 +10347,184 @@ pub fn render_hardware_architecture_view_for_platform(
                 });
             }
         });
+}
+
+/// Requests from the Settings chrome card that need `&mut self` on the app.
+enum ChromeAction {
+    SetRate(u64),
+    ToggleGaming,
+    TogglePopout,
+    ResetPopoutPosition,
+}
+
+/// Display, VFD, refresh rate, Gaming Mode and popout controls (moved out of the top bar and
+/// sidebar, UX plan step 3). Returns (prefs dirty, deferred actions).
+fn draw_chrome_controls(
+    ui: &mut egui::Ui,
+    theme: &mut crate::theme::ThemeEngine,
+    last_tint_mode: &mut DisplayMode,
+    rate_ms: u64,
+    gaming_active: bool,
+    popout_active: bool,
+) -> (bool, Vec<ChromeAction>) {
+    let mut dirty = false;
+    let mut actions = Vec::new();
+    ui.add_space(SPACE_SM);
+    hig_card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        hig_card_header(
+            ui,
+            "Display, VFD, Refresh & Popout",
+            "Controls that used to sit in the top bar and sidebar.",
+            ui.visuals().text_color(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Display:").color(ui.visuals().weak_text_color()));
+            let is_tint = !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
+            if ui
+                .selectable_label(theme.display_mode == DisplayMode::Color, "Color")
+                .on_hover_text("Use full-color Crystal Glass theme palette")
+                .clicked()
+            {
+                theme.display_mode = DisplayMode::Color;
+                dirty = true;
+            }
+            if ui
+                .selectable_label(theme.display_mode == DisplayMode::Mono, "Mono")
+                .on_hover_text("Desaturate display to neutral monochrome")
+                .clicked()
+            {
+                theme.display_mode = DisplayMode::Mono;
+                dirty = true;
+            }
+            if ui
+                .selectable_label(is_tint, "Tint")
+                .on_hover_text("Apply phosphor monochrome color tint")
+                .clicked()
+            {
+                theme.display_mode = *last_tint_mode;
+                dirty = true;
+            }
+            if is_tint {
+                egui::ComboBox::from_id_salt("settings_tint_picker")
+                    .selected_text(theme.display_mode.title())
+                    .show_ui(ui, |ui| {
+                        for tint in [
+                            DisplayMode::Green,
+                            DisplayMode::Amber,
+                            DisplayMode::Blue,
+                            DisplayMode::Red,
+                            DisplayMode::Purple,
+                        ] {
+                            if ui
+                                .selectable_value(&mut theme.display_mode, tint, tint.title())
+                                .changed()
+                            {
+                                *last_tint_mode = tint;
+                                dirty = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Choose phosphor tint hue");
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("VFD color:").color(ui.visuals().weak_text_color()));
+            for (vc, label) in [
+                (VfdTextColor::Automatic, "Auto"),
+                (VfdTextColor::Amber, "Amber"),
+                (VfdTextColor::Green, "Green"),
+                (VfdTextColor::Blue, "Cyan"),
+            ] {
+                if ui
+                    .selectable_label(theme.vfd_text_color == vc, label)
+                    .on_hover_text("Set VFD instrument phosphor color")
+                    .clicked()
+                {
+                    theme.vfd_text_color = vc;
+                    dirty = true;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Refresh rate:").color(ui.visuals().weak_text_color()));
+            for (ms, label, tip) in [
+                (250u64, "4Hz", "Fast telemetry sampling (250 ms)"),
+                (500, "2Hz", "Normal telemetry sampling (500 ms)"),
+                (1000, "1Hz", "Low-overhead telemetry sampling (1000 ms)"),
+                (2000, "0.5Hz", "Eco telemetry sampling (2000 ms)"),
+            ] {
+                if ui
+                    .selectable_label(rate_ms == ms, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    actions.push(ChromeAction::SetRate(ms));
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Gaming Mode:").color(ui.visuals().weak_text_color()));
+            let label = if gaming_active { "Turn off" } else { "Turn on" };
+            if ui
+                .button(label)
+                .on_hover_text(
+                    "Gaming Mode: pause background shaders and throttle background hogs for maximum frame rate",
+                )
+                .clicked()
+            {
+                actions.push(ChromeAction::ToggleGaming);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Popout Mini-Monitor:").color(ui.visuals().weak_text_color()));
+            let toggle_lbl = if popout_active {
+                "Dock Popout (On Desktop)"
+            } else {
+                "Launch Popout Window"
+            };
+            if ui
+                .button(toggle_lbl)
+                .on_hover_text(
+                    "Open or close the independent floating .nexusskin desktop mini-monitor window",
+                )
+                .clicked()
+            {
+                actions.push(ChromeAction::TogglePopout);
+            }
+            if ui
+                .button("Reset Popout Position")
+                .on_hover_text(
+                    "Move the floating desktop mini-monitor back to its default screen position",
+                )
+                .clicked()
+            {
+                actions.push(ChromeAction::ResetPopoutPosition);
+            }
+            let cur_skin_label = popout_skin_short_label(theme.active_skin_id.as_str());
+            egui::ComboBox::from_id_salt("settings_popout_skin_combo")
+                .selected_text(format!("Skin: {cur_skin_label}"))
+                .show_ui(ui, |ui| {
+                    for (skin_id, skin_label) in [
+                        ("com.nexus.console", "Console (Default)"),
+                        ("com.nexus.traces", "Traces (Graphs)"),
+                        ("winamp", "Winamp (Positional)"),
+                        ("mediaPlayer", "Media Player"),
+                        ("com.nexus.wintaskman", "Win2000 Task Manager"),
+                    ] {
+                        if ui
+                            .selectable_label(theme.active_skin_id.as_str() == skin_id, skin_label)
+                            .clicked()
+                        {
+                            theme.active_skin_id = CompactString::from(skin_id);
+                            dirty = true;
+                        }
+                    }
+                });
+        });
+    });
+    (dirty, actions)
 }
 
 fn popout_skin_short_label(skin_id: &str) -> &'static str {
