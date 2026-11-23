@@ -2240,4 +2240,26 @@ mod tests {
         assert!(out.contains("Nexus System Monitor"));
         assert!(out.contains("Honesty Engine"));
     }
+
+    #[test]
+    fn settings_set_keeps_the_legacy_layout() {
+        let dir =
+            std::env::temp_dir().join(format!("nexus-cli-legacy-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("preferences.json");
+        std::fs::write(
+            &path,
+            include_str!("../../nexus-ui/src/pages/testdata/legacy_preferences_v3.json"),
+        )
+        .expect("write fixture");
+        // Same path as `nexus settings set`: load, set a key, save.
+        let mut prefs = UserPreferences::load_or_default(&path);
+        assert!(set_pref_key(&mut prefs, "displayMode", "amber"));
+        prefs.save_to(&path).expect("save");
+        let raw = std::fs::read_to_string(&path).expect("read back");
+        let _ = std::fs::remove_dir_all(&dir);
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert!(v.get("workspaceProfile").is_some(), "legacy layout dropped");
+        assert!(raw.contains("Golden Legacy Cores"));
+    }
 }
