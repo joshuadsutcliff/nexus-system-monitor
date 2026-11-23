@@ -92,6 +92,10 @@ cp -R crates/nexus-ui/assets/skins/* "${APP_DEST}/Contents/Resources/Skins/"
 echo "→ Signing bundle ..."
 xattr -cr "${APP_DEST}" 2>/dev/null || true
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+if [[ "${REQUIRE_DEVELOPER_ID:-0}" == "1" && "${CODESIGN_IDENTITY}" == "-" ]]; then
+  echo "::error::REQUIRE_DEVELOPER_ID=1 but CODESIGN_IDENTITY is unset; refusing ad-hoc signing" >&2
+  exit 1
+fi
 # Inside-out signing, no --deep. Every nested Mach-O is signed on its own
 # first (the helper CLIs in Contents/MacOS), then the .app itself, which
 # signs CFBundleExecutable (nexus-monitor) and seals the bundle. No

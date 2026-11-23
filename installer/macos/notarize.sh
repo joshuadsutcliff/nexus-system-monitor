@@ -26,6 +26,13 @@ OUT="$(xcrun notarytool submit "${FILE}" "$@" --wait --output-format json)" || {
 STATUS="$(printf '%s' "${OUT}" | /usr/bin/plutil -extract status raw -o - - 2>/dev/null || true)"
 ID="$(printf '%s' "${OUT}" | /usr/bin/plutil -extract id raw -o - - 2>/dev/null || true)"
 echo "notarytool: ${FILE} id=${ID} status=${STATUS}"
+if [[ "${STATUS}" == "Accepted" && -n "${ID}" ]]; then
+  LOG="$(xcrun notarytool log "${ID}" "$@" 2>/dev/null || true)"
+  WARN="$(printf '%s' "${LOG}" | python3 -c 'import json,sys
+try: print(len(json.load(sys.stdin).get("issues") or []))
+except Exception: print("unknown")' 2>/dev/null || echo unknown)"
+  echo "notarytool: ${FILE} notary log warnings count=${WARN}"
+fi
 if [[ "${STATUS}" != "Accepted" ]]; then
   echo "::error::Notarization of ${FILE} ended with status '${STATUS}'"
   if [[ -n "${ID}" ]]; then
