@@ -297,6 +297,16 @@ impl PageLibrary {
         }
         page.id = self.fresh_page_id();
         page.title = self.unique_title(&page.title);
+        self.insert_new_page(page, registry)
+    }
+
+    /// Writes a new page file, then appends the page to the index. When the index write
+    /// fails the new file is removed again, so the folder and the index stay consistent.
+    fn insert_new_page(
+        &mut self,
+        page: Page,
+        registry: &FaceRegistry,
+    ) -> Result<PageId, PageOpError> {
         store::check_page(&page, registry)?;
         if self.write {
             fs::create_dir_all(&self.dir).map_err(StoreError::from)?;
@@ -314,6 +324,36 @@ impl PageLibrary {
         let id = page.id.clone();
         self.pages.insert(id.clone(), page);
         Ok(id)
+    }
+
+    /// Imports a page that passed the import checks (`transfer::import_page_bytes`) as a NEW
+    /// page at the end of the list (spec, "Export and import"):
+    ///
+    /// - the page and every row, column, section, tile and binding get new random ids, so
+    ///   nothing from the file (its page id included) ever names a file or meets an id in use;
+    /// - a title that another page uses gets " (2)" or the next free number;
+    /// - a `template` this Nexus does not know is dropped, so Reset is offered only when it
+    ///   can work.
+    ///
+    /// The page file is written first, then the index. Returns the new id. On an error
+    /// nothing is written and the page list is unchanged.
+    pub fn import_page(
+        &mut self,
+        mut page: Page,
+        registry: &FaceRegistry,
+    ) -> Result<PageId, PageOpError> {
+        if let Some(msg) = &self.index_blocked {
+            return Err(refused(msg.clone()));
+        }
+        super::transfer::reassign_ids(&mut page);
+        page.id = self.fresh_page_id();
+        let taken: Vec<&str> = self.pages.values().map(|p| p.title.as_str()).collect();
+        page.title = super::transfer::import_title(&page.title, &taken);
+        if page.template.as_ref().and_then(template_page).is_none() {
+            page.template = None;
+            page.template_revision = 0;
+        }
+        self.insert_new_page(page, registry)
     }
 
     /// `base`, or `base 2`, `base 3`, ... when another page already has that title.
