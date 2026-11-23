@@ -680,7 +680,7 @@ mod tests {
 
         let migrated = UserPreferences::load_from(&legacy_path).expect("load v1 prefs");
         let _ = std::fs::remove_file(&legacy_path);
-        assert_eq!(migrated.schema_revision, 3);
+        assert_eq!(migrated.schema_revision, crate::prefs::SCHEMA_REVISION);
         assert_eq!(migrated.popout_pos_x, Some(120));
         assert_eq!(migrated.popout_pos_y, Some(84));
         assert!(migrated.process_columns.iter().any(|c| c.id == "impact"));
@@ -736,6 +736,51 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
         let old = UserPreferences::load_from(&path).unwrap();
         assert_eq!(old.density, Density::Comfortable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revision_3_prefs_file_loads_and_keeps_every_setting() {
+        use crate::theme::Density;
+        let dir = std::env::temp_dir().join(format!("nexus_rev3_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        // A revision 3 file as the previous release wrote it: no `density` key, and many
+        // settings away from their defaults.
+        let mut v3 = UserPreferences {
+            schema_revision: 3,
+            update_interval_ms: 1500,
+            text_size_percent: 125,
+            visual_bloom: !UserPreferences::default().visual_bloom,
+            visual_bloom_level: 7,
+            popout_opacity: 0.6,
+            quiet_hours_enabled: true,
+            alerts_cpu_threshold: 77.0,
+            alerts_webhook_url: Some("https://example.invalid/hook".into()),
+            sleep_prevention_enabled: true,
+            smooth_graph_curves: false,
+            display_saturation: 1.2,
+            process_tree_mode: true,
+            popout_pos_x: Some(40),
+            popout_pos_y: Some(50),
+            ..UserPreferences::default()
+        };
+        v3.process_columns.reverse();
+        let mut json = serde_json::to_value(&v3).unwrap();
+        json.as_object_mut().unwrap().remove("density");
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+
+        let loaded = UserPreferences::load_from(&path).expect("revision 3 loads");
+        assert_eq!(loaded.schema_revision, crate::prefs::SCHEMA_REVISION);
+        assert_eq!(loaded.density, Density::Comfortable);
+        // Every other field is exactly what the file held.
+        let expected = UserPreferences {
+            schema_revision: crate::prefs::SCHEMA_REVISION,
+            ..v3.clone()
+        };
+        assert_eq!(loaded, expected);
+        // And load_or_default does not fall back to defaults.
+        assert_eq!(UserPreferences::load_or_default(&path), expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

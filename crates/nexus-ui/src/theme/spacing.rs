@@ -70,6 +70,64 @@ impl Density {
     pub fn space_xl(self) -> f32 {
         self.scale(SPACE_XL)
     }
+
+    /// Padding inside a card (Edit Page spec, density table): 12 px Comfortable, 8 px Compact.
+    pub fn card_padding(self) -> f32 {
+        match self {
+            Self::Comfortable => SPACE_MD,
+            Self::Compact => 8.0,
+        }
+    }
+
+    /// Gap between cards and between page rows: 8 px Comfortable, 6 px Compact.
+    pub fn card_gap(self) -> f32 {
+        match self {
+            Self::Comfortable => SPACE_SM,
+            Self::Compact => 6.0,
+        }
+    }
+
+    /// Table row height: 28 px Comfortable, 22 px Compact.
+    pub fn row_height(self) -> f32 {
+        match self {
+            Self::Comfortable => ROW_HEIGHT,
+            Self::Compact => 22.0,
+        }
+    }
+
+    /// Outer page margin for a page's margin setting. Large is 16 px Comfortable and 12 px
+    /// Compact; Small is half of Large; None is 0.
+    pub fn page_margin(self, margin: crate::pages::model::PageMargin) -> f32 {
+        use crate::pages::model::PageMargin;
+        let large = match self {
+            Self::Comfortable => SPACE_LG,
+            Self::Compact => 12.0,
+        };
+        match margin {
+            PageMargin::None => 0.0,
+            PageMargin::Small => (large / 2.0).round(),
+            PageMargin::Large => large,
+        }
+    }
+
+    /// The Settings label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Comfortable => "Comfortable",
+            Self::Compact => "Compact",
+        }
+    }
+
+    pub const ALL: [Self; 2] = [Self::Comfortable, Self::Compact];
+
+    /// Parses `comfortable` or `compact` (any case), for the `--density` harness flag.
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "comfortable" => Some(Self::Comfortable),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
 }
 
 /// Applies the tokens to an egui `Style`: spacing, margins and integer text sizes.
@@ -79,7 +137,8 @@ pub fn apply_to_style(style: &mut egui::Style, density: Density) {
     let xs = density.space_xs();
     style.spacing.item_spacing = vec2(sm, xs);
     style.spacing.button_padding = vec2(sm, xs);
-    style.spacing.window_margin = Margin::same(density.space_md() as i8);
+    // Cards (`hig_card`) read their padding from `window_margin`, so it is the card token.
+    style.spacing.window_margin = Margin::same(density.card_padding() as i8);
     style.spacing.menu_margin = Margin::same(density.space_sm() as i8);
     style
         .text_styles
@@ -147,6 +206,37 @@ mod tests {
         assert_eq!(a.text_styles, b.text_styles);
         assert!(b.spacing.item_spacing.x < a.spacing.item_spacing.x);
         assert!(a.text_styles.values().all(|f| TEXT_SIZES.contains(&f.size)));
+    }
+
+    #[test]
+    fn density_tokens_match_the_spec_table() {
+        use crate::pages::model::PageMargin;
+        let c = Density::Comfortable;
+        let k = Density::Compact;
+        assert_eq!((c.card_padding(), k.card_padding()), (12.0, 8.0));
+        assert_eq!((c.card_gap(), k.card_gap()), (8.0, 6.0));
+        assert_eq!((c.row_height(), k.row_height()), (28.0, 22.0));
+        assert_eq!(
+            (
+                c.page_margin(PageMargin::Large),
+                k.page_margin(PageMargin::Large)
+            ),
+            (16.0, 12.0)
+        );
+        assert_eq!(c.page_margin(PageMargin::Small), 8.0);
+        assert_eq!(k.page_margin(PageMargin::Small), 6.0);
+        assert_eq!(c.page_margin(PageMargin::None), 0.0);
+        let mut a = egui::Style::default();
+        let mut b = egui::Style::default();
+        apply_to_style(&mut a, c);
+        apply_to_style(&mut b, k);
+        assert_eq!(a.spacing.window_margin, egui::Margin::same(12));
+        assert_eq!(b.spacing.window_margin, egui::Margin::same(8));
+        assert_eq!(Density::from_slug("Compact"), Some(k));
+        assert_eq!(Density::from_slug("comfortable"), Some(c));
+        assert_eq!(Density::from_slug("dense"), None);
+        // Stored as the variant name, as the PR 2a field always was.
+        assert_eq!(serde_json::to_string(&k).expect("json"), "\"Compact\"");
     }
 
     #[test]

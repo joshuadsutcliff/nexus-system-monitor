@@ -519,6 +519,8 @@ struct LaunchHarnessOptions {
     preset_query: Option<String>,
     popout_skin_id: Option<String>,
     text_scale: Option<u16>,
+    /// `--density comfortable|compact`: the density for this run (not saved).
+    density: Option<crate::theme::Density>,
     window_size: Option<(u32, u32)>,
     screensaver: bool,
     test_edit_drawer: bool,
@@ -539,6 +541,7 @@ impl LaunchHarnessOptions {
         self.preset_query.is_some()
             || self.popout_skin_id.is_some()
             || self.text_scale.is_some()
+            || self.density.is_some()
             || self.screensaver
             || self.test_edit_drawer
             || self.test_configure_columns
@@ -943,6 +946,9 @@ struct GuiApp {
     frame_count: u64,
     screenshot_out: Option<PathBuf>,
     screenshot_saved: bool,
+    /// Screenshot runs only: the page layout measured on the last frame (page margin, first
+    /// card padding), printed when the screenshot is taken.
+    layout_probe: String,
     auto_exit_ms: Option<u64>,
     skip_save_prefs: bool,
     update: crate::update_ui::UpdateController,
@@ -1182,6 +1188,9 @@ impl GuiApp {
         }
         if let Some(pct) = harness.text_scale {
             app.theme.text_size_percent = clamp_text_size_percent(pct);
+        }
+        if let Some(d) = harness.density {
+            app.theme.density = d;
         }
         crate::theme::spacing::apply_to_ctx(&egui_ctx, app.theme.density);
         let active_meta = app.theme.active_preset_metadata();
@@ -1477,6 +1486,7 @@ impl GuiApp {
             frame_count: 0,
             screenshot_out,
             screenshot_saved: false,
+            layout_probe: String::new(),
             auto_exit_ms,
             skip_save_prefs,
         };
@@ -3482,147 +3492,157 @@ impl GuiApp {
         }
 
         // Main Central Panel dispatching all 18 views
-        egui::CentralPanel::default().show(ui, |ui| match self.active_view {
-            GuiView::Dest(Destination::Summary) => self.draw_summary_view(ui, accent),
-            GuiView::Dest(Destination::Performance) => self.draw_performance_view(ui, accent),
-            GuiView::Dest(Destination::Processes) => {
-                if self.draw_processes_view(ui, accent) {
-                    prefs_dirty = true;
+        // The page view uses the page's own outer margin (density token); every other view
+        // keeps egui's central panel frame.
+        let central_frame = if self.active_view == GuiView::Dest(Destination::Summary) {
+            let m = self.app.theme.density.page_margin(self.page_view.margin);
+            egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(m as i8))
+        } else {
+            egui::Frame::central_panel(ui.style())
+        };
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| match self.active_view {
+                GuiView::Dest(Destination::Summary) => self.draw_summary_view(ui, accent),
+                GuiView::Dest(Destination::Performance) => self.draw_performance_view(ui, accent),
+                GuiView::Dest(Destination::Processes) => {
+                    if self.draw_processes_view(ui, accent) {
+                        prefs_dirty = true;
+                    }
                 }
-            }
-            GuiView::Dest(Destination::Services) => {
-                draw_services_view(
-                    ui,
-                    &mut self.platform_cache,
-                    &mut self.action_status,
-                    accent,
-                );
-            }
-            GuiView::Dest(Destination::Startup) => {
-                draw_startup_view(
-                    ui,
-                    &mut self.platform_cache,
-                    &mut self.action_status,
-                    accent,
-                );
-            }
-            GuiView::Dest(Destination::Connections) => {
-                draw_connections_view(ui, &mut self.platform_cache, accent);
-            }
-            GuiView::WirelessRadar => {
-                draw_wireless_radar_view(
-                    ui,
-                    &mut self.platform_cache,
-                    &self.wifi_async_slot,
-                    &self.lan_async_slot,
-                    accent,
-                );
-            }
-            GuiView::Dest(Destination::AppleSilicon) => {
-                self.draw_apple_silicon_view(ui, accent);
-            }
-            GuiView::Dest(Destination::DiskSpace) => self.draw_disk_space_view(ui, accent),
-            GuiView::Dest(Destination::FlightRecorder) => {
-                if self.draw_flight_recorder_view(ui, accent) {
-                    prefs_dirty = true;
+                GuiView::Dest(Destination::Services) => {
+                    draw_services_view(
+                        ui,
+                        &mut self.platform_cache,
+                        &mut self.action_status,
+                        accent,
+                    );
                 }
-            }
-            GuiView::Dest(Destination::Benchmarks) => self.draw_benchmarks_view(ui, accent),
-            GuiView::Dest(Destination::SystemInfo) => {
-                if self.storage_inspector.is_empty() && !self.storage_inspector_loading {
-                    self.storage_inspector_loading = true;
-                    let slot = Arc::clone(&self.storage_inspector_slot);
-                    std::thread::spawn(move || {
-                        let data = collect_storage_inspector();
-                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
-                    });
+                GuiView::Dest(Destination::Startup) => {
+                    draw_startup_view(
+                        ui,
+                        &mut self.platform_cache,
+                        &mut self.action_status,
+                        accent,
+                    );
                 }
-                draw_system_info_and_health_view(
-                    ui,
-                    &self.snapshot,
-                    &mut self.platform_cache,
-                    &self.storage_inspector,
-                    &self.app.theme,
-                    accent,
-                );
-            }
-            GuiView::Dest(Destination::Users) => {
-                draw_users_view(ui, &mut self.platform_cache, accent);
-            }
-            GuiView::Dest(Destination::InstalledApps) => {
-                if draw_installed_apps_view(ui, &mut self.platform_cache, accent) {
-                    prefs_dirty = true;
+                GuiView::Dest(Destination::Connections) => {
+                    draw_connections_view(ui, &mut self.platform_cache, accent);
                 }
-            }
-            GuiView::Dest(Destination::Drivers) => {
-                draw_drivers_view(ui, &mut self.platform_cache, accent);
-            }
-            GuiView::Dest(Destination::PowerAndFreq) => {
-                let prev_sleep = self.sleep_preventing;
-                draw_power_and_freq_view(
-                    ui,
-                    &self.snapshot,
-                    &mut self.sleep_preventing,
-                    &mut self.perf_profiles,
-                    &mut self.action_status,
-                    accent,
-                );
-                if self.sleep_preventing != prev_sleep {
-                    prefs_dirty = true;
+                GuiView::WirelessRadar => {
+                    draw_wireless_radar_view(
+                        ui,
+                        &mut self.platform_cache,
+                        &self.wifi_async_slot,
+                        &self.lan_async_slot,
+                        accent,
+                    );
                 }
-            }
-            GuiView::Dest(Destination::Settings) => {
-                let mut chrome_actions: Vec<ChromeAction> = Vec::new();
-                let mut chrome_dirty = false;
-                let rate_ms = self.preferred_interval_ms;
-                let gaming_active = self.gaming_mode.active;
-                let popout_active =
-                    self.show_popout_overlay && self.app.theme.popout_mode != PopoutMode::Off;
-                let settings_dirty = draw_settings_view(
-                    ui,
-                    &mut self.app.theme,
-                    &mut self.color_wheel,
-                    &mut self.saved_custom_presets,
-                    &mut self.preset_json_buf,
-                    &mut self.quiet_hours,
-                    &mut self.autobalance,
-                    &mut self.idle_throttle,
-                    &mut self.alerts_cpu_thresh,
-                    &mut self.alerts_mem_thresh,
-                    &mut self.alerts_temp_thresh,
-                    &mut self.alerts_disk_thresh,
-                    &mut self.alerts_webhook_buf,
-                    &rt_state,
-                    &mut self.remote_server,
-                    &mut self.remote_allow_cgnat,
-                    &mut self.remote_advertise_bonjour,
-                    self.tokio_rt.handle(),
-                    &mut self.action_status,
-                    accent,
-                    &mut |ui, theme| {
-                        let (dirty, actions) = draw_chrome_controls(
-                            ui,
-                            theme,
-                            &mut self.last_tint_mode,
-                            rate_ms,
-                            gaming_active,
-                            popout_active,
-                            self.confirm_skips.any(),
-                        );
-                        chrome_dirty |= dirty;
-                        chrome_actions.extend(actions);
-                    },
-                    &mut |ui, _theme| self.update.settings_controls(ui),
-                );
-                if settings_dirty || chrome_dirty {
-                    prefs_dirty = true;
+                GuiView::Dest(Destination::AppleSilicon) => {
+                    self.draw_apple_silicon_view(ui, accent);
                 }
-                if self.apply_chrome_actions(chrome_actions) {
-                    prefs_dirty = true;
+                GuiView::Dest(Destination::DiskSpace) => self.draw_disk_space_view(ui, accent),
+                GuiView::Dest(Destination::FlightRecorder) => {
+                    if self.draw_flight_recorder_view(ui, accent) {
+                        prefs_dirty = true;
+                    }
                 }
-            }
-            GuiView::Honesty => self.draw_honesty_view(ui, accent),
-        });
+                GuiView::Dest(Destination::Benchmarks) => self.draw_benchmarks_view(ui, accent),
+                GuiView::Dest(Destination::SystemInfo) => {
+                    if self.storage_inspector.is_empty() && !self.storage_inspector_loading {
+                        self.storage_inspector_loading = true;
+                        let slot = Arc::clone(&self.storage_inspector_slot);
+                        std::thread::spawn(move || {
+                            let data = collect_storage_inspector();
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
+                        });
+                    }
+                    draw_system_info_and_health_view(
+                        ui,
+                        &self.snapshot,
+                        &mut self.platform_cache,
+                        &self.storage_inspector,
+                        &self.app.theme,
+                        accent,
+                    );
+                }
+                GuiView::Dest(Destination::Users) => {
+                    draw_users_view(ui, &mut self.platform_cache, accent);
+                }
+                GuiView::Dest(Destination::InstalledApps) => {
+                    if draw_installed_apps_view(ui, &mut self.platform_cache, accent) {
+                        prefs_dirty = true;
+                    }
+                }
+                GuiView::Dest(Destination::Drivers) => {
+                    draw_drivers_view(ui, &mut self.platform_cache, accent);
+                }
+                GuiView::Dest(Destination::PowerAndFreq) => {
+                    let prev_sleep = self.sleep_preventing;
+                    draw_power_and_freq_view(
+                        ui,
+                        &self.snapshot,
+                        &mut self.sleep_preventing,
+                        &mut self.perf_profiles,
+                        &mut self.action_status,
+                        accent,
+                    );
+                    if self.sleep_preventing != prev_sleep {
+                        prefs_dirty = true;
+                    }
+                }
+                GuiView::Dest(Destination::Settings) => {
+                    let mut chrome_actions: Vec<ChromeAction> = Vec::new();
+                    let mut chrome_dirty = false;
+                    let rate_ms = self.preferred_interval_ms;
+                    let gaming_active = self.gaming_mode.active;
+                    let popout_active =
+                        self.show_popout_overlay && self.app.theme.popout_mode != PopoutMode::Off;
+                    let settings_dirty = draw_settings_view(
+                        ui,
+                        &mut self.app.theme,
+                        &mut self.color_wheel,
+                        &mut self.saved_custom_presets,
+                        &mut self.preset_json_buf,
+                        &mut self.quiet_hours,
+                        &mut self.autobalance,
+                        &mut self.idle_throttle,
+                        &mut self.alerts_cpu_thresh,
+                        &mut self.alerts_mem_thresh,
+                        &mut self.alerts_temp_thresh,
+                        &mut self.alerts_disk_thresh,
+                        &mut self.alerts_webhook_buf,
+                        &rt_state,
+                        &mut self.remote_server,
+                        &mut self.remote_allow_cgnat,
+                        &mut self.remote_advertise_bonjour,
+                        self.tokio_rt.handle(),
+                        &mut self.action_status,
+                        accent,
+                        &mut |ui, theme| {
+                            let (dirty, actions) = draw_chrome_controls(
+                                ui,
+                                theme,
+                                &mut self.last_tint_mode,
+                                rate_ms,
+                                gaming_active,
+                                popout_active,
+                                self.confirm_skips.any(),
+                            );
+                            chrome_dirty |= dirty;
+                            chrome_actions.extend(actions);
+                        },
+                        &mut |ui, _theme| self.update.settings_controls(ui),
+                    );
+                    if settings_dirty || chrome_dirty {
+                        prefs_dirty = true;
+                    }
+                    if self.apply_chrome_actions(chrome_actions) {
+                        prefs_dirty = true;
+                    }
+                }
+                GuiView::Honesty => self.draw_honesty_view(ui, accent),
+            });
 
         // Cmd+K Command Palette Modal
         if self.command_palette_open {
@@ -4869,6 +4889,18 @@ impl GuiApp {
     }
 
     fn draw_summary_view(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        if self.screenshot_out.is_some() {
+            let r = ui.max_rect();
+            self.layout_probe = format!(
+                "density={:?} page_margin_px={} content_rect=[{:.0},{:.0} {:.0}x{:.0}] (points)",
+                self.app.theme.density,
+                self.app.theme.density.page_margin(self.page_view.margin),
+                r.min.x,
+                r.min.y,
+                r.width(),
+                r.height()
+            );
+        }
         let popout = self.app.theme.resolve_popout(true, self.gaming_mode.active);
         let positional =
             popout.positional_palette || self.app.theme.display_mode == DisplayMode::Color;
@@ -5531,7 +5563,8 @@ impl GuiApp {
                 egui::Grid::new("dashboard_top_processes_grid")
                             .num_columns(5)
                             .striped(true)
-                            .spacing([14.0, 6.0])
+                            .spacing([14.0, 0.0])
+                            .min_row_height(self.app.theme.density.row_height())
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Application / Process").strong());
                                 ui.label(RichText::new("Impact").strong());
@@ -5625,26 +5658,27 @@ impl GuiApp {
             ui.colored_label(ui.visuals().warn_fg_color, w.as_str());
         }
         let mut ops: Vec<PageEditOp> = Vec::new();
+        let gap = self.app.theme.density.card_gap();
         for (ri, row) in view.rows.iter().enumerate() {
             let Some(row_id) = view.row_ids.get(ri) else {
                 continue;
             };
             if editing {
                 self.draw_edit_row(ui, row_id, row, positional, accent, &mut ops);
-                ui.add_space(SPACE_SM);
+                ui.add_space(gap);
                 continue;
             }
             match row {
                 ResolvedRow::Title(text) => {
                     ui.label(RichText::new(text.as_str()).strong().color(accent));
-                    ui.add_space(SPACE_SM);
+                    ui.add_space(gap);
                 }
                 ResolvedRow::Tiles(cols) => {
                     if cols.is_empty() {
                         continue;
                     }
                     self.draw_tiles_row(ui, cols, positional, accent, &mut ops);
-                    ui.add_space(SPACE_SM);
+                    ui.add_space(gap);
                 }
             }
         }
@@ -5794,10 +5828,11 @@ impl GuiApp {
         ops: &mut Vec<PageEditOp>,
     ) {
         if !self.page_editor.is_editing() {
+            let gap = self.app.theme.density.card_gap();
             let mut first = true;
             for tile in col.sections.iter().flatten() {
                 if !first {
-                    ui.add_space(SPACE_SM);
+                    ui.add_space(gap);
                 }
                 first = false;
                 self.draw_page_tile(ui, tile, positional, accent);
@@ -6481,7 +6516,9 @@ impl GuiApp {
             }
             Some(PageFaceView::Gauge(_)) | None => {}
         }
-        hig_card(ui, |ui| {
+        let mut inner_min: Option<egui::Pos2> = None;
+        let card = hig_card(ui, |ui| {
+            inner_min = Some(ui.max_rect().min);
             ui.set_min_width(ui.available_width());
             if tile.show_title {
                 ui.horizontal_wrapped(|ui| {
@@ -6520,6 +6557,18 @@ impl GuiApp {
                 }
             }
         });
+        if self.screenshot_out.is_some()
+            && !self.layout_probe.contains("card_padding")
+            && let Some(m) = inner_min
+        {
+            let outer = card.response.rect;
+            self.layout_probe.push_str(&format!(
+                " first_card=`{}` card_padding_px=[left {:.0}, top {:.0}]",
+                tile.title,
+                m.x - outer.min.x,
+                m.y - outer.min.y
+            ));
+        }
     }
 
     /// `gauge` face: one value as a ring. The maximum is the Total binding's value when it
@@ -7061,7 +7110,8 @@ impl GuiApp {
                 egui::Grid::new(format!("tile_proc_{}", tile.id))
                     .num_columns(4)
                     .striped(true)
-                    .spacing([10.0, 3.0])
+                    .spacing([10.0, 0.0])
+                    .min_row_height(self.app.theme.density.row_height())
                     .show(ui, |ui| {
                         ui.label(RichText::new("PID").small().strong().color(accent));
                         ui.label(RichText::new("Name").small().strong().color(accent));
@@ -7093,7 +7143,8 @@ impl GuiApp {
                     egui::Grid::new(format!("tile_apps_{}", tile.id))
                         .num_columns(5)
                         .striped(true)
-                        .spacing([10.0, 3.0])
+                        .spacing([10.0, 0.0])
+                        .min_row_height(self.app.theme.density.row_height())
                         .show(ui, |ui| {
                             ui.label(RichText::new("App").small().strong().color(accent));
                             ui.label(RichText::new("Version").small().strong().color(accent));
@@ -11301,6 +11352,9 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     && ready_for_shot
                 {
                     let out_path = self.screenshot_out.clone();
+                    if !self.layout_probe.is_empty() {
+                        eprintln!("nexus: layout: {}", self.layout_probe);
+                    }
                     self.egui_ctx
                         .send_viewport_cmd(egui::ViewportCommand::Screenshot(
                             egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
@@ -11826,6 +11880,16 @@ pub fn run_desktop_app() {
             "--text-scale" => {
                 if let Some(pct) = args.next().and_then(|s| s.parse::<u16>().ok()) {
                     harness.text_scale = Some(pct);
+                }
+            }
+            "--density" => {
+                if let Some(v) = args.next() {
+                    match crate::theme::Density::from_slug(&v) {
+                        Some(d) => harness.density = Some(d),
+                        None => eprintln!(
+                            "nexus-monitor: invalid --density '{v}': expected comfortable or compact"
+                        ),
+                    }
                 }
             }
             "--window-size" => {
@@ -12433,14 +12497,14 @@ fn draw_gauge_ring(ui: &mut egui::Ui, frac: Option<f64>, text: &str, caption: &s
         center - Vec2::new(0.0, 6.0),
         egui::Align2::CENTER_CENTER,
         text,
-        FontId::proportional(19.0),
+        FontId::proportional(TEXT_TITLE),
         col,
     );
     painter.text(
         center + Vec2::new(0.0, 12.0),
         egui::Align2::CENTER_CENTER,
         caption,
-        FontId::proportional(11.5),
+        FontId::proportional(TEXT_CAPTION),
         ui.visuals().weak_text_color(),
     );
 }

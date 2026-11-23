@@ -3,7 +3,9 @@ use crate::faces::{
     VfdSegmentedMeterState, default_app_columns, default_process_columns,
 };
 use crate::prefs::default_telemetry_db_path;
-use crate::theme::spacing::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_SECTION};
+use crate::theme::spacing::{
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, TEXT_TITLE,
+};
 use crate::theme::{
     CrystalGlassPreset, ThemeEngine, ThemePresetMetadata, VfdLitAppearance, hsv_to_rgb,
     parse_hex_rgba, rgb_to_hex, rgb_to_hsv, vfd_dark_unlit_segment_srgb, vfd_positional_lit_srgb,
@@ -173,7 +175,8 @@ pub fn hig_card<R>(
         .fill(fill)
         .stroke(Stroke::new(1.0, hairline_color))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(16, 14))
+        // Density card padding (spacing::apply_to_style puts it in window_margin).
+        .inner_margin(ui.style().spacing.window_margin)
         .show(ui, add_contents)
 }
 
@@ -181,14 +184,14 @@ pub fn hig_card<R>(
 pub fn hig_card_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: Color32) {
     ui.label(
         RichText::new(title)
-            .font(FontId::proportional(15.5))
+            .font(FontId::proportional(TEXT_SECTION))
             .strong()
             .color(ui.visuals().strong_text_color()),
     );
     if !subtitle.is_empty() {
         ui.label(
             RichText::new(subtitle)
-                .font(FontId::proportional(13.0))
+                .font(FontId::proportional(TEXT_BODY))
                 .color(ui.visuals().weak_text_color()),
         );
     }
@@ -199,14 +202,14 @@ pub fn hig_card_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: 
 pub fn hig_view_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: Color32) {
     ui.label(
         RichText::new(title)
-            .font(FontId::proportional(21.0))
+            .font(FontId::proportional(TEXT_TITLE))
             .strong()
             .color(ui.visuals().strong_text_color()),
     );
     if !subtitle.is_empty() {
         ui.label(
             RichText::new(subtitle)
-                .font(FontId::proportional(13.0))
+                .font(FontId::proportional(TEXT_BODY))
                 .color(ui.visuals().weak_text_color()),
         );
     }
@@ -5107,6 +5110,22 @@ pub fn draw_settings_view(
                         {
                             dirty = true;
                         }
+                        ui.horizontal(|ui| {
+                            ui.label("Density");
+                            for d in crate::theme::Density::ALL {
+                                if ui
+                                    .selectable_label(theme.density == d, d.label())
+                                    .on_hover_text(
+                                        "Spacing of cards, tables and page margins. Text sizes do not change.",
+                                    )
+                                    .clicked()
+                                    && theme.density != d
+                                {
+                                    theme.density = d;
+                                    dirty = true;
+                                }
+                            }
+                        });
                         ui.add_space(6.0);
                         ui.label(RichText::new("Curated Theme Presets").strong());
                         egui::ScrollArea::vertical()
@@ -6023,7 +6042,7 @@ pub fn draw_multi_series_history_canvas(
     if !title.is_empty() {
         ui.label(
             RichText::new(title)
-                .font(FontId::proportional(14.5))
+                .font(FontId::proportional(TEXT_SECTION))
                 .strong()
                 .color(ui.visuals().strong_text_color()),
         );
@@ -6068,7 +6087,7 @@ pub fn draw_multi_series_history_canvas(
                             ui.painter().circle_filled(dot_r.center(), 3.6, col);
                             ui.label(
                                 RichText::new(text)
-                                    .font(FontId::proportional(12.0))
+                                    .font(FontId::proportional(TEXT_CAPTION))
                                     .color(ui.visuals().text_color()),
                             );
                         });
@@ -6194,14 +6213,14 @@ pub fn draw_multi_series_history_canvas(
             rect.min + Vec2::new(6.0, 4.0),
             egui::Align2::LEFT_TOP,
             format!("{y_ceiling:.0}{unit}"),
-            FontId::proportional(11.5),
+            FontId::proportional(TEXT_CAPTION),
             axis_col,
         );
         painter.text(
             Pos2::new(rect.min.x + 6.0, rect.max.y - 4.0),
             egui::Align2::LEFT_BOTTOM,
             format!("{y_floor:.0}{unit}"),
-            FontId::proportional(11.5),
+            FontId::proportional(TEXT_CAPTION),
             axis_col,
         );
     }

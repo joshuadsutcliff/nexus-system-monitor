@@ -61,6 +61,10 @@ where
     }
 }
 
+/// The preferences schema this build writes. 4 added `density` (Edit Page spec PR 9); every
+/// field added since revision 3 has a serde default, so older files load unchanged.
+pub const SCHEMA_REVISION: u32 = 4;
+
 /// Persistent user configuration storing active `DisplayMode`, `VfdTextColor`, `CrystalGlassPreset`,
 /// custom preset JSON, workspace profile, `.nexusskin` selection, update cadence, text scale,
 /// Quiet Hours, Alert thresholds, and `RulesEngine` rules across application restarts.
@@ -141,7 +145,7 @@ pub struct UserPreferences {
 impl Default for UserPreferences {
     fn default() -> Self {
         Self {
-            schema_revision: 3,
+            schema_revision: SCHEMA_REVISION,
             display_mode: DisplayMode::Color,
             vfd_text_color: VfdTextColor::Automatic,
             glass_preset: CrystalGlassPreset::CrystalGlass,
@@ -315,6 +319,10 @@ impl UserPreferences {
                 });
             }
         }
+        if prefs.schema_revision < SCHEMA_REVISION {
+            // 3 -> 4 adds `density` only (serde default Comfortable); nothing to migrate.
+            prefs.schema_revision = SCHEMA_REVISION;
+        }
         for missing_col in default_app_columns() {
             if !prefs.app_columns.iter().any(|c| c.id == missing_col.id) {
                 let insert_pos = prefs
@@ -376,7 +384,7 @@ impl UserPreferences {
         rules: &[ProcessRule],
     ) -> Self {
         Self {
-            schema_revision: 3,
+            schema_revision: SCHEMA_REVISION,
             display_mode: theme.display_mode,
             vfd_text_color: theme.vfd_text_color,
             glass_preset: theme.glass_preset,

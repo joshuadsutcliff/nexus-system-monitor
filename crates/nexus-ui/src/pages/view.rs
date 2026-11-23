@@ -9,7 +9,9 @@
 //! existing face drawing code draws it unchanged. A face without a legacy drawer (`gauge`, or
 //! an unknown face id from a newer Nexus) has no adapter and draws a placeholder.
 
-use super::model::{BindingRole, ColumnsConfig, NodeId, Page, RowKind, SensorSelector, Tile};
+use super::model::{
+    BindingRole, ColumnsConfig, NodeId, Page, PageMargin, RowKind, SensorSelector, Tile,
+};
 use super::patterns::{GroupTable, NamedGroups, Pattern};
 use super::store::MAX_COLUMNS_PER_ROW;
 use crate::faces::{DashboardTile, FaceKind, SensorDescriptor, SensorPath, TileFaceConfig};
@@ -115,6 +117,8 @@ pub struct ResolvedPage {
     pub rows: Vec<ResolvedRow>,
     /// Row ids, parallel to `rows`.
     pub row_ids: Vec<NodeId>,
+    /// The page's outer margin setting (the renderer turns it into pixels per density).
+    pub margin: PageMargin,
 }
 
 impl ResolvedPage {
@@ -451,7 +455,11 @@ pub fn resolve_page(page: &Page, d: &Discovery<'_>) -> ResolvedPage {
         rows.push(resolved);
         row_ids.push(row.id.clone());
     }
-    ResolvedPage { rows, row_ids }
+    ResolvedPage {
+        rows,
+        row_ids,
+        margin: page.margin,
+    }
 }
 
 /// Widths of up to [`MAX_COLUMNS_PER_ROW`] weighted columns that share `avail` points with
