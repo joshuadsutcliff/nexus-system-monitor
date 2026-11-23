@@ -129,7 +129,11 @@ pub fn check_page(page: &Page, registry: &FaceRegistry) -> Result<(), StoreError
         return Err(invalid(format!("more than {MAX_ROWS} rows")));
     }
     let mut tiles_total = 0usize;
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for row in &page.rows {
+        if !seen.insert(row.id.as_str()) {
+            return Err(invalid(format!("duplicate node id `{}`", row.id.as_str())));
+        }
         if let RowKind::Title { text } = &row.kind {
             check_text("row title", text)?;
         }
@@ -139,6 +143,9 @@ pub fn check_page(page: &Page, registry: &FaceRegistry) -> Result<(), StoreError
             )));
         }
         for col in &row.columns {
+            if !seen.insert(col.id.as_str()) {
+                return Err(invalid(format!("duplicate node id `{}`", col.id.as_str())));
+            }
             if !(1..=12).contains(&col.weight) {
                 return Err(invalid("column weight outside 1 to 12"));
             }
@@ -148,6 +155,9 @@ pub fn check_page(page: &Page, registry: &FaceRegistry) -> Result<(), StoreError
                 )));
             }
             for sec in &col.sections {
+                if !seen.insert(sec.id.as_str()) {
+                    return Err(invalid(format!("duplicate node id `{}`", sec.id.as_str())));
+                }
                 if sec.tiles.len() > MAX_TILES_PER_SECTION {
                     return Err(invalid(format!(
                         "more than {MAX_TILES_PER_SECTION} tiles in a section"
@@ -158,6 +168,9 @@ pub fn check_page(page: &Page, registry: &FaceRegistry) -> Result<(), StoreError
                     return Err(invalid(format!("more than {MAX_TILES_PER_PAGE} tiles")));
                 }
                 for tile in &sec.tiles {
+                    if !seen.insert(tile.id.as_str()) {
+                        return Err(invalid(format!("duplicate node id `{}`", tile.id.as_str())));
+                    }
                     check_tile(tile, registry)?;
                 }
             }
@@ -318,7 +331,10 @@ fn read_index_file(path: &Path) -> Result<PageIndex, StoreError> {
     let bytes = read_bounded(path)?;
     let idx: PageIndex = serde_json::from_slice(&bytes)
         .map_err(|e| StoreError::Parse(PageParseError::Json(e.to_string())))?;
-    if idx.version == 0 || idx.version > INDEX_VERSION {
+    if idx.version > INDEX_VERSION {
+        return Err(StoreError::Parse(PageParseError::NewerVersion));
+    }
+    if idx.version == 0 {
         return Err(invalid(format!(
             "unsupported index version {}",
             idx.version
@@ -349,8 +365,15 @@ pub fn save_page(dir: &Path, page: &Page, registry: &FaceRegistry) -> Result<(),
     }
     check_page(page, registry)?;
     let path = page_path(dir, page.id.as_str());
-    if read_page_file(&path, registry).is_ok() {
-        fs::copy(&path, with_suffix(&path, ".bak"))?;
+    match read_page_file(&path, registry) {
+        Ok(_) => {
+            fs::copy(&path, with_suffix(&path, ".bak"))?;
+        }
+        // A page saved by a newer Nexus is never overwritten.
+        Err(StoreError::Parse(PageParseError::NewerVersion)) => {
+            return Err(StoreError::Parse(PageParseError::NewerVersion));
+        }
+        Err(_) => {}
     }
     let json = page_file_to_json(&PageFile::new(page.clone()))?;
     write_atomic(&path, json.as_bytes())?;
@@ -395,6 +418,9 @@ pub enum PageSource {
     Fallback,
     /// Nothing usable; an empty page.
     Empty,
+    /// `<id>.json` was saved by a newer Nexus. It is left untouched; the page in memory is the
+    /// fallback (or empty) and Save is blocked for it.
+    NewerVersion,
 }
 
 /// Loads a page with the recovery ladder: file, `.bak`, fallback, empty page. A file that
@@ -409,7 +435,24 @@ pub fn load_page(
     if file_name_ok(id) {
         let path = page_path(dir, id);
         match read_page_file(&path, registry) {
-            Ok(p) => return (p, PageSource::File, notes),
+            Ok(mut p) => {
+                p.id = PageId(id.to_string());
+                return (p, PageSource::File, notes);
+            }
+            Err(StoreError::Parse(PageParseError::NewerVersion)) => {
+                notes.push(format!(
+                    "{} was saved by a newer Nexus version and is left untouched",
+                    path.display()
+                ));
+                let page = fallback().unwrap_or_else(|| Page {
+                    id: PageId(id.to_string()),
+                    title: "Untitled".to_string(),
+                    ..Page::default()
+                });
+                let mut page = page;
+                page.id = PageId(id.to_string());
+                return (page, PageSource::NewerVersion, notes);
+            }
             Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 notes.push(format!("{} failed to load: {e}", path.display()));
@@ -420,7 +463,10 @@ pub fn load_page(
         }
         let bak = with_suffix(&path, ".bak");
         match read_page_file(&bak, registry) {
-            Ok(p) => return (p, PageSource::Backup, notes),
+            Ok(mut p) => {
+                p.id = PageId(id.to_string());
+                return (p, PageSource::Backup, notes);
+            }
             Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => notes.push(format!("{} failed to load: {e}", bak.display())),
         }
@@ -446,6 +492,14 @@ pub fn load_index(dir: &Path, registry: &FaceRegistry) -> (PageIndex, bool, Vec<
     match read_index_file(&path) {
         Ok(i) => return (i, false, notes),
         Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(StoreError::Parse(PageParseError::NewerVersion)) => {
+            // Saved by a newer Nexus: leave it alone and build an in-memory index.
+            notes.push(format!(
+                "{} was saved by a newer Nexus version and is left untouched",
+                path.display()
+            ));
+            return (rebuild_index(dir, registry, &mut notes), true, notes);
+        }
         Err(e) => {
             notes.push(format!("{} failed to load: {e}", path.display()));
             if let Some(q) = quarantine(&path) {
@@ -457,6 +511,10 @@ pub fn load_index(dir: &Path, registry: &FaceRegistry) -> (PageIndex, bool, Vec<
     if let Ok(i) = read_index_file(&bak) {
         return (i, true, notes);
     }
+    (rebuild_index(dir, registry, &mut notes), true, notes)
+}
+
+fn rebuild_index(dir: &Path, registry: &FaceRegistry, notes: &mut Vec<String>) -> PageIndex {
     let mut ids: Vec<String> = fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(Result::ok)
@@ -472,17 +530,27 @@ pub fn load_index(dir: &Path, registry: &FaceRegistry) -> (PageIndex, bool, Vec<
         "rebuilt the page index from {} page files",
         ids.len()
     ));
-    (
-        PageIndex::with_pages(ids.into_iter().map(PageId).collect()),
-        true,
-        notes,
-    )
+    PageIndex::with_pages(ids.into_iter().map(PageId).collect())
 }
 
-/// True when the store has been written at least once (the migration marker is the index).
+/// True when the store has been written at least once: the index (or its `.bak`) exists, or any
+/// page file does (`<id>.json` or `<id>.json.bak`). A missing index next to saved pages is an
+/// index rebuild, never a second migration over the user's pages.
 pub fn is_migrated(dir: &Path) -> bool {
     let path = dir.join(INDEX_FILE);
-    path.exists() || with_suffix(&path, ".bak").exists()
+    if path.exists() || with_suffix(&path, ".bak").exists() {
+        return true;
+    }
+    fs::read_dir(dir).is_ok_and(|rd| {
+        rd.filter_map(Result::ok)
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .any(|n| {
+                let stem = n
+                    .strip_suffix(".json")
+                    .or_else(|| n.strip_suffix(".json.bak"));
+                stem.is_some_and(|s| s != "index" && file_name_ok(s))
+            })
+    })
 }
 
 /// Migrates the legacy engine to the Dashboard page and repairs it so it passes the checks.
@@ -503,6 +571,9 @@ pub fn migrated_dashboard(legacy: &PageEngine, registry: &FaceRegistry) -> (Page
     (page, notes)
 }
 
+/// Shown instead of saving a page that a newer Nexus wrote.
+pub const NEWER_PAGE_MESSAGE: &str = "This page was saved by a newer Nexus version";
+
 /// What happened at start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupKind {
@@ -518,6 +589,9 @@ pub struct Startup {
     pub kind: StartupKind,
     /// True when files were written in this call.
     pub wrote: bool,
+    /// Set when Save must not write the page (it was saved by a newer Nexus). The text is the
+    /// message to show.
+    pub save_blocked: Option<String>,
     /// Log lines (recoveries, repairs, write failures). Never fatal.
     pub notes: Vec<String>,
 }
@@ -548,10 +622,15 @@ pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: 
             page,
             kind: StartupKind::Migrated,
             wrote,
+            save_blocked: None,
             notes,
         };
     }
 
+    let index_newer = matches!(
+        read_index_file(&dir.join(INDEX_FILE)),
+        Err(StoreError::Parse(PageParseError::NewerVersion))
+    );
     let (mut index, index_rebuilt, inotes) = load_index(dir, registry);
     notes.extend(inotes);
     let mut fallback = || {
@@ -562,7 +641,9 @@ pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: 
     let (page, source, pnotes) = load_page(dir, DASHBOARD_PAGE_ID, registry, &mut fallback);
     notes.extend(pnotes);
     let mut wrote = false;
-    if write {
+    let newer = source == PageSource::NewerVersion;
+    // A page or index from a newer Nexus: write nothing at all this run.
+    if write && !newer && !index_newer {
         if source != PageSource::File {
             match save_page(dir, &page, registry) {
                 Ok(()) => wrote = true,
@@ -589,6 +670,7 @@ pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: 
         page,
         kind: StartupKind::Loaded(source),
         wrote,
+        save_blocked: newer.then(|| NEWER_PAGE_MESSAGE.to_string()),
         notes,
     }
 }
@@ -609,17 +691,24 @@ fn write_migration(dir: &Path, page: &Page, registry: &FaceRegistry) -> Result<(
 /// Save from the page editor (PR 5 part 3): writes the staged page atomically with a `.bak`
 /// of the previous good copy. Writes `index.json` only when it is missing (for example when
 /// the first-start write failed), so the saved page becomes the source of truth.
+///
+/// `Err` means the page was not written. `Ok(Some(warning))` means the page was written and
+/// only the index write failed: the page content is saved, the next start rebuilds the index.
 pub fn save_edited_page(
     dir: &Path,
     page: &Page,
     registry: &FaceRegistry,
-) -> Result<(), StoreError> {
+) -> Result<Option<String>, StoreError> {
     fs::create_dir_all(dir)?;
     save_page(dir, page, registry)?;
-    if !dir.join(INDEX_FILE).exists() {
-        save_index(dir, &PageIndex::with_pages(vec![page.id.clone()]))?;
+    if !dir.join(INDEX_FILE).exists()
+        && let Err(e) = save_index(dir, &PageIndex::with_pages(vec![page.id.clone()]))
+    {
+        return Ok(Some(format!(
+            "The page was saved, but the page index was not written: {e}"
+        )));
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -929,6 +1018,114 @@ mod tests {
         let (page, _) = migrated_dashboard(&PageEngine::new_default_summary(), &reg());
         save_edited_page(&dir, &page, &reg()).expect("save");
         assert_eq!(files_in(&dir), vec!["dashboard.json", "index.json"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_index_next_to_saved_pages_never_migrates_again() {
+        let dir = tmp_dir("no_remigrate");
+        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let mut s = crate::pages::edit::PageEditSession::new(first.page.clone());
+        s.mutate(|p| crate::pages::edit::add_title_row(p, None, "Edited"));
+        let edited = s.current().clone();
+        save_edited_page(&dir, &edited, &reg()).expect("save");
+        fs::remove_file(dir.join(INDEX_FILE)).expect("rm index");
+        let _ = fs::remove_file(dir.join("index.json.bak"));
+        assert!(is_migrated(&dir));
+        let again = startup(&dir, &legacy_custom(), &reg(), true);
+        assert_eq!(again.kind, StartupKind::Loaded(PageSource::File));
+        assert_eq!(
+            again.page, edited,
+            "the edited page is loaded, not replaced"
+        );
+        assert!(dir.join(INDEX_FILE).exists(), "the index is rebuilt");
+        assert_eq!(
+            read_page_file(&dir.join("dashboard.json"), &reg()).expect("page"),
+            edited
+        );
+        // Only a .bak left behind also counts as saved pages.
+        let dir2 = tmp_dir("no_remigrate_bak");
+        fs::create_dir_all(&dir2).expect("mkdir");
+        fs::copy(dir.join("dashboard.json"), dir2.join("dashboard.json.bak")).expect("copy");
+        assert!(is_migrated(&dir2));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn newer_version_page_is_left_untouched_and_blocks_save() {
+        let dir = tmp_dir("newer_page");
+        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let newer = br#"{"format":"nexus.page","version":99,"page":{"future":true}}"#;
+        fs::write(dir.join("dashboard.json"), newer).expect("write");
+        let index_before = fs::read(dir.join(INDEX_FILE)).expect("index");
+        let files_before = files_in(&dir);
+        let s = startup(&dir, &legacy_custom(), &reg(), true);
+        assert_eq!(s.kind, StartupKind::Loaded(PageSource::NewerVersion));
+        assert!(!s.wrote);
+        assert_eq!(s.save_blocked.as_deref(), Some(NEWER_PAGE_MESSAGE));
+        assert_ne!(s.page, first.page, "the legacy-migrated page is in memory");
+        assert_eq!(fs::read(dir.join("dashboard.json")).expect("page"), newer);
+        assert_eq!(fs::read(dir.join(INDEX_FILE)).expect("index"), index_before);
+        assert_eq!(files_in(&dir), files_before, "nothing renamed or created");
+        // The store refuses to overwrite it, too.
+        assert!(save_edited_page(&dir, &s.page, &reg()).is_err());
+        assert_eq!(fs::read(dir.join("dashboard.json")).expect("page"), newer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_version_index_is_left_untouched() {
+        let dir = tmp_dir("newer_index");
+        let _ = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let newer = br#"{"version":99,"order":["dashboard"]}"#;
+        fs::write(dir.join(INDEX_FILE), newer).expect("write");
+        let files_before = files_in(&dir);
+        let s = startup(&dir, &PageEngine::default(), &reg(), true);
+        assert_eq!(s.kind, StartupKind::Loaded(PageSource::File));
+        assert!(!s.wrote);
+        assert_eq!(fs::read(dir.join(INDEX_FILE)).expect("index"), newer);
+        assert_eq!(files_in(&dir), files_before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_forces_the_page_id_to_the_file_id() {
+        let dir = tmp_dir("forced_id");
+        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let mut edited = first.page.clone();
+        edited.id = PageId("other".into());
+        let json = page_file_to_json(&PageFile::new(edited)).expect("json");
+        fs::write(dir.join("dashboard.json"), json).expect("write");
+        let s = startup(&dir, &PageEngine::default(), &reg(), true);
+        assert_eq!(s.page.id.as_str(), "dashboard");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_node_ids_fail_the_structure_check() {
+        let mut page = page_with_tile(Tile {
+            id: crate::pages::model::NodeId("same".into()),
+            ..Tile::default()
+        });
+        assert!(check_page(&page, &reg()).is_ok());
+        page.rows[0].id = crate::pages::model::NodeId("same".into());
+        let err = check_page(&page, &reg()).expect_err("duplicate");
+        assert!(err.to_string().contains("duplicate node id"), "{err}");
+    }
+
+    #[test]
+    fn index_write_failure_still_reports_the_page_as_saved() {
+        let dir = tmp_dir("index_fail");
+        let (page, _) = migrated_dashboard(&PageEngine::new_default_summary(), &reg());
+        // A directory where the index temp file would go makes only the index write fail.
+        fs::create_dir_all(dir.join(format!("index.json.tmp.{}", std::process::id())))
+            .expect("blocker dir");
+        let out = save_edited_page(&dir, &page, &reg()).expect("page write ok");
+        let warning = out.expect("warning");
+        assert!(warning.contains("page was saved"), "{warning}");
+        assert!(warning.contains("index was not written"), "{warning}");
+        assert!(dir.join("dashboard.json").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -559,6 +559,22 @@ enum PageDrawer {
     Tile(crate::pages::model::NodeId),
 }
 
+/// One picker row: path, label and the lowercased text the search matches.
+struct PickerEntry {
+    path: String,
+    label: CompactString,
+    kind: crate::faces::ValueKind,
+    key: String,
+}
+
+/// Tile drawer picker data, valid for one discovery signature and one tile.
+struct PickerCache {
+    sig: u64,
+    tile: crate::pages::model::NodeId,
+    entries: Vec<PickerEntry>,
+    kinds: HashMap<String, crate::faces::ValueKind>,
+}
+
 /// An edit action collected while the page draws; applied after the loop.
 #[derive(Debug, Clone)]
 enum PageEditOp {
@@ -674,6 +690,13 @@ struct GuiApp {
     tile_histories: HashMap<CompactString, CompressedHistoryGraph>,
     sensor_histories: HashMap<CompactString, CompressedHistoryGraph>,
     picker_search: String,
+    /// Discovered sensors, kinds and lowercased search keys for the tile drawer picker. Built
+    /// once per discovery change or tile, never per frame.
+    picker_cache: Option<Arc<PickerCache>>,
+    /// Set when the Dashboard file came from a newer Nexus: Save is blocked, with this message.
+    page_save_blocked: Option<String>,
+    /// Shown after a Save that wrote the page but not the index.
+    page_save_warning: Option<String>,
     picker_pattern: String,
     picker_bind_target: crate::pages::model::BindingRole,
     color_wheel: ColorWheelState,
@@ -1123,6 +1146,7 @@ impl GuiApp {
         for note in &page_startup.notes {
             eprintln!("nexus: pages: {note}");
         }
+        let page_save_blocked = page_startup.save_blocked;
         let dashboard_page = page_startup.page;
         let screensaver_active = harness.screensaver;
 
@@ -1199,6 +1223,9 @@ impl GuiApp {
             tile_histories: HashMap::new(),
             sensor_histories: HashMap::new(),
             picker_search: String::new(),
+            picker_cache: None,
+            page_save_blocked,
+            page_save_warning: None,
             picker_pattern: String::new(),
             picker_bind_target: crate::pages::model::BindingRole::Primary,
             color_wheel,
@@ -1757,6 +1784,7 @@ impl GuiApp {
 
     /// Viewing to Editing: stages a copy of the saved Dashboard page.
     fn begin_page_edit(&mut self) {
+        self.page_save_warning = None;
         self.page_editor.begin(&self.dashboard_page);
         self.page_drawer = None;
         self.selected_row = None;
@@ -1800,6 +1828,7 @@ impl GuiApp {
 
     fn after_page_edit_closed(&mut self) {
         self.page_drawer = None;
+        self.picker_cache = None;
         self.selected_row = None;
         self.refresh_page_view(true);
     }
@@ -1816,17 +1845,26 @@ impl GuiApp {
     /// Save: the only path that writes `pages/dashboard.json`. Harness runs keep the saved page
     /// in memory only. A failed write stays in Editing (dirty) with the error banner.
     fn save_page_edit(&mut self) {
+        if let Some(msg) = self.page_save_blocked.clone() {
+            self.page_editor.error = Some(msg);
+            return;
+        }
         let write = !self.skip_save_prefs;
         let dir = self.pages_dir.clone();
         let registry = &self.face_registry;
+        let mut warning: Option<String> = None;
         let outcome = self.page_editor.save(|page| {
             if !write {
                 return Ok(());
             }
-            crate::pages::store::save_edited_page(&dir, page, registry)
+            crate::pages::store::save_edited_page(&dir, page, registry).map(|w| warning = w)
         });
         match outcome {
             crate::pages::edit::SaveOutcome::Saved { page, intent } => {
+                if let Some(w) = &warning {
+                    eprintln!("nexus: pages: {w}");
+                }
+                self.page_save_warning = warning;
                 self.dashboard_page = page;
                 self.after_page_edit_closed();
                 if let Some(intent) = intent {
@@ -3859,6 +3897,46 @@ impl GuiApp {
         }
     }
 
+    /// The picker data for the tile drawer. Rebuilt only when the discovery signature changes
+    /// or the drawer shows another tile; every other frame returns the cached `Arc`.
+    fn picker_cache_for(&mut self, tile: &crate::pages::model::NodeId) -> Arc<PickerCache> {
+        let sig = crate::pages::view::discovery_signature(&self.snapshot);
+        if let Some(c) = &self.picker_cache
+            && c.sig == sig
+            && &c.tile == tile
+        {
+            return Arc::clone(c);
+        }
+        let discovered = SensorRegistry::discover(&self.snapshot);
+        let mut kinds = HashMap::with_capacity(discovered.len());
+        let entries: Vec<PickerEntry> = discovered
+            .iter()
+            .map(|d| {
+                let path = d.path.as_path_string().to_string();
+                let key = format!(
+                    "{}\n{}",
+                    d.label.to_ascii_lowercase(),
+                    path.to_ascii_lowercase()
+                );
+                kinds.entry(path.clone()).or_insert(d.kind);
+                PickerEntry {
+                    path,
+                    label: d.label.clone(),
+                    kind: d.kind,
+                    key,
+                }
+            })
+            .collect();
+        let cache = Arc::new(PickerCache {
+            sig,
+            tile: tile.clone(),
+            entries,
+            kinds,
+        });
+        self.picker_cache = Some(Arc::clone(&cache));
+        cache
+    }
+
     /// The tile drawer (spec, "Tile drawer", in order): title and Show title, display style,
     /// sensors, legend, range, columns, nested face, style options, update interval. Returns
     /// false when the tile no longer exists. Every change is staged.
@@ -3931,13 +4009,8 @@ impl GuiApp {
         // 3. Sensors: one chip per binding. Bindings the style ignores stay, greyed.
         ui.add_space(SPACE_SM);
         ui.label(RichText::new("Sensors").strong());
-        let discovered = SensorRegistry::discover(&self.snapshot);
-        let kind_of = |path: &str| {
-            discovered
-                .iter()
-                .find(|d| d.path.as_path_string() == path)
-                .map(|d| d.kind)
-        };
+        let picker = self.picker_cache_for(id);
+        let kind_of = |path: &str| picker.kinds.get(path).copied();
         let infos: Vec<BindingInfo> = tile
             .bindings
             .iter()
@@ -4050,25 +4123,21 @@ impl GuiApp {
                 .id_salt("page_drawer_picker")
                 .max_height(180.0)
                 .show(ui, |ui| {
-                    for d in discovered
+                    for d in picker
+                        .entries
                         .iter()
                         .filter(|d| picker_accepts(&caps, d.kind))
-                        .filter(|d| {
-                            q.is_empty()
-                                || d.label.to_ascii_lowercase().contains(&q)
-                                || d.path.as_path_string().to_ascii_lowercase().contains(&q)
-                        })
+                        .filter(|d| q.is_empty() || d.key.contains(&q))
                         .take(200)
                     {
-                        let path = d.path.as_path_string();
                         if ui
                             .selectable_label(false, format!("+ {}", d.label))
-                            .on_hover_text(path.as_str())
+                            .on_hover_text(d.path.as_str())
                             .clicked()
                         {
                             add = Some((
                                 SensorSelector::Exact {
-                                    path: path.to_string(),
+                                    path: d.path.clone(),
                                 },
                                 role,
                             ));
@@ -4158,6 +4227,17 @@ impl GuiApp {
                         b
                     });
                 });
+            }
+            if !range.auto {
+                // From stays below To: the edited field gives way, so a Save never fails on
+                // the range.
+                if range.from >= range.to {
+                    if range.to == before.to {
+                        range.from = range.to - 1.0;
+                    } else {
+                        range.to = range.from + 1.0;
+                    }
+                }
             }
             if range != before {
                 if range.auto != before.auto {
@@ -5068,6 +5148,9 @@ impl GuiApp {
         use crate::pages::view::ResolvedRow;
         let view = Arc::clone(&self.page_view);
         let editing = self.page_editor.is_editing();
+        if let Some(w) = &self.page_save_warning {
+            ui.colored_label(ui.visuals().warn_fg_color, w.as_str());
+        }
         let mut ops: Vec<PageEditOp> = Vec::new();
         for (ri, row) in view.rows.iter().enumerate() {
             let Some(row_id) = view.row_ids.get(ri) else {
@@ -5461,7 +5544,7 @@ impl GuiApp {
                         .strong(),
                     );
                     save = ui
-                        .button("Save")
+                        .add_enabled(self.page_save_blocked.is_none(), egui::Button::new("Save"))
                         .on_hover_text("Save the page and leave Edit")
                         .clicked();
                     discard = ui
@@ -5509,6 +5592,9 @@ impl GuiApp {
                         }
                     });
                 });
+                if let Some(msg) = &self.page_save_blocked {
+                    ui.colored_label(ui.visuals().error_fg_color, msg.as_str());
+                }
                 if let Some(err) = &self.page_editor.error {
                     ui.colored_label(
                         ui.visuals().error_fg_color,
