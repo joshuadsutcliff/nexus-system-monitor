@@ -1647,6 +1647,35 @@ impl GuiApp {
         }
     }
 
+    /// Flip the Dashboard Edit toggle. Returns true when an edit session was committed
+    /// (so the caller can persist the layout).
+    fn toggle_dashboard_edit(&mut self) -> bool {
+        if self.dashboard_mode == 2 || self.page_edit.active {
+            if self.page_edit.active {
+                self.app.page_engine = self.page_edit.commit();
+            }
+            self.editing_tile_id = None;
+            self.dashboard_mode = 1;
+            true
+        } else {
+            self.page_edit.begin(self.app.page_engine.clone());
+            self.dashboard_mode = 2;
+            false
+        }
+    }
+
+    fn optimize_memory_dry_run(&mut self) {
+        let cands = self.mem_reclaim.candidates(&self.snapshot, 3);
+        self.action_status = if cands.is_empty() {
+            "Memory pressure is normal; no background trim needed.".to_string()
+        } else {
+            format!(
+                "Memory Optimize (Dry): {} high-footprint candidate(s) ready.",
+                cands.len()
+            )
+        };
+    }
+
     fn toggle_gaming_mode(&mut self) {
         if self.gaming_mode.active {
             let restored = self
@@ -2174,6 +2203,26 @@ impl GuiApp {
                                 ui.close();
                             }
                             if ui
+                                .button("Optimize Memory (dry run)")
+                                .on_hover_text(
+                                    "Identify heavy memory consumers eligible for background working-set trim",
+                                )
+                                .clicked()
+                            {
+                                self.optimize_memory_dry_run();
+                                ui.close();
+                            }
+                            if ui
+                                .button("Run Benchmark")
+                                .on_hover_text(
+                                    "Open Hardware Benchmark Studio to measure CPU, GPU, Disk, and Network",
+                                )
+                                .clicked()
+                            {
+                                self.active_view = GuiView::Dest(Destination::Benchmarks);
+                                ui.close();
+                            }
+                            if ui
                                 .button("Fullscreen Screensaver (F12)")
                                 .on_hover_text(
                                     "Launch fullscreen 3D Vector Tunnel telemetry screensaver (F12)",
@@ -2230,7 +2279,7 @@ impl GuiApp {
                             }
                         })
                         .response
-                        .on_hover_text("More: gaming mode, popout, screensaver, text zoom, theme, settings");
+                        .on_hover_text("More: gaming mode, popout, memory, benchmark, screensaver, text zoom, theme, settings");
                         if ui
                             .button("Cmd+K")
                             .on_hover_text(
@@ -3248,12 +3297,14 @@ impl GuiApp {
                             }
                             HostPlatform::Linux => "Action: Toggle Prevent Sleep (systemd-inhibit)",
                         };
-                        let actions: [(&str, u8); 5] = [
+                        let actions: [(&str, u8); 7] = [
                             ("Action: Toggle Gaming Mode", 0),
                             ("Action: Toggle Popout Mini-Monitor Window", 1),
                             ("Action: Toggle Edit Pro Tiles Mode", 2),
                             (sleep_lbl, 3),
                             ("Action: Launch F12 Tempest Tunnel Screensaver", 4),
+                            ("Action: Optimize Memory (dry run)", 5),
+                            ("Action: Run Benchmark", 6),
                         ];
                         for (lbl, code) in actions {
                             if (q.is_empty() || lbl.to_ascii_lowercase().contains(&q))
@@ -3264,21 +3315,19 @@ impl GuiApp {
                                     1 => self.toggle_popout_mode(),
                                     2 => {
                                         self.active_view = GuiView::Dest(Destination::Summary);
-                                        if self.page_edit.active {
-                                            self.app.page_engine = self.page_edit.commit();
-                                            self.editing_tile_id = None;
-                                            self.dashboard_mode = 1;
+                                        if self.toggle_dashboard_edit() {
                                             self.save_preferences();
-                                        } else {
-                                            self.page_edit.begin(self.app.page_engine.clone());
-                                            self.dashboard_mode = 2;
                                         }
                                     }
                                     3 => {
                                         self.sleep_preventing = !self.sleep_preventing;
                                         self.save_preferences();
                                     }
-                                    _ => self.screensaver_active = true,
+                                    4 => self.screensaver_active = true,
+                                    5 => self.optimize_memory_dry_run(),
+                                    _ => {
+                                        self.active_view = GuiView::Dest(Destination::Benchmarks);
+                                    }
                                 }
                                 self.command_palette_open = false;
                             }
@@ -3816,48 +3865,15 @@ impl GuiApp {
                 hig_view_header(ui, "Dashboard", dash_sub, accent);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                egui::Frame::new()
-                    .fill(ui.visuals().extreme_bg_color)
-                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
-                    .show(ui, |ui| {
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            for (mode_id, label, tip) in [
-                                (
-                                    0u8,
-                                    "Guided Overview",
-                                    "Show plain-English health summary, 4 environment pillars, and top active apps",
-                                ),
-                                (
-                                    1u8,
-                                    "Overview + Pro Tiles",
-                                    "Show guided overview plus customizable Face x Sensor telemetry tiles",
-                                ),
-                                (
-                                    2u8,
-                                    "Edit Pro Tiles",
-                                    "Add, reorder, remove, or configure Pro telemetry tiles",
-                                ),
-                            ] {
-                                if ui
-                                    .selectable_label(self.dashboard_mode == mode_id, label)
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                    && self.dashboard_mode != mode_id
-                                {
-                                    if mode_id == 2 && !self.page_edit.active {
-                                        self.page_edit.begin(self.app.page_engine.clone());
-                                    } else if mode_id != 2 && self.page_edit.active {
-                                        self.app.page_engine = self.page_edit.commit();
-                                        self.editing_tile_id = None;
-                                        dirty = true;
-                                    }
-                                    self.dashboard_mode = mode_id;
-                                }
-                            }
-                        });
-                    });
+                let editing = self.dashboard_mode == 2;
+                if ui
+                    .selectable_label(editing, "Edit")
+                    .on_hover_text("Add, reorder, remove, or configure Pro telemetry tiles")
+                    .clicked()
+                    && self.toggle_dashboard_edit()
+                {
+                    dirty = true;
+                }
             });
         });
 
@@ -3888,7 +3904,7 @@ impl GuiApp {
 
                         // Center Plain-English Summary
                         ui.vertical(|ui| {
-                            ui.set_max_width((ui.available_width() - 210.0).max(260.0));
+                            ui.set_max_width(ui.available_width());
                             let host_noun = if cfg!(target_os = "macos") {
                                 "Mac"
                             } else if cfg!(target_os = "linux") {
@@ -3987,100 +4003,6 @@ impl GuiApp {
                             );
                         });
 
-                        // Right Quick Actions Column
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_min_width(155.0);
-                                ui.label(
-                                    RichText::new("Quick Actions")
-                                        .font(FontId::proportional(TEXT_BODY))
-                                        .strong()
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                if ui
-                                    .button("Optimize Memory")
-                                    .on_hover_text(
-                                        "Identify heavy memory consumers eligible for background working-set trim",
-                                    )
-                                    .clicked()
-                                {
-                                    let cands = self.mem_reclaim.candidates(&self.snapshot, 3);
-                                    if cands.is_empty() {
-                                        self.action_status =
-                                            "Memory pressure is normal; no background trim needed."
-                                                .to_string();
-                                    } else {
-                                        self.action_status = format!(
-                                            "Memory Optimize (Dry): {} high-footprint candidate(s) ready.",
-                                            cands.len()
-                                        );
-                                    }
-                                }
-                                let gm_btn_txt = if self.gaming_mode.active {
-                                    "Gaming Mode: ON"
-                                } else {
-                                    "Gaming Mode"
-                                };
-                                if ui
-                                    .button(gm_btn_txt)
-                                    .on_hover_text(
-                                        "Pause background shaders and throttle background processes",
-                                    )
-                                    .clicked()
-                                {
-                                    self.toggle_gaming_mode();
-                                }
-                                let pop_btn_txt = if self.show_popout_overlay
-                                    && self.app.theme.popout_mode != PopoutMode::Off
-                                {
-                                    "Dock Popout Monitor"
-                                } else {
-                                    "Popout Monitor"
-                                };
-                                if ui
-                                    .button(pop_btn_txt)
-                                    .on_hover_text(
-                                        "Launch or close the floating desktop .nexusskin mini-monitor window",
-                                    )
-                                    .clicked()
-                                {
-                                    self.toggle_popout_mode();
-                                }
-                                if ui
-                                    .button("Run Benchmark")
-                                    .on_hover_text(
-                                        "Open Hardware Benchmark Studio to measure CPU, GPU, Disk, and Network",
-                                    )
-                                    .clicked()
-                                {
-                                    self.active_view = GuiView::Dest(Destination::Benchmarks);
-                                }
-                                let cust_txt = if self.dashboard_mode == 2 {
-                                    "Done Customizing"
-                                } else {
-                                    "Customize Tiles"
-                                };
-                                if ui
-                                    .button(cust_txt)
-                                    .on_hover_text("Add, reorder, or configure Pro telemetry tiles")
-                                    .clicked()
-                                {
-                                    if self.dashboard_mode == 2 {
-                                        if self.page_edit.active {
-                                            self.app.page_engine = self.page_edit.commit();
-                                            dirty = true;
-                                        }
-                                        self.editing_tile_id = None;
-                                        self.dashboard_mode = 1;
-                                    } else {
-                                        if !self.page_edit.active {
-                                            self.page_edit.begin(self.app.page_engine.clone());
-                                        }
-                                        self.dashboard_mode = 2;
-                                    }
-                                }
-                            });
-                        });
                     });
                 });
 
