@@ -6,6 +6,7 @@ use nexus_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod kde;
 pub mod spacing;
 pub use spacing::Density;
 use std::collections::HashMap;
@@ -294,6 +295,33 @@ pub enum CrystalGlassPreset {
     SolarizedLight,
     #[serde(alias = "SlateTitanium")]
     Nord,
+    KdeBreezeDark,
+    KdeBreezeLight,
+    KdeSystemScheme,
+}
+
+/// Maps a KDE scheme onto the preset metadata: Window to window, View to surface (cards,
+/// charts), Window to sidebar (Breeze sidebars use the Window role), Selection to accent.
+pub fn kde_metadata(id: &str, name: &str, s: &kde::KdeScheme) -> ThemePresetMetadata {
+    let hex = |c: [u8; 3]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+    build_meta(
+        id,
+        name,
+        s.is_dark,
+        &hex(s.selection.background_normal),
+        &hex(s.window.foreground_link),
+        &hex(s.window.background_normal),
+        &hex(s.view.background_normal),
+        &hex(s.window.background_normal),
+        1.0,
+        1.0,
+        false,
+        false,
+        0.0,
+        false,
+        "Michroma",
+        1.0,
+    )
 }
 
 fn hex_to_rgb3(hex: &str) -> [f32; 3] {
@@ -346,7 +374,7 @@ fn build_meta(
 }
 
 impl CrystalGlassPreset {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 23] = [
         Self::NexusDefault,
         Self::CrystalGlass,
         Self::CleanLight,
@@ -367,6 +395,9 @@ impl CrystalGlassPreset {
         Self::SolarizedDark,
         Self::SolarizedLight,
         Self::Nord,
+        Self::KdeBreezeDark,
+        Self::KdeBreezeLight,
+        Self::KdeSystemScheme,
     ];
 
     pub const fn accent_srgb(self) -> [f32; 3] {
@@ -391,6 +422,9 @@ impl CrystalGlassPreset {
             Self::SolarizedDark => [38.0 / 255.0, 139.0 / 255.0, 210.0 / 255.0],
             Self::SolarizedLight => [38.0 / 255.0, 139.0 / 255.0, 210.0 / 255.0],
             Self::Nord => [136.0 / 255.0, 192.0 / 255.0, 208.0 / 255.0],
+            Self::KdeBreezeDark | Self::KdeBreezeLight | Self::KdeSystemScheme => {
+                [61.0 / 255.0, 174.0 / 255.0, 233.0 / 255.0]
+            }
         }
     }
 
@@ -627,7 +661,31 @@ impl CrystalGlassPreset {
                 "nord", "Nord", true, "#88C0D0", "#81A1C1", "#2E3440", "#3B4252", "#2E3440", 0.72,
                 0.90, false, false, 0.00, false, "Michroma", 1.0,
             ),
+            Self::KdeBreezeDark => kde_metadata(
+                "kde-breeze-dark",
+                "KDE Breeze Dark",
+                &kde::KdeScheme::breeze_dark(),
+            ),
+            Self::KdeBreezeLight => kde_metadata(
+                "kde-breeze-light",
+                "KDE Breeze Light",
+                &kde::KdeScheme::breeze_light(),
+            ),
+            // Static form. The engine swaps in the user's scheme (see `ThemeEngine::kde_scheme`).
+            Self::KdeSystemScheme => kde_metadata(
+                "kde-system-scheme",
+                "KDE System Scheme",
+                &kde::KdeScheme::breeze_dark(),
+            ),
         }
+    }
+
+    /// True for the presets that carry KDE colour-scheme roles.
+    pub const fn is_kde(self) -> bool {
+        matches!(
+            self,
+            Self::KdeBreezeDark | Self::KdeBreezeLight | Self::KdeSystemScheme
+        )
     }
 
     pub fn nexus_default_metadata(system_is_dark: bool) -> ThemePresetMetadata {
@@ -807,6 +865,7 @@ pub struct ThemeEngine {
     pub luminance_analyzer: WallpaperLuminanceAnalyzer,
     pub skins: Vec<PopoutSkin>,
     pub font_system: cosmic_text::FontSystem,
+    kde_user_scheme: std::sync::OnceLock<kde::KdeScheme>,
 }
 
 impl Default for ThemeEngine {
@@ -846,12 +905,34 @@ impl ThemeEngine {
             luminance_analyzer: WallpaperLuminanceAnalyzer::new(),
             skins,
             font_system,
+            kde_user_scheme: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// KDE roles for the active preset, or `None` when a non-KDE or custom preset is active.
+    /// `KdeSystemScheme` reads `kdeglobals` once, here, and only when it is the chosen preset.
+    pub fn kde_scheme(&self) -> Option<kde::KdeScheme> {
+        if self.custom_preset.is_some() {
+            return None;
+        }
+        match self.glass_preset {
+            CrystalGlassPreset::KdeBreezeDark => Some(kde::KdeScheme::breeze_dark()),
+            CrystalGlassPreset::KdeBreezeLight => Some(kde::KdeScheme::breeze_light()),
+            CrystalGlassPreset::KdeSystemScheme => Some(*self.kde_user_scheme.get_or_init(|| {
+                kde::load_user_scheme().unwrap_or_else(kde::KdeScheme::breeze_dark)
+            })),
+            _ => None,
         }
     }
 
     pub fn active_preset_metadata(&self) -> ThemePresetMetadata {
         if let Some(custom) = &self.custom_preset {
             custom.clone()
+        } else if self.glass_preset == CrystalGlassPreset::KdeSystemScheme {
+            let s = self
+                .kde_scheme()
+                .unwrap_or_else(kde::KdeScheme::breeze_dark);
+            kde_metadata("kde-system-scheme", "KDE System Scheme", &s)
         } else if self.glass_preset == CrystalGlassPreset::NexusDefault {
             CrystalGlassPreset::nexus_default_metadata(self.system_is_dark)
         } else {

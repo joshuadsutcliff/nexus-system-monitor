@@ -2118,6 +2118,9 @@ impl GuiApp {
         );
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
         visuals.widgets.active.bg_stroke = Stroke::new(1.5, accent);
+        let kde_scheme = self.app.theme.kde_scheme();
+        crate::desktop_views::apply_kde_scheme_to_visuals(&mut visuals, kde_scheme.as_ref());
+        crate::desktop_views::publish_kde_scheme(ui.ctx(), kde_scheme);
         ui.ctx().set_theme(if is_dark {
             egui::Theme::Dark
         } else {
@@ -5008,7 +5011,11 @@ impl GuiApp {
                     egui::Sense::hover(),
                 );
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(7, 10, 14));
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(4),
+                    crate::desktop_views::chart_bar_canvas_bg(ui),
+                );
                 if tile.config.grid_lines {
                     for g in 1..4 {
                         let y = rect.min.y + rect.height() * (g as f32 * 0.25);
@@ -5017,7 +5024,7 @@ impl GuiApp {
                                 egui::Pos2::new(rect.min.x, y),
                                 egui::Pos2::new(rect.max.x, y),
                             ],
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 140, 160, 32)),
+                            Stroke::new(1.0, crate::desktop_views::chart_bar_grid(ui)),
                         );
                     }
                 }
