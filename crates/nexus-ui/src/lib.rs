@@ -6,6 +6,7 @@ pub mod desktop;
 pub mod desktop_views;
 pub mod faces;
 pub mod ipc;
+pub mod pages;
 pub mod prefs;
 pub mod process_details;
 pub mod process_keys;
