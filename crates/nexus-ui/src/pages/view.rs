@@ -9,7 +9,7 @@
 //! existing face drawing code draws it unchanged. A face without a legacy drawer (`gauge`, or
 //! an unknown face id from a newer Nexus) has no adapter and draws a placeholder.
 
-use super::model::{BindingRole, ColumnsConfig, Page, RowKind, SensorSelector, Tile};
+use super::model::{BindingRole, ColumnsConfig, NodeId, Page, RowKind, SensorSelector, Tile};
 use super::patterns::{GroupTable, NamedGroups, Pattern};
 use super::store::MAX_COLUMNS_PER_ROW;
 use crate::faces::{DashboardTile, FaceKind, SensorDescriptor, SensorPath, TileFaceConfig};
@@ -23,6 +23,8 @@ pub type Member = (SensorPath, CompactString);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTile {
+    /// The page tile id (stable across edits, so tile histories keep their key).
+    pub id: NodeId,
     pub title: String,
     pub show_title: bool,
     /// Face id as stored in the page.
@@ -44,7 +46,10 @@ pub struct ResolvedTile {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedColumn {
+    pub id: NodeId,
     pub weight: u8,
+    /// Section ids, parallel to `sections`.
+    pub section_ids: Vec<NodeId>,
     pub sections: Vec<Vec<ResolvedTile>>,
 }
 
@@ -65,6 +70,8 @@ impl ResolvedTile {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedPage {
     pub rows: Vec<ResolvedRow>,
+    /// Row ids, parallel to `rows`.
+    pub row_ids: Vec<NodeId>,
 }
 
 impl ResolvedPage {
@@ -298,6 +305,7 @@ pub fn resolve_tile(tile: &Tile, d: &Discovery<'_>) -> ResolvedTile {
     });
 
     ResolvedTile {
+        id: tile.id.clone(),
         title: tile.title.clone(),
         show_title: tile.show_title,
         face_id: tile.face.0.clone(),
@@ -313,17 +321,19 @@ pub fn resolve_tile(tile: &Tile, d: &Discovery<'_>) -> ResolvedTile {
 /// Resolves a whole page. Rows of an unknown kind are skipped. Columns past the structure
 /// limit are dropped (a checked page never has them).
 pub fn resolve_page(page: &Page, d: &Discovery<'_>) -> ResolvedPage {
-    let rows = page
-        .rows
-        .iter()
-        .filter_map(|row| match &row.kind {
-            RowKind::Title { text } => Some(ResolvedRow::Title(text.clone())),
-            RowKind::Tiles => Some(ResolvedRow::Tiles(
+    let mut rows = Vec::with_capacity(page.rows.len());
+    let mut row_ids = Vec::with_capacity(page.rows.len());
+    for row in &page.rows {
+        let resolved = match &row.kind {
+            RowKind::Title { text } => ResolvedRow::Title(text.clone()),
+            RowKind::Tiles => ResolvedRow::Tiles(
                 row.columns
                     .iter()
                     .take(MAX_COLUMNS_PER_ROW)
                     .map(|c| ResolvedColumn {
+                        id: c.id.clone(),
                         weight: c.weight.clamp(1, 12),
+                        section_ids: c.sections.iter().map(|s| s.id.clone()).collect(),
                         sections: c
                             .sections
                             .iter()
@@ -331,11 +341,13 @@ pub fn resolve_page(page: &Page, d: &Discovery<'_>) -> ResolvedPage {
                             .collect(),
                     })
                     .collect(),
-            )),
-            RowKind::Unknown => None,
-        })
-        .collect();
-    ResolvedPage { rows }
+            ),
+            RowKind::Unknown => continue,
+        };
+        rows.push(resolved);
+        row_ids.push(row.id.clone());
+    }
+    ResolvedPage { rows, row_ids }
 }
 
 /// Widths of up to [`MAX_COLUMNS_PER_ROW`] weighted columns that share `avail` points with

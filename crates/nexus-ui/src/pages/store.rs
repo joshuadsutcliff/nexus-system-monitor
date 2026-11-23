@@ -606,21 +606,20 @@ fn write_migration(dir: &Path, page: &Page, registry: &FaceRegistry) -> Result<(
     save_index(dir, &PageIndex::with_pages(vec![page.id.clone()]))
 }
 
-/// Interim bridge for PR 5 parts 1 and 2 only: the legacy "Edit Pro Tiles" session still edits
-/// `PageEngine`, so each legacy commit re-migrates and rewrites the Dashboard page so the
-/// edit shows in the page renderer. Remove when the page editor (PR 5 parts 3 and 4) lands.
-pub fn save_legacy_commit(
+/// Save from the page editor (PR 5 part 3): writes the staged page atomically with a `.bak`
+/// of the previous good copy. Writes `index.json` only when it is missing (for example when
+/// the first-start write failed), so the saved page becomes the source of truth.
+pub fn save_edited_page(
     dir: &Path,
-    legacy: &PageEngine,
+    page: &Page,
     registry: &FaceRegistry,
-) -> Result<Page, StoreError> {
-    let (page, notes) = migrated_dashboard(legacy, registry);
-    notes_sink(notes);
-    save_page(dir, &page, registry)?;
+) -> Result<(), StoreError> {
+    fs::create_dir_all(dir)?;
+    save_page(dir, page, registry)?;
     if !dir.join(INDEX_FILE).exists() {
         save_index(dir, &PageIndex::with_pages(vec![page.id.clone()]))?;
     }
-    Ok(page)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -902,13 +901,34 @@ mod tests {
     }
 
     #[test]
-    fn legacy_commit_bridge_rewrites_the_page() {
-        let dir = tmp_dir("bridge");
-        let _ = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
-        let p = save_legacy_commit(&dir, &legacy_custom(), &reg()).expect("bridge");
-        let s = startup(&dir, &PageEngine::default(), &reg(), true);
-        assert_eq!(s.page, p);
-        assert!(dir.join("dashboard.json.bak").exists());
+    fn edited_page_save_round_trips_and_keeps_a_backup() {
+        let dir = tmp_dir("edited_save");
+        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let mut s = crate::pages::edit::PageEditSession::new(first.page.clone());
+        s.mutate(|p| crate::pages::edit::add_title_row(p, None, "Network"));
+        let staged = s.current().clone();
+        // Nothing reaches the disk before Save.
+        let before = fs::read(dir.join("dashboard.json")).expect("page");
+        assert_eq!(
+            startup(&dir, &PageEngine::default(), &reg(), true).page,
+            first.page
+        );
+        save_edited_page(&dir, &staged, &reg()).expect("save");
+        assert_eq!(
+            fs::read(dir.join("dashboard.json.bak")).expect("bak"),
+            before
+        );
+        let again = startup(&dir, &PageEngine::default(), &reg(), true);
+        assert_eq!(again.page, staged, "ids and rows survive a restart");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edited_page_save_rebuilds_a_missing_index() {
+        let dir = tmp_dir("edited_save_index");
+        let (page, _) = migrated_dashboard(&PageEngine::new_default_summary(), &reg());
+        save_edited_page(&dir, &page, &reg()).expect("save");
+        assert_eq!(files_in(&dir), vec!["dashboard.json", "index.json"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

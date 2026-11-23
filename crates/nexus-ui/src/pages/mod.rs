@@ -2,6 +2,7 @@
 //!
 //! UI-free on purpose: nothing here touches egui. Only `store` touches files.
 
+pub mod edit;
 pub mod editor_api;
 pub mod migrate;
 pub mod model;
