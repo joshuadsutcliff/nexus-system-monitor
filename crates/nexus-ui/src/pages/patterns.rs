@@ -218,7 +218,7 @@ mod tests {
             label: CompactString::from(format!("{c}/{i}/{m}")),
             unit: CompactString::from(""),
             default_max: 100,
-            is_numeric: true,
+            kind: crate::faces::ValueKind::Numeric,
         }
     }
 

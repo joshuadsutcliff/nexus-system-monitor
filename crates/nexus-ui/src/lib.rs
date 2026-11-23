@@ -36,8 +36,9 @@ pub use faces::{
     BezierSegment, ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind,
     FaceProperties, PageEditSession, PageEngine, ProcessorClusterGridState, SensorDescriptor,
     SensorPath, SensorRegistry, SensorValue, TableColumnConfig, TileFaceConfig, TimedHistorySample,
-    VfdSegmentGeometry, VfdSegmentedMeterState, WorkspaceProfile, build_disk_shader_blobs,
-    build_vector_tunnel_segments, default_app_columns, default_process_columns,
+    ValueKind, VfdSegmentGeometry, VfdSegmentedMeterState, WorkspaceProfile,
+    build_disk_shader_blobs, build_vector_tunnel_segments, default_app_columns,
+    default_process_columns,
 };
 pub use ipc::{
     InstanceLockOutcome, IpcCommand, SCREENSAVER_STALENESS_LIMIT, ScreensaverTelemetryPayload,
@@ -610,12 +611,12 @@ mod tests {
             .iter()
             .find(|d| d.path.as_path_string() == "gpu/0/model")
             .unwrap();
-        assert!(!gpu_model.is_numeric);
+        assert!(!gpu_model.is_numeric());
         let cpu_util = discovered
             .iter()
             .find(|d| d.path.as_path_string() == "cpu/total/utilization")
             .unwrap();
-        assert!(cpu_util.is_numeric);
+        assert!(cpu_util.is_numeric());
         assert_eq!(default_app_columns().len(), 7);
     }
 

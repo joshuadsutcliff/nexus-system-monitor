@@ -3787,8 +3787,8 @@ impl GuiApp {
                                                     && d.path.instance.as_str()
                                                         == self.picker_instance
                                             }) {
-                                                let can_bind = !requires_numeric || d.is_numeric;
-                                                let btn_text = if d.is_numeric {
+                                                let can_bind = !requires_numeric || d.is_numeric();
+                                                let btn_text = if d.is_numeric() {
                                                     format!("+ {}", d.path.metric)
                                                 } else {
                                                     format!("+ {} [Text]", d.path.metric)
