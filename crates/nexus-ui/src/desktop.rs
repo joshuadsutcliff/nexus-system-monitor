@@ -2108,7 +2108,7 @@ impl GuiApp {
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(win_bg)
-                    .inner_margin(egui::Margin::same(SPACE_MD as i8)),
+                    .inner_margin(egui::Margin::symmetric(SPACE_MD as i8, SPACE_SM as i8)),
             )
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -2142,7 +2142,7 @@ impl GuiApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Display:")
-                                        .font(FontId::proportional(TEXT_BODY))
+                                        .font(FontId::proportional(TEXT_CAPTION))
                                         .color(ui.visuals().weak_text_color()),
                                 );
                                 let is_tint = !matches!(
@@ -2220,7 +2220,7 @@ impl GuiApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("VFD:")
-                                        .font(FontId::proportional(TEXT_BODY))
+                                        .font(FontId::proportional(TEXT_CAPTION))
                                         .color(ui.visuals().weak_text_color()),
                                 );
                                 for (vc, label) in [
@@ -2251,7 +2251,7 @@ impl GuiApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Rate:")
-                                        .font(FontId::proportional(TEXT_BODY))
+                                        .font(FontId::proportional(TEXT_CAPTION))
                                         .color(ui.visuals().weak_text_color()),
                                 );
                                 for (ms, label, tip) in [
