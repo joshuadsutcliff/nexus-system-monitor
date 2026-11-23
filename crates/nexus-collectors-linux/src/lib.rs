@@ -1008,6 +1008,19 @@ impl LinuxCollector {
             parsed_disks = whole_disks;
         }
 
+        let mounts = linux_resolved_mounts();
+        let disk_fs_bytes_prov = MetricProvenance {
+            source: src_statvfs,
+            unit_tag: Some(UnitTag::BYTES),
+            sampled_at_ns,
+            window_ns: 0,
+            quality: MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        let disk_fs_pct_prov = MetricProvenance {
+            unit_tag: Some(UnitTag::PERCENT),
+            ..disk_fs_bytes_prov
+        };
         let mut seen_disks = HashSet::new();
         for (dev_name, r_ops, r_bytes, w_ops, w_bytes) in parsed_disks {
             if !seen_disks.insert(dev_name.clone()) {
@@ -1023,6 +1036,21 @@ impl LinuxCollector {
             );
             let (read_rate, write_rate) =
                 compute_io_rate_metrics(prev, r_bytes, w_bytes, sampled_at_ns, src_disk);
+            // Each disk reports its own filesystems; a disk with no mounted filesystem has no
+            // used percent (it must not inherit the root filesystem's value).
+            let usage = aggregate_disk_usage(&dev_name, &mounts, linux_statvfs);
+            let (disk_total, disk_avail, disk_pct) = match usage {
+                Some(u) => (
+                    Metric::measured(u.total as f64, disk_fs_bytes_prov),
+                    Metric::measured(u.avail as f64, disk_fs_bytes_prov),
+                    Metric::measured(u.used_percent, disk_fs_pct_prov),
+                ),
+                None => (
+                    Metric::unavailable(UnavailableReason::Unsupported, disk_fs_bytes_prov),
+                    Metric::unavailable(UnavailableReason::Unsupported, disk_fs_bytes_prov),
+                    Metric::unavailable(UnavailableReason::Unsupported, disk_fs_pct_prov),
+                ),
+            };
             snap.disks.push(DiskSnapshot {
                 bsd_name: dev_name,
                 read_bytes_total: Metric::measured(r_bytes as f64, disk_bytes_prov),
@@ -1031,9 +1059,9 @@ impl LinuxCollector {
                 write_ops_total: Metric::measured(w_ops as f64, disk_cnt_prov),
                 read_bytes_per_sec: read_rate,
                 write_bytes_per_sec: write_rate,
-                root_total_bytes: root_total,
-                root_available_bytes: root_avail,
-                root_used_percent: root_pct,
+                root_total_bytes: disk_total,
+                root_available_bytes: disk_avail,
+                root_used_percent: disk_pct,
             });
         }
         if snap.disks.is_empty() {
@@ -1556,6 +1584,200 @@ fn compute_io_rate_metrics(
             Metric::unavailable(UnavailableReason::NotYetAvailable, rate_prov),
         )
     }
+}
+
+/// One mounted block-device filesystem from `/proc/mounts`, with the whole disks that back it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMount {
+    /// Device name without `/dev/` (for example `nvme1n1p2` or `dm-0`).
+    pub source: String,
+    pub mountpoint: String,
+    /// Whole-disk names (matching `/proc/diskstats`) that hold this filesystem.
+    pub disks: Vec<String>,
+}
+
+/// `statvfs` byte counts for one filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsUsage {
+    pub total: u64,
+    pub free: u64,
+    pub avail: u64,
+}
+
+/// Capacity and used percent summed over the filesystems that live on one whole disk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiskUsage {
+    pub total: u64,
+    pub avail: u64,
+    pub used_percent: f64,
+}
+
+/// Returns `(device name without "/dev/", mountpoint)` for every `/dev/...` entry of
+/// `/proc/mounts`. Octal escapes such as `\040` in the mountpoint are decoded.
+pub fn parse_proc_mounts(txt: &str) -> Vec<(String, String)> {
+    txt.lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let src = it.next()?;
+            let mnt = it.next()?;
+            let dev = src.strip_prefix("/dev/")?;
+            if dev.is_empty() {
+                return None;
+            }
+            Some((dev.to_string(), unescape_mount_field(mnt)))
+        })
+        .collect()
+}
+
+fn unescape_mount_field(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && let Some(oct) = b.get(i + 1..i + 4)
+            && oct.iter().all(|c| (b'0'..=b'7').contains(c))
+            && let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(oct), 8)
+        {
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Maps a partition name to its whole disk: `nvme0n1p5` to `nvme0n1`, `mmcblk0p1` to `mmcblk0`,
+/// `sda1` to `sda`. Names that are already whole devices (`sda`, `nvme0n1`, `dm-0`) are unchanged.
+pub fn whole_disk_of(dev: &str) -> String {
+    let digits_end = dev.trim_end_matches(|c: char| c.is_ascii_digit());
+    if digits_end.len() == dev.len() {
+        return dev.to_string();
+    }
+    if let Some(base) = digits_end.strip_suffix('p')
+        && base.chars().last().is_some_and(|c| c.is_ascii_digit())
+    {
+        return base.to_string();
+    }
+    if dev.starts_with("nvme") || dev.starts_with("mmcblk") || dev.starts_with("loop") {
+        return dev.to_string();
+    }
+    if dev.starts_with("dm-") || dev.starts_with("md") || dev.starts_with("zram") {
+        return dev.to_string();
+    }
+    digits_end.to_string()
+}
+
+/// Used percent and capacity of one whole disk, summed over the distinct filesystems on it.
+/// Filesystems that share a device (btrfs subvolumes, bind mounts) are counted once, measured at
+/// `/` when mounted there and otherwise at the shortest mountpoint. Returns `None` when the disk
+/// has no readable mounted filesystem.
+pub fn aggregate_disk_usage(
+    disk: &str,
+    mounts: &[ResolvedMount],
+    stat: impl Fn(&str) -> Option<FsUsage>,
+) -> Option<DiskUsage> {
+    let mut chosen: Vec<(&str, &str)> = Vec::new();
+    for m in mounts.iter().filter(|m| m.disks.iter().any(|d| d == disk)) {
+        match chosen.iter_mut().find(|(src, _)| *src == m.source) {
+            Some(slot) => {
+                let better =
+                    m.mountpoint == "/" || (slot.1 != "/" && m.mountpoint.len() < slot.1.len());
+                if better {
+                    slot.1 = m.mountpoint.as_str();
+                }
+            }
+            None => chosen.push((m.source.as_str(), m.mountpoint.as_str())),
+        }
+    }
+    let (mut total, mut used, mut avail) = (0u64, 0u64, 0u64);
+    for (_, mnt) in chosen {
+        let Some(u) = stat(mnt).filter(|u| u.total > 0) else {
+            continue;
+        };
+        total = total.saturating_add(u.total);
+        used = used.saturating_add(u.total.saturating_sub(u.free));
+        avail = avail.saturating_add(u.avail);
+    }
+    if total == 0 {
+        return None;
+    }
+    Some(DiskUsage {
+        total,
+        avail,
+        used_percent: ((used as f64) / (total as f64) * 100.0).clamp(0.0, 100.0),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_statvfs(path: &str) -> Option<FsUsage> {
+    let c_path = std::ffi::CString::new(path).ok()?;
+    // SAFETY: `c_path` is a valid NUL-terminated path and `st` is zero-initialized `libc::statvfs`.
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c_path.as_ptr(), &raw mut st) != 0 || st.f_blocks == 0 {
+            return None;
+        }
+        let bsize = if st.f_frsize > 0 {
+            st.f_frsize as u64
+        } else {
+            (st.f_bsize as u64).max(1)
+        };
+        Some(FsUsage {
+            total: (st.f_blocks as u64).saturating_mul(bsize),
+            free: (st.f_bfree as u64).saturating_mul(bsize),
+            avail: (st.f_bavail as u64).saturating_mul(bsize),
+        })
+    }
+}
+
+/// Whole disks behind a block device: a partition maps to its disk, and stacked devices
+/// (`dm-*`, `md*`) are followed through `/sys/class/block/<dev>/slaves` (depth-limited).
+#[cfg(target_os = "linux")]
+fn backing_whole_disks(dev: &str, depth: u8) -> Vec<String> {
+    if (dev.starts_with("dm-") || dev.starts_with("md")) && depth < 4 {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(format!("/sys/class/block/{dev}/slaves")) {
+            for e in rd.flatten() {
+                if let Some(n) = e.file_name().to_str() {
+                    for d in backing_whole_disks(n, depth + 1) {
+                        if !out.contains(&d) {
+                            out.push(d);
+                        }
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![whole_disk_of(dev)]
+}
+
+#[cfg(target_os = "linux")]
+fn linux_resolved_mounts() -> Vec<ResolvedMount> {
+    let Ok(txt) = std::fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    parse_proc_mounts(&txt)
+        .into_iter()
+        .map(|(dev, mountpoint)| {
+            // `/dev/mapper/x` and `/dev/disk/by-*` are symlinks to the kernel name (`dm-0`, `sda1`).
+            let source = std::fs::canonicalize(format!("/dev/{dev}"))
+                .ok()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                .unwrap_or(dev);
+            let disks = backing_whole_disks(&source, 0);
+            ResolvedMount {
+                source,
+                mountpoint,
+                disks,
+            }
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -2224,6 +2446,115 @@ fn freq_mhz_to_band_channel(freq: u32) -> (WifiBand, u32) {
 mod tests {
     use super::*;
     use nexus_core::ValueState;
+
+    fn rm(source: &str, mountpoint: &str, disks: &[&str]) -> ResolvedMount {
+        ResolvedMount {
+            source: source.into(),
+            mountpoint: mountpoint.into(),
+            disks: disks.iter().map(|d| d.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn whole_disk_of_maps_partitions() {
+        assert_eq!(whole_disk_of("nvme1n1p2"), "nvme1n1");
+        assert_eq!(whole_disk_of("nvme0n1"), "nvme0n1");
+        assert_eq!(whole_disk_of("mmcblk0p1"), "mmcblk0");
+        assert_eq!(whole_disk_of("sda1"), "sda");
+        assert_eq!(whole_disk_of("sdc"), "sdc");
+        assert_eq!(whole_disk_of("vda12"), "vda");
+        assert_eq!(whole_disk_of("dm-0"), "dm-0");
+        assert_eq!(whole_disk_of("md127"), "md127");
+    }
+
+    #[test]
+    fn proc_mounts_parser_keeps_only_dev_sources_and_decodes_escapes() {
+        let txt = "/dev/nvme1n1p2 / btrfs rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 /mnt/My\\040Games ext4 rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n";
+        let v = parse_proc_mounts(txt);
+        assert_eq!(
+            v,
+            vec![
+                ("nvme1n1p2".to_string(), "/".to_string()),
+                ("sda1".to_string(), "/mnt/My Games".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn disk_usage_is_computed_per_disk_not_copied_from_root() {
+        let mounts = vec![
+            rm("nvme1n1p2", "/", &["nvme1n1"]),
+            rm("nvme1n1p2", "/home", &["nvme1n1"]),
+            rm("nvme1n1p1", "/boot", &["nvme1n1"]),
+            rm("nvme0n1p5", "/mnt/DATA", &["nvme0n1"]),
+            rm("sda1", "/mnt/Games", &["sda"]),
+        ];
+        let stat = |mp: &str| match mp {
+            "/" => Some(FsUsage {
+                total: 1000,
+                free: 520,
+                avail: 500,
+            }),
+            "/boot" => Some(FsUsage {
+                total: 100,
+                free: 90,
+                avail: 90,
+            }),
+            "/mnt/DATA" => Some(FsUsage {
+                total: 1400,
+                free: 564,
+                avail: 564,
+            }),
+            "/mnt/Games" => Some(FsUsage {
+                total: 932,
+                free: 341,
+                avail: 341,
+            }),
+            _ => None,
+        };
+        // nvme1n1: / (1000, 480 used) + /boot (100, 10 used); /home shares the device and is not double counted.
+        let a = aggregate_disk_usage("nvme1n1", &mounts, stat).unwrap();
+        assert_eq!(a.total, 1100);
+        assert_eq!(a.avail, 590);
+        assert!((a.used_percent - 490.0 / 1100.0 * 100.0).abs() < 1e-9);
+        let b = aggregate_disk_usage("nvme0n1", &mounts, stat).unwrap();
+        assert!((b.used_percent - 836.0 / 1400.0 * 100.0).abs() < 1e-9);
+        let c = aggregate_disk_usage("sda", &mounts, stat).unwrap();
+        assert!((c.used_percent - 591.0 / 932.0 * 100.0).abs() < 1e-9);
+        assert_ne!(a.used_percent, b.used_percent);
+        assert_ne!(b.used_percent, c.used_percent);
+    }
+
+    #[test]
+    fn disk_usage_none_for_unmounted_or_unreadable_disk() {
+        let mounts = vec![rm("sda1", "/mnt/x", &["sda"])];
+        assert!(aggregate_disk_usage("sdb", &mounts, |_| None).is_none());
+        assert!(aggregate_disk_usage("sda", &mounts, |_| None).is_none());
+        let zero = |_: &str| {
+            Some(FsUsage {
+                total: 0,
+                free: 0,
+                avail: 0,
+            })
+        };
+        assert!(aggregate_disk_usage("sda", &mounts, zero).is_none());
+    }
+
+    #[test]
+    fn disk_usage_stacked_device_counts_on_every_backing_disk() {
+        let mounts = vec![rm("md0", "/data", &["sdb", "sdc"])];
+        let stat = |_: &str| {
+            Some(FsUsage {
+                total: 200,
+                free: 50,
+                avail: 50,
+            })
+        };
+        for d in ["sdb", "sdc"] {
+            let u = aggregate_disk_usage(d, &mounts, stat).unwrap();
+            assert!((u.used_percent - 75.0).abs() < 1e-9);
+        }
+    }
 
     fn fake_hwmon(root: &std::path::Path, idx: u32, chip: &str, temps: &[(&str, &str, &str)]) {
         let d = root.join(format!("hwmon{idx}"));
