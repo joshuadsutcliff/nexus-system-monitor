@@ -394,19 +394,41 @@ impl PageLibrary {
         self.write_page(page, registry)
     }
 
-    /// Moves a page `delta` places in the list (Move Up is -1, Move Down is +1). Returns
-    /// `false` at either end.
+    /// The visible page `delta` places from `id` (Move Up is -1, Move Down is +1). Hidden pages
+    /// do not count: the sidebar shows visible pages only. `None` at either end, for a hidden
+    /// page and for `delta == 0`.
+    fn visible_neighbor(&self, id: &PageId, delta: isize) -> Option<PageId> {
+        let visible = self.visible_ids_of(&self.index);
+        let from = visible.iter().position(|p| p == id)?;
+        let to = from as isize + delta;
+        if delta == 0 || to < 0 || to as usize >= visible.len() {
+            return None;
+        }
+        visible.get(to as usize).cloned()
+    }
+
+    /// True when Move Up (`delta` -1) or Move Down (+1) can move `id` among the visible pages.
+    pub fn can_move(&self, id: &PageId, delta: isize) -> bool {
+        self.visible_neighbor(id, delta).is_some()
+    }
+
+    /// Moves a page past its visible neighbor (Move Up is -1, Move Down is +1). Hidden pages
+    /// are skipped and keep their places relative to each other. Returns `false` at either end.
     pub fn move_page(&mut self, id: &PageId, delta: isize) -> Result<bool, PageOpError> {
         let Some(from) = self.index.order.iter().position(|p| p == id) else {
             return Err(refused(format!("no page `{}`", id.as_str())));
         };
-        let to = from as isize + delta;
-        if to < 0 || to as usize >= self.index.order.len() || delta == 0 {
+        let Some(target) = self.visible_neighbor(id, delta) else {
             return Ok(false);
-        }
+        };
         let mut next = self.index.clone();
         let moved = next.order.remove(from);
-        next.order.insert(to as usize, moved);
+        let Some(t) = next.order.iter().position(|p| *p == target) else {
+            return Ok(false);
+        };
+        // Down: after the target. Up: before it.
+        let to = if delta > 0 { t + 1 } else { t };
+        next.order.insert(to, moved);
         self.commit_index(next)?;
         Ok(true)
     }
@@ -762,6 +784,94 @@ mod tests {
         // The .bak holds the index before the last add; the rebuild path never drops files.
         assert!(again.contains(&a));
         assert!(page_path(&dir, b.as_str()).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_index_bak_gains_new_pages_and_drops_deleted_ones() {
+        let dir = tmp_dir("index_bak_reconcile");
+        let mut lib = boot(&dir, true);
+        let a = lib
+            .add_page(&tid(PERFORMANCE_TEMPLATE_ID), &reg())
+            .expect("add");
+        let b = lib.add_page(&tid(BLANK_TEMPLATE_ID), &reg()).expect("add");
+        let c = lib
+            .add_page(&tid(NETWORK_TEMPLATE_ID), &reg())
+            .expect("add");
+        lib.delete(&b).expect("delete");
+        assert!(!page_path(&dir, b.as_str()).exists());
+        let d = lib.add_page(&tid(BLANK_TEMPLATE_ID), &reg()).expect("add");
+        // .bak: dashboard, a, c (before the add of d). index.json: dashboard, a, c, d.
+        fs::write(dir.join(INDEX_FILE), b"garbage").expect("write");
+        let again = boot(&dir, true);
+        ok(&again);
+        let got = ids(&again);
+        assert!(got.contains(&a.as_str().to_string()));
+        assert!(got.contains(&c.as_str().to_string()));
+        assert!(
+            got.contains(&d.as_str().to_string()),
+            "a page file the .bak does not list is appended"
+        );
+        assert!(
+            !got.contains(&b.as_str().to_string()),
+            "deleted page stays gone"
+        );
+        assert!(
+            !again.index().hidden.contains(&d),
+            "appended pages are visible"
+        );
+        assert_eq!(got.last().map(String::as_str), Some(d.as_str()));
+        // The repaired index was written back.
+        let third = boot(&dir, true);
+        assert_eq!(third.index(), again.index());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_index_bak_never_re_adds_a_page_whose_file_is_gone() {
+        let dir = tmp_dir("index_bak_gone");
+        let mut lib = boot(&dir, true);
+        let a = lib.add_page(&tid(BLANK_TEMPLATE_ID), &reg()).expect("add");
+        let b = lib.add_page(&tid(BLANK_TEMPLATE_ID), &reg()).expect("add");
+        // .bak lists dashboard and a. Remove a's files behind the app's back.
+        let _ = fs::remove_file(page_path(&dir, a.as_str()));
+        let _ = fs::remove_file(dir.join(format!("{}.json.bak", a.as_str())));
+        fs::write(dir.join(INDEX_FILE), b"garbage").expect("write");
+        let again = boot(&dir, true);
+        ok(&again);
+        assert_eq!(ids(&again), vec![DASHBOARD_PAGE_ID, b.as_str()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_up_and_down_skip_hidden_pages() {
+        let dir = tmp_dir("move_visible");
+        let mut lib = boot(&dir, true);
+        let a = lib.add_page(&tid(BLANK_TEMPLATE_ID), &reg()).expect("add");
+        let h = lib.add_page(&tid(BLANK_TEMPLATE_ID), &reg()).expect("add");
+        let b = lib.add_page(&tid(BLANK_TEMPLATE_ID), &reg()).expect("add");
+        lib.set_hidden(&h, true).expect("hide");
+        // Visible: dashboard, a, b. Order: dashboard, a, h, b.
+        assert!(!lib.can_move(&b, 1), "b is the last visible page");
+        assert!(lib.can_move(&b, -1));
+        assert!(!lib.can_move(&h, -1), "a hidden page has no visible place");
+        assert!(lib.move_page(&b, -1).expect("move"));
+        ok(&lib);
+        assert_eq!(
+            ids(&lib),
+            vec![DASHBOARD_PAGE_ID, b.as_str(), a.as_str(), h.as_str()],
+            "one press moves b past one visible page"
+        );
+        assert!(lib.move_page(&b, 1).expect("move"));
+        assert_eq!(
+            ids(&lib),
+            vec![DASHBOARD_PAGE_ID, a.as_str(), b.as_str(), h.as_str()]
+        );
+        assert!(
+            !lib.move_page(&b, 1).expect("end"),
+            "b is last among visible pages"
+        );
+        assert!(!lib.can_move(&lib.start_page(), -1));
         let _ = fs::remove_dir_all(&dir);
     }
 

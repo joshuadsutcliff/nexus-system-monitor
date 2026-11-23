@@ -6153,7 +6153,6 @@ impl GuiApp {
     ) -> Option<PageMenuAction> {
         let entries = self.page_library.entries();
         let entry = entries.iter().find(|e| e.id == *id)?;
-        let pos = entries.iter().position(|e| e.id == *id).unwrap_or(0);
         let editing_this = self.page_is_being_edited(id);
         let blocked = self.page_library.save_blocked(id).is_some();
         let mut action = None;
@@ -6181,13 +6180,19 @@ impl GuiApp {
             );
         }
         if ui
-            .add_enabled(pos > 0, egui::Button::new("Move Up"))
+            .add_enabled(
+                self.page_library.can_move(id, -1),
+                egui::Button::new("Move Up"),
+            )
             .clicked()
         {
             pick(ui, PageMenuAction::Move(id.clone(), -1));
         }
         if ui
-            .add_enabled(pos + 1 < entries.len(), egui::Button::new("Move Down"))
+            .add_enabled(
+                self.page_library.can_move(id, 1),
+                egui::Button::new("Move Down"),
+            )
             .clicked()
         {
             pick(ui, PageMenuAction::Move(id.clone(), 1));
