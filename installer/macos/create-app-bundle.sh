@@ -92,23 +92,28 @@ cp -R crates/nexus-ui/assets/skins/* "${APP_DEST}/Contents/Resources/Skins/"
 echo "→ Signing bundle ..."
 xattr -cr "${APP_DEST}" 2>/dev/null || true
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
-ENTITLEMENTS="installer/macos/entitlements.plist"
-if [[ "${CODESIGN_IDENTITY}" != "-" && -f "${ENTITLEMENTS}" ]]; then
-  for bin in "${APP_DEST}/Contents/MacOS/"*; do
-    if [[ -f "${bin}" && ! -L "${bin}" ]]; then
-      codesign --force --sign "${CODESIGN_IDENTITY}" --timestamp --options runtime --entitlements "${ENTITLEMENTS}" "${bin}"
-    fi
-  done
-  codesign --deep --force --sign "${CODESIGN_IDENTITY}" --timestamp \
-    --options runtime --entitlements "${ENTITLEMENTS}" "${APP_DEST}"
-else
-  for bin in "${APP_DEST}/Contents/MacOS/"*; do
-    if [[ -f "${bin}" && ! -L "${bin}" ]]; then
-      codesign --force --sign - --timestamp=none "${bin}"
-    fi
-  done
-  codesign --deep --force --sign - --timestamp=none "${APP_DEST}"
+if [[ "${REQUIRE_DEVELOPER_ID:-0}" == "1" && "${CODESIGN_IDENTITY}" == "-" ]]; then
+  echo "::error::REQUIRE_DEVELOPER_ID=1 but CODESIGN_IDENTITY is unset; refusing ad-hoc signing" >&2
+  exit 1
 fi
+# Inside-out signing, no --deep. Every nested Mach-O is signed on its own
+# first (the helper CLIs in Contents/MacOS), then the .app itself, which
+# signs CFBundleExecutable (nexus-monitor) and seals the bundle. No
+# entitlements: the app is native Rust with no JIT and loads only system
+# libraries, so the hardened runtime needs no exceptions.
+MAIN_EXE="${APP_DEST}/Contents/MacOS/nexus-monitor"
+if [[ "${CODESIGN_IDENTITY}" != "-" ]]; then
+  SIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}" --timestamp --options runtime)
+else
+  SIGN_ARGS=(--force --sign - --timestamp=none)
+fi
+for bin in "${APP_DEST}/Contents/MacOS/"*; do
+  if [[ -f "${bin}" && ! -L "${bin}" && "${bin}" != "${MAIN_EXE}" ]]; then
+    codesign "${SIGN_ARGS[@]}" "${bin}"
+  fi
+done
+codesign "${SIGN_ARGS[@]}" "${APP_DEST}"
+codesign --verify --strict --verbose=2 "${APP_DEST}"
 echo "  ✓ Signed"
 
 echo "→ Creating ${DMG_PATH} ..."
