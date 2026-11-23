@@ -290,11 +290,11 @@ impl ActionCoordinator {
         #[cfg(target_os = "windows")]
         {
             let _ = (pid, signal);
-            return Err(ActionError::ExecutionFailed {
+            Err(ActionError::ExecutionFailed {
                 code: 3,
                 errno: 1,
                 tag: "action.signal.unsupported_on_windows",
-            });
+            })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let status: std::io::Result<std::process::ExitStatus> = Err(std::io::Error::new(
