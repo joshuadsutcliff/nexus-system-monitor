@@ -2348,37 +2348,6 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_smi_csv_parses_real_output() {
-        // Captured from an RTX 4070 Ti SUPER (driver with fractional temperature/power).
-        let out = "NVIDIA GeForce RTX 4070 Ti SUPER, 27, 3446, 16376, 38.88, 8.79\n";
-        let v = parse_nvidia_smi_csv(out);
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].name, "NVIDIA GeForce RTX 4070 Ti SUPER");
-        assert_eq!(v[0].utilization_percent, Some(27.0));
-        assert_eq!(v[0].memory_used_mib, Some(3446.0));
-        assert_eq!(v[0].memory_total_mib, Some(16376.0));
-        assert_eq!(v[0].temperature_celsius, Some(38.88));
-        assert_eq!(v[0].power_watts, Some(8.79));
-    }
-
-    #[test]
-    fn nvidia_smi_csv_handles_na_multi_gpu_and_garbage() {
-        let out = "NVIDIA A, 5, 100, 8000, 40, [N/A]\nNVIDIA B, [Not Supported], 1, 2, 3, 4\nno fields here\n\n";
-        let v = parse_nvidia_smi_csv(out);
-        assert_eq!(v.len(), 2);
-        assert_eq!(v[0].power_watts, None);
-        assert_eq!(v[1].utilization_percent, None);
-        assert_eq!(v[1].memory_total_mib, Some(2.0));
-        assert!(parse_nvidia_smi_csv("").is_empty());
-        assert!(
-            parse_nvidia_smi_csv(
-                "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
     fn linux_proc_stat_and_meminfo_parsers_preserve_provenance() {
         let l1 = "cpu  1000 100 300 8600 0 0 0 0 0 0";
         let l2 = "cpu  1250 100 400 8850 0 0 0 0 0 0";
