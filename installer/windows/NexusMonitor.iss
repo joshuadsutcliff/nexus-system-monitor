@@ -4,6 +4,9 @@
 #ifndef AppVersion
   #define AppVersion "0.9.0"
 #endif
+#ifndef AppVersionNumeric
+  #define AppVersionNumeric "0.9.0.0"
+#endif
 #ifndef AppArch
   #define AppArch "x64"
 #endif
@@ -28,6 +31,7 @@
 AppId={{B7C3A2E1-9F5D-4D8A-A1B2-C3D4E5F60001}
 AppName=Nexus System Monitor
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersionNumeric}
 AppPublisher=Josh Sutcliff
 AppPublisherURL=https://github.com/joshuadsutcliff/nexus-system-monitor
 AppSupportURL=https://github.com/joshuadsutcliff/nexus-system-monitor/issues

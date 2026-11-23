@@ -22,8 +22,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: Preflight (version and prerelease flag)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject prerelease flag on a full version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="${INPUT_VERSION:-0.9.0}"
+          fi
+          if [[ "${INPUT_PRERELEASE}" == "true" && "${V}" != *-* ]]; then
+            echo "::error::prerelease=true needs a version with a hyphen (for example 0.9.0-rc.1). Version '${V}' is a full release and must not be a prerelease."
+            exit 1
+          fi
+
   build-test:
     name: Test Suite (${{ matrix.os }})
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -173,6 +193,7 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.VERSION }}"
+          $numeric = ($v -replace '-.*$', '') + ".0"
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $iscc = Get-Item "C:\Program Files (x86)\Inno Setup*\iscc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -183,17 +204,19 @@ jobs:
           }
           $isccPath = if ($iscc -is [System.IO.FileInfo]) { $iscc.FullName } else { $iscc.Source }
           & $isccPath installer\windows\NexusMonitor.iss `
-            /DAppVersion=$v /DAppArch=x64 `
+            /DAppVersion=$v "/DAppVersionNumeric=$numeric" /DAppArch=x64 `
             "/DPublishDir=..\..\dist\stage\win-x64-ui" `
             "/DCliPublishDir=..\..\dist\stage\win-x64-cli" `
             /DOutputDir=..\..\dist\out `
             "/DOutputFilename=NexusMonitor-Windows-Installer-$v"
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed (x64) with exit code $LASTEXITCODE" }
           & $isccPath installer\windows\NexusMonitor.iss `
-            /DAppVersion=$v /DAppArch=arm64 `
+            /DAppVersion=$v "/DAppVersionNumeric=$numeric" /DAppArch=arm64 `
             "/DPublishDir=..\..\dist\stage\win-arm64-ui" `
             "/DCliPublishDir=..\..\dist\stage\win-arm64-cli" `
             /DOutputDir=..\..\dist\out `
             "/DOutputFilename=NexusMonitor-Windows-ARM-Installer-$v"
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed (arm64) with exit code $LASTEXITCODE" }
 
       - name: Sign Windows installers (Authenticode)
         if: env.WINDOWS_CERT_PFX_BASE64 != ''
@@ -656,18 +679,17 @@ jobs:
       - name: Create or Update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${TAG_NAME}" != v* ]]; then
             TAG_NAME="v${{ github.event.inputs.version || '0.9.0' }}"
           fi
-          # Rehearsal: a hyphen in the version (v0.9.0-rc.1) or the dispatch
-          # input marks a prerelease. releases/latest never serves those, so
-          # installed apps do not see the rehearsal feed. A full tag never
-          # gets the flag.
+          # A release is a prerelease if and only if the version has a hyphen
+          # (v0.9.0-rc.1). releases/latest never serves prereleases, so
+          # installed apps do not see rehearsals. The preflight job rejects
+          # prerelease=true on a hyphen-less version before any build runs.
           PRE_ARGS=()
-          if [[ "${TAG_NAME}" == *-* || "${INPUT_PRERELEASE}" == "true" ]]; then
+          if [[ "${TAG_NAME}" == *-* ]]; then
             PRE_ARGS=(--prerelease)
           fi
           if [[ -f "CHANGELOG.md" ]] && awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md | grep -q '[^[:space:]]'; then
@@ -680,6 +702,8 @@ jobs:
             gh release upload "$TAG_NAME" release-assets/* --clobber
             if (( ${#PRE_ARGS[@]} > 0 )); then
               gh release edit "$TAG_NAME" --prerelease
+            else
+              gh release edit "$TAG_NAME" --prerelease=false
             fi
             if [[ -f /tmp/release-notes.md ]]; then
               gh release edit "$TAG_NAME" --title "Nexus System Monitor $TAG_NAME" --notes-file /tmp/release-notes.md
