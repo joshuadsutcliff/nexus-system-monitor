@@ -106,6 +106,9 @@ pub struct UserPreferences {
     pub popout_pos_y: Option<i32>,
     #[serde(default)]
     pub density: crate::theme::Density,
+    /// "Do not ask again" choices for process actions (UX plan step 4c). All off by default.
+    #[serde(default)]
+    pub confirm_skips: crate::confirm::ConfirmSkips,
 }
 
 impl Default for UserPreferences {
@@ -154,6 +157,7 @@ impl Default for UserPreferences {
             popout_pos_x: None,
             popout_pos_y: None,
             density: crate::theme::Density::default(),
+            confirm_skips: crate::confirm::ConfirmSkips::default(),
         }
     }
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assets;
+pub mod confirm;
 pub mod desktop;
 pub mod desktop_views;
 pub mod faces;
@@ -729,6 +730,36 @@ mod tests {
         std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
         let old = UserPreferences::load_from(&path).unwrap();
         assert_eq!(old.density, Density::Comfortable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_skips_round_trip_and_old_files_default_to_asking() {
+        use crate::confirm::{ConfirmSkips, ProcAction, needs_confirm};
+        let dir = std::env::temp_dir().join(format!("nexus_confirm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        let mut prefs = UserPreferences::capture_from(&ThemeEngine::new(), 250, &[]);
+        assert!(!prefs.confirm_skips.any());
+        prefs.confirm_skips.set(ProcAction::Suspend, true);
+        prefs.save_to(&path).unwrap();
+        let loaded = UserPreferences::load_from(&path).unwrap();
+        assert!(!needs_confirm(&loaded.confirm_skips, ProcAction::Suspend));
+        assert!(needs_confirm(&loaded.confirm_skips, ProcAction::ForceQuit));
+        // Old file without the field loads with every confirm on.
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("confirmSkips");
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        let old = UserPreferences::load_from(&path).unwrap();
+        assert_eq!(old.confirm_skips, ConfirmSkips::default());
+        // A partial object keeps unknown flags off.
+        v.as_object_mut()
+            .unwrap()
+            .insert("confirmSkips".into(), serde_json::json!({"quit": true}));
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        let partial = UserPreferences::load_from(&path).unwrap();
+        assert!(partial.confirm_skips.quit && !partial.confirm_skips.force_quit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
