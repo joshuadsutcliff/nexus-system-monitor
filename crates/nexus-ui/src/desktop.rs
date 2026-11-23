@@ -1,5 +1,6 @@
 use crate::TaskManagerApp;
 use crate::assets::{UI_APP_ICON_PNG, load_standalone_fonts};
+use crate::confirm::ProcAction;
 use crate::desktop_views::{
     AutomationRuntimeState, ColorWheelState, DiskSubTab, GuiView, PlatformDataCache,
     draw_configure_columns_panel, draw_connections_view, draw_disk_space_extra_tabs,
@@ -42,8 +43,7 @@ use egui_wgpu::{Callback, CallbackResources, CallbackTrait, ScreenDescriptor};
 use nexus_automation::{
     ActionCoordinator, ActionRequest, AlertsService, AutoBalanceService, GamingModeService,
     IdleThrottleService, MemoryReclaimService, PRIORITY_PRESET_VALUES, PerformanceProfileService,
-    ProcessActionType, ProcessRule, QuietHoursService, RulesEngine, SleepPreventionService,
-    now_unix_ms,
+    ProcessRule, QuietHoursService, RulesEngine, SleepPreventionService, now_unix_ms,
 };
 use nexus_collectors_macos::MacCollector;
 use nexus_collectors_macos::system_ops::{
@@ -639,6 +639,8 @@ struct GuiApp {
     mem_reclaim: MemoryReclaimService,
     action_coord: ActionCoordinator,
     action_status: String,
+    confirm_skips: crate::confirm::ConfirmSkips,
+    pending_confirm: Option<PendingConfirm>,
     sleep_preventing: bool,
     alerts_cpu_thresh: f64,
     alerts_mem_thresh: f64,
@@ -1140,6 +1142,8 @@ impl GuiApp {
             mem_reclaim: MemoryReclaimService::default(),
             action_coord,
             action_status: initial_status,
+            confirm_skips: saved_prefs.confirm_skips,
+            pending_confirm: None,
             sleep_preventing: saved_prefs.sleep_prevention_enabled,
             alerts_cpu_thresh: saved_prefs.alerts_cpu_threshold,
             alerts_mem_thresh: saved_prefs.alerts_mem_threshold,
@@ -1370,6 +1374,7 @@ impl GuiApp {
         prefs.app_columns = self.platform_cache.app_columns.clone();
         prefs.popout_pos_x = self.popout_pos_x;
         prefs.popout_pos_y = self.popout_pos_y;
+        prefs.confirm_skips = self.confirm_skips;
         let _ = prefs.save_to(&self.prefs_path);
     }
 
@@ -2492,39 +2497,35 @@ impl GuiApp {
                         hig_card_header(
                             ui,
                             "PID-Reuse-Safe Controls",
-                            "Double-verifies PID and creation token before executing dry-run actions.",
+                            "Double-verifies PID and creation token, then asks before acting.",
                             accent,
                         );
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Quit (Dry)").clicked() {
-                                self.run_process_action(
-                                    dossier.key,
-                                    ProcessActionType::Terminate,
-                                    None,
-                                    None,
-                                );
-                            }
-                            if ui.button("Force Quit (Dry)").clicked() {
-                                self.run_process_action(
-                                    dossier.key,
-                                    ProcessActionType::ForceKill,
-                                    None,
+                            if ui.button("Quit").clicked() {
+                                self.request_process_action(
+                                    vec![(dossier.key, dossier.name.to_string())],
+                                    ProcAction::Quit,
                                     None,
                                 );
                             }
-                            if ui.button("Suspend (Dry)").clicked() {
-                                self.run_process_action(
-                                    dossier.key,
-                                    ProcessActionType::Suspend,
-                                    None,
+                            if ui.button("Force Quit").clicked() {
+                                self.request_process_action(
+                                    vec![(dossier.key, dossier.name.to_string())],
+                                    ProcAction::ForceQuit,
                                     None,
                                 );
                             }
-                            if ui.button("Resume (Dry)").clicked() {
-                                self.run_process_action(
-                                    dossier.key,
-                                    ProcessActionType::Resume,
+                            if ui.button("Suspend").clicked() {
+                                self.request_process_action(
+                                    vec![(dossier.key, dossier.name.to_string())],
+                                    ProcAction::Suspend,
                                     None,
+                                );
+                            }
+                            if ui.button("Resume").clicked() {
+                                self.request_process_action(
+                                    vec![(dossier.key, dossier.name.to_string())],
+                                    ProcAction::Resume,
                                     None,
                                 );
                             }
@@ -2533,10 +2534,9 @@ impl GuiApp {
                         ui.horizontal_wrapped(|ui| {
                             for &nice in &PRIORITY_PRESET_VALUES {
                                 if ui.button(format!("Nice {nice:+}")).clicked() {
-                                    self.run_process_action(
-                                        dossier.key,
-                                        ProcessActionType::SetPriority,
-                                        None,
+                                    self.request_process_action(
+                                        vec![(dossier.key, dossier.name.to_string())],
+                                        ProcAction::SetPriority,
                                         Some(nice),
                                     );
                                 }
@@ -2690,6 +2690,7 @@ impl GuiApp {
                                 rate_ms,
                                 gaming_active,
                                 popout_active,
+                                self.confirm_skips.any(),
                             );
                             chrome_dirty |= dirty;
                             chrome_actions.extend(actions);
@@ -2714,6 +2715,7 @@ impl GuiApp {
 
         let update_ctx = ui.ctx().clone();
         self.update.show(&update_ctx);
+        self.draw_process_confirm(&update_ctx);
 
         if prefs_dirty {
             self.save_preferences();
@@ -2741,6 +2743,11 @@ impl GuiApp {
                 }
                 ChromeAction::ToggleGaming => self.toggle_gaming_mode(),
                 ChromeAction::TogglePopout => self.toggle_popout_mode(),
+                ChromeAction::ResetConfirmations => {
+                    self.confirm_skips.reset();
+                    self.action_status = "Process action confirmations are back on.".to_string();
+                    dirty = true;
+                }
                 ChromeAction::ResetPopoutPosition => {
                     self.popout_pos_x = None;
                     self.popout_pos_y = None;
@@ -4877,8 +4884,7 @@ impl GuiApp {
             self.editing_tile_id = None;
         }
         if let Some((key, name)) = throttle_action_target {
-            self.run_process_action(key, ProcessActionType::SetPriority, None, Some(10));
-            self.action_status = format!("{} (PID {}): {}", name, key.pid, self.action_status);
+            self.request_process_action(vec![(key, name)], ProcAction::SetPriority, Some(10));
         }
 
         dirty
@@ -6151,8 +6157,11 @@ impl GuiApp {
                             ui.end_row();
 
                             for row in rows.iter().take(60) {
-                                let is_sel =
-                                    self.app.process_table.selected_key == Some(row.snapshot.key);
+                                let is_sel = self
+                                    .app
+                                    .process_table
+                                    .selection
+                                    .contains(&row.snapshot.key);
                                 let name_color = if row.exited_wash.is_some() {
                                     hig_red(ui)
                                 } else if row.rank_glow_rgba.is_some() {
@@ -6330,7 +6339,7 @@ impl GuiApp {
     }
 
     /// Applies a toolbar or context-menu action to the selected processes.
-    /// Behaviour matches the old row buttons: Quit stays a dry run until step 4c.
+    /// Process actions run for real after a confirm dialog (step 4c).
     fn apply_process_row_action(
         &mut self,
         action: ProcessRowAction,
@@ -6346,10 +6355,27 @@ impl GuiApp {
                     self.editing_tile_id = None;
                 }
             }
-            ProcessRowAction::Quit => {
-                for k in keys {
-                    self.run_process_action(*k, ProcessActionType::Terminate, None, None);
-                }
+            ProcessRowAction::Quit
+            | ProcessRowAction::ForceQuit
+            | ProcessRowAction::Suspend
+            | ProcessRowAction::Resume => {
+                let proc_action = match action {
+                    ProcessRowAction::Quit => ProcAction::Quit,
+                    ProcessRowAction::ForceQuit => ProcAction::ForceQuit,
+                    ProcessRowAction::Suspend => ProcAction::Suspend,
+                    _ => ProcAction::Resume,
+                };
+                let targets: Vec<(ProcessKey, String)> = keys
+                    .iter()
+                    .map(|k| {
+                        let name = rows
+                            .iter()
+                            .find(|r| r.snapshot.key == *k)
+                            .map_or_else(|| "process".to_string(), |r| r.snapshot.name.to_string());
+                        (*k, name)
+                    })
+                    .collect();
+                self.request_process_action(targets, proc_action, None);
             }
             ProcessRowAction::Pin => {
                 for r in rows.iter().filter(|r| keys.contains(&r.snapshot.key)) {
@@ -8190,33 +8216,154 @@ impl GuiApp {
         embed_wgsl_pass(ui, self.target_format, size, pass)
     }
 
-    fn run_process_action(
+    /// Entry point for every process action: applies the refusal rules, then either asks for
+    /// confirmation or runs the action at once when its "Do not ask again" flag is set.
+    fn request_process_action(
         &mut self,
-        key: ProcessKey,
-        action_type: ProcessActionType,
-        signal: Option<i32>,
+        targets: Vec<(ProcessKey, String)>,
+        action: ProcAction,
         priority: Option<i32>,
     ) {
-        match self.action_coord.execute(
-            &key,
-            ActionRequest {
-                action_type,
-                signal,
-                priority,
-            },
-            true,
-        ) {
-            Ok(()) => {
-                self.action_status = format!(
-                    "Action {:?} verified ProcessKey(pid={}, token={}) twice (Dry-Run OK)",
-                    action_type, key.pid, key.creation_token_us
-                );
-            }
-            Err(e) => {
-                self.action_status = format!("Refused action on PID {}: {e}", key.pid);
+        let self_pid = std::process::id();
+        let my_uid = crate::confirm::os_uid_of(self_pid);
+        let mut allowed = Vec::new();
+        let mut refused = Vec::new();
+        for (key, name) in targets {
+            let owner = crate::confirm::os_uid_of(u32::try_from(key.pid).unwrap_or(0));
+            match crate::confirm::refusal(key.pid, &name, self_pid, owner, my_uid) {
+                Some(msg) => refused.push(msg),
+                None => allowed.push((key, name)),
             }
         }
+        if allowed.is_empty() {
+            if !refused.is_empty() {
+                self.action_status = refused.join(" ");
+            }
+            return;
+        }
+        if crate::confirm::needs_confirm(&self.confirm_skips, action) {
+            if !refused.is_empty() {
+                self.action_status = refused.join(" ");
+            }
+            self.pending_confirm = Some(PendingConfirm {
+                action,
+                targets: allowed,
+                priority,
+                dont_ask: false,
+                focus_pending: true,
+            });
+        } else {
+            self.execute_process_action(&allowed, action, priority, &refused);
+        }
     }
+
+    /// Runs the action for real (`dry_run = false`) on every target and reports the result.
+    fn execute_process_action(
+        &mut self,
+        targets: &[(ProcessKey, String)],
+        action: ProcAction,
+        priority: Option<i32>,
+        refused: &[String],
+    ) {
+        let mut done = 0usize;
+        let mut failures = Vec::new();
+        for (key, name) in targets {
+            match self.action_coord.execute(
+                key,
+                ActionRequest {
+                    action_type: action.action_type(),
+                    signal: None,
+                    priority,
+                },
+                false,
+            ) {
+                Ok(()) => done += 1,
+                Err(e) => failures.push(format!(
+                    "{} failed for {} (PID {}): {}.",
+                    action.label(),
+                    name,
+                    key.pid,
+                    crate::confirm::describe_error(&e)
+                )),
+            }
+        }
+        let mut parts = Vec::new();
+        if done > 0 {
+            let who = match targets {
+                [(k, n)] => format!("{n} (PID {})", k.pid),
+                _ => format!("{done} processes"),
+            };
+            parts.push(format!("{} sent to {who}.", action.label()));
+        }
+        parts.extend(failures);
+        parts.extend(refused.iter().cloned());
+        self.action_status = parts.join(" ");
+    }
+
+    /// Draws the confirm dialog for a pending process action.
+    fn draw_process_confirm(&mut self, ctx: &egui::Context) {
+        let Some(mut p) = self.pending_confirm.take() else {
+            return;
+        };
+        let mut run = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("process_confirm_modal")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading(format!("{}?", p.action.label()));
+            ui.add_space(SPACE_SM);
+            ui.label(p.action.effect());
+            ui.add_space(SPACE_SM);
+            egui::ScrollArea::vertical()
+                .id_salt("process_confirm_targets")
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for (key, name) in &p.targets {
+                        ui.label(format!("{name}  (PID {})", key.pid));
+                    }
+                });
+            if let Some(n) = p.priority {
+                ui.label(format!("Nice value: {n:+}"));
+            }
+            ui.add_space(SPACE_SM);
+            ui.checkbox(&mut p.dont_ask, "Do not ask again for this action");
+            ui.add_space(SPACE_SM);
+            ui.horizontal(|ui| {
+                let cancel_btn = ui.button("Cancel");
+                if p.focus_pending {
+                    cancel_btn.request_focus();
+                    p.focus_pending = false;
+                }
+                if cancel_btn.clicked() {
+                    cancel = true;
+                }
+                if ui.button(p.action.label()).clicked() {
+                    run = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if run {
+            if p.dont_ask {
+                self.confirm_skips.set(p.action, true);
+                self.save_preferences();
+            }
+            let refused: Vec<String> = Vec::new();
+            self.execute_process_action(&p.targets, p.action, p.priority, &refused);
+        } else if !cancel {
+            self.pending_confirm = Some(p);
+        }
+    }
+}
+
+/// A process action waiting for the user's confirm or cancel.
+struct PendingConfirm {
+    action: ProcAction,
+    targets: Vec<(ProcessKey, String)>,
+    priority: Option<i32>,
+    dont_ask: bool,
+    focus_pending: bool,
 }
 
 /// Keeps a "name (value)" leader chip short so it never wraps inside a narrow card.
@@ -8236,15 +8383,21 @@ fn shorten_leader(text: &str) -> String {
 enum ProcessRowAction {
     Inspect,
     Quit,
+    ForceQuit,
+    Suspend,
+    Resume,
     Pin,
     CopyPid,
     CopyName,
 }
 
 impl ProcessRowAction {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 8] = [
         Self::Inspect,
         Self::Quit,
+        Self::ForceQuit,
+        Self::Suspend,
+        Self::Resume,
         Self::Pin,
         Self::CopyPid,
         Self::CopyName,
@@ -8253,7 +8406,10 @@ impl ProcessRowAction {
     fn label(self) -> &'static str {
         match self {
             Self::Inspect => "Inspect",
-            Self::Quit => "Quit (Dry)",
+            Self::Quit => "Quit",
+            Self::ForceQuit => "Force Quit",
+            Self::Suspend => "Suspend",
+            Self::Resume => "Resume",
             Self::Pin => "Pin",
             Self::CopyPid => "Copy PID",
             Self::CopyName => "Copy Name",
@@ -8263,9 +8419,10 @@ impl ProcessRowAction {
     fn hint(self) -> &'static str {
         match self {
             Self::Inspect => "Open Process Inspector dossier",
-            Self::Quit => {
-                "Verify PID + creation token and simulate SIGTERM without killing process"
-            }
+            Self::Quit => "Ask the selected processes to quit (asks first)",
+            Self::ForceQuit => "End the selected processes at once (asks first)",
+            Self::Suspend => "Freeze the selected processes (asks first)",
+            Self::Resume => "Continue the selected suspended processes (asks first)",
             Self::Pin => "Pin process record to SQLite SnapshotDatabase",
             Self::CopyPid => "Copy the selected PIDs",
             Self::CopyName => "Copy the selected process names",
@@ -10504,6 +10661,7 @@ enum ChromeAction {
     ToggleGaming,
     TogglePopout,
     ResetPopoutPosition,
+    ResetConfirmations,
 }
 
 /// Display, VFD, refresh rate, Gaming Mode and popout controls (moved out of the top bar and
@@ -10515,6 +10673,7 @@ fn draw_chrome_controls(
     rate_ms: u64,
     gaming_active: bool,
     popout_active: bool,
+    skips_set: bool,
 ) -> (bool, Vec<ChromeAction>) {
     let mut dirty = false;
     let mut actions = Vec::new();
@@ -10650,6 +10809,15 @@ fn draw_chrome_controls(
                 .clicked()
             {
                 actions.push(ChromeAction::ResetPopoutPosition);
+            }
+            if ui
+                .add_enabled(skips_set, egui::Button::new("Reset Confirmations"))
+                .on_hover_text(
+                    "Ask for confirmation again before Quit, Force Quit, Suspend, Resume and Set Priority",
+                )
+                .clicked()
+            {
+                actions.push(ChromeAction::ResetConfirmations);
             }
             let cur_skin_label = popout_skin_short_label(theme.active_skin_id.as_str());
             egui::ComboBox::from_id_salt("settings_popout_skin_combo")

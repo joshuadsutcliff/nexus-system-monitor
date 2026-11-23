@@ -277,16 +277,12 @@ impl ActionCoordinator {
         let status = Command::new("/bin/kill")
             .arg(format!("-{signal}"))
             .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .output();
         #[cfg(target_os = "linux")]
         let status = Command::new("kill")
             .arg(format!("-{signal}"))
             .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .output();
         #[cfg(target_os = "windows")]
         {
             let _ = (pid, signal);
@@ -297,14 +293,28 @@ impl ActionCoordinator {
             })
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        let status: std::io::Result<std::process::ExitStatus> = Err(std::io::Error::new(
+        let status: std::io::Result<std::process::Output> = Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "unsupported",
         ));
         #[cfg(not(target_os = "windows"))]
         match status {
-            Ok(s) if s.success() => Ok(()),
-            _ => Err(ActionError::ExecutionFailed {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => {
+                // `kill` prints the OS error text; map it back to the errno it names.
+                let text = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
+                let errno = if text.contains("no such process") {
+                    3
+                } else {
+                    1
+                };
+                Err(ActionError::ExecutionFailed {
+                    code: 3,
+                    errno,
+                    tag: "action.signal.failed",
+                })
+            }
+            Err(_) => Err(ActionError::ExecutionFailed {
                 code: 3,
                 errno: 1,
                 tag: "action.signal.failed",
