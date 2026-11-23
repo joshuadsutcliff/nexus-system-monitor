@@ -797,7 +797,11 @@ pub fn run_cli() -> std::process::ExitCode {
             interval_ms,
         } => {
             let mut snap = collect_with_warmup(&collector, interval_ms, false);
-            if !snap.disks.is_empty()
+            // On Linux the collector already orders the root disk first and reports its own used
+            // percent, so the GUI and CLI agree; patching it from "/" alone would diverge when the
+            // root disk holds several filesystems.
+            if cfg!(not(target_os = "linux"))
+                && !snap.disks.is_empty()
                 && let Some(vol0) = collect_mounted_volumes()
                     .into_iter()
                     .find(|v| v.mount_point == "/")

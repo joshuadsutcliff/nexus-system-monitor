@@ -1009,6 +1009,7 @@ impl LinuxCollector {
         }
 
         let mounts = linux_resolved_mounts();
+        order_root_disk_first(&mut parsed_disks, &mounts, |d| d.0.as_str());
         let disk_fs_bytes_prov = MetricProvenance {
             source: src_statvfs,
             unit_tag: Some(UnitTag::BYTES),
@@ -1664,10 +1665,34 @@ pub fn whole_disk_of(dev: &str) -> String {
     if dev.starts_with("nvme") || dev.starts_with("mmcblk") || dev.starts_with("loop") {
         return dev.to_string();
     }
-    if dev.starts_with("dm-") || dev.starts_with("md") || dev.starts_with("zram") {
+    if dev.starts_with("dm-")
+        || dev.starts_with("md")
+        || dev.starts_with("zram")
+        || dev.starts_with("sr")
+        || dev.starts_with("nbd")
+        || dev.starts_with("fd")
+    {
         return dev.to_string();
     }
     digits_end.to_string()
+}
+
+/// Moves the whole disk(s) that hold the `/` mount to the front of `disks`, keeping the relative
+/// order of everything else. Readers that take `disks.first()` for the root filesystem (health
+/// score, GUI disk tile, IPC) then see the system disk even when `/proc/diskstats` lists `sda`
+/// before `nvme*`. When no disk holds `/`, the order is unchanged.
+pub fn order_root_disk_first<T>(
+    disks: &mut [T],
+    mounts: &[ResolvedMount],
+    name_of: impl Fn(&T) -> &str,
+) {
+    let root_disks: Vec<&str> = mounts
+        .iter()
+        .filter(|m| m.mountpoint == "/")
+        .flat_map(|m| m.disks.iter().map(String::as_str))
+        .collect();
+    // `sort_by_key` is stable: `false` (holds root) sorts before `true`.
+    disks.sort_by_key(|d| !root_disks.contains(&name_of(d)));
 }
 
 /// Used percent and capacity of one whole disk, summed over the distinct filesystems on it.
@@ -2456,6 +2481,21 @@ mod tests {
     }
 
     #[test]
+    fn root_disk_is_ordered_first() {
+        let mounts = vec![
+            rm("sda1", "/mnt/data", &["sda"]),
+            rm("nvme1n1p2", "/", &["nvme1n1"]),
+        ];
+        let mut disks = vec!["sda", "nvme0n1", "nvme1n1", "sdb"];
+        order_root_disk_first(&mut disks, &mounts, |d| d);
+        assert_eq!(disks, ["nvme1n1", "sda", "nvme0n1", "sdb"]);
+        // No disk holds "/": order unchanged.
+        let mut same = vec!["sda", "nvme0n1"];
+        order_root_disk_first(&mut same, &[rm("sda1", "/mnt/x", &["sda"])], |d| d);
+        assert_eq!(same, ["sda", "nvme0n1"]);
+    }
+
+    #[test]
     fn whole_disk_of_maps_partitions() {
         assert_eq!(whole_disk_of("nvme1n1p2"), "nvme1n1");
         assert_eq!(whole_disk_of("nvme0n1"), "nvme0n1");
@@ -2465,6 +2505,9 @@ mod tests {
         assert_eq!(whole_disk_of("vda12"), "vda");
         assert_eq!(whole_disk_of("dm-0"), "dm-0");
         assert_eq!(whole_disk_of("md127"), "md127");
+        assert_eq!(whole_disk_of("sr0"), "sr0");
+        assert_eq!(whole_disk_of("nbd0"), "nbd0");
+        assert_eq!(whole_disk_of("nbd0p1"), "nbd0");
     }
 
     #[test]
