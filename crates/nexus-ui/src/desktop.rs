@@ -27,6 +27,9 @@ use crate::shaders::{
     GpuDiskBlob, GpuDiskUniforms, GpuTunnelUniforms, SHADER_BENCHMARK_WGSL, SHADER_DISK_SPACE_WGSL,
     SHADER_VECTOR_TUNNEL_WGSL,
 };
+use crate::theme::spacing::{
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, TEXT_TITLE,
+};
 use crate::theme::{CrystalGlassPreset, ResolvedPopoutView, ThemePresetMetadata};
 use crate::views::{Destination, ProcessGroupingMode};
 use compact_str::CompactString;
@@ -2105,13 +2108,13 @@ impl GuiApp {
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(win_bg)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(SPACE_MD as i8, SPACE_SM as i8)),
             )
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Nexus System Monitor")
-                            .font(FontId::proportional(15.0))
+                            .font(FontId::proportional(TEXT_SECTION))
                             .strong()
                             .color(ui.visuals().strong_text_color()),
                     );
@@ -2127,19 +2130,19 @@ impl GuiApp {
                         &format!("Health: {:.0} · {h_word}", health_summary.overall_score),
                         h_col,
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
 
                     // Segmented Display Pill Group
                     egui::Frame::new()
                         .fill(pill_bg)
                         .stroke(pill_border)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Display:")
-                                        .font(FontId::proportional(12.0))
+                                        .font(FontId::proportional(TEXT_CAPTION))
                                         .color(ui.visuals().weak_text_color()),
                                 );
                                 let is_tint = !matches!(
@@ -2212,12 +2215,12 @@ impl GuiApp {
                         .fill(pill_bg)
                         .stroke(pill_border)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("VFD:")
-                                        .font(FontId::proportional(12.0))
+                                        .font(FontId::proportional(TEXT_CAPTION))
                                         .color(ui.visuals().weak_text_color()),
                                 );
                                 for (vc, label) in [
@@ -2243,12 +2246,12 @@ impl GuiApp {
                         .fill(pill_bg)
                         .stroke(pill_border)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Rate:")
-                                        .font(FontId::proportional(12.0))
+                                        .font(FontId::proportional(TEXT_CAPTION))
                                         .color(ui.visuals().weak_text_color()),
                                 );
                                 for (ms, label, tip) in [
@@ -2355,7 +2358,7 @@ impl GuiApp {
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(win_bg)
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
+                    .inner_margin(egui::Margin::symmetric(SPACE_MD as i8, SPACE_XS as i8)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2380,7 +2383,7 @@ impl GuiApp {
                             rt_state.recent_alerts.len(),
                             self.action_status
                         ))
-                        .font(FontId::proportional(12.0))
+                        .font(FontId::proportional(TEXT_BODY))
                         .color(ui.visuals().weak_text_color()),
                     );
                 });
@@ -2400,7 +2403,7 @@ impl GuiApp {
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(sidebar_fill)
-                    .inner_margin(egui::Margin::symmetric(10, 10)),
+                    .inner_margin(egui::Margin::same(SPACE_MD as i8)),
             )
             .default_size(226.0)
             .min_size(210.0)
@@ -2414,15 +2417,15 @@ impl GuiApp {
                             GuiView::SIDEBAR_SECTIONS.iter().enumerate()
                         {
                             if sec_idx > 0 {
-                                ui.add_space(8.0);
+                                ui.add_space(SPACE_SM);
                             }
                             ui.label(
                                 RichText::new(*section_title)
-                                    .font(FontId::proportional(11.5))
+                                    .font(FontId::proportional(TEXT_CAPTION))
                                     .strong()
                                     .color(ui.visuals().weak_text_color()),
                             );
-                            ui.add_space(2.0);
+                            ui.add_space(SPACE_XS);
                             for &nav in *views {
                                 let selected = self.active_view == nav;
                                 let row_fill = if selected {
@@ -2450,19 +2453,19 @@ impl GuiApp {
                                 };
                                 let text = if selected {
                                     RichText::new(nav.title())
-                                        .font(FontId::proportional(13.0))
+                                        .font(FontId::proportional(TEXT_BODY))
                                         .strong()
                                         .color(accent)
                                 } else {
                                     RichText::new(nav.title())
-                                        .font(FontId::proportional(13.0))
+                                        .font(FontId::proportional(TEXT_BODY))
                                         .color(ui.visuals().text_color())
                                 };
                                 let resp = egui::Frame::new()
                                     .fill(row_fill)
                                     .stroke(row_stroke)
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(egui::Margin::symmetric(8, 4))
+                                    .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
                                         ui.add(egui::Label::new(text).selectable(false));
@@ -2477,20 +2480,20 @@ impl GuiApp {
                         }
                     });
 
-                ui.add_space(8.0);
+                ui.add_space(SPACE_SM);
 
                 // Compact Popout Mini-Monitor Launcher Card
                 egui::Frame::new()
                     .fill(surf_col)
                     .stroke(pill_border)
                     .corner_radius(CornerRadius::same(9))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .inner_margin(egui::Margin::same(SPACE_MD as i8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Popout Mini-Monitor")
-                                    .font(FontId::proportional(12.5))
+                                    .font(FontId::proportional(TEXT_BODY))
                                     .strong(),
                             );
                             ui.with_layout(
@@ -2506,7 +2509,7 @@ impl GuiApp {
                                 },
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         let toggle_lbl = if self.show_popout_overlay
                             && self.app.theme.popout_mode != PopoutMode::Off
                         {
@@ -2523,7 +2526,7 @@ impl GuiApp {
                         {
                             self.toggle_popout_mode();
                         }
-                        ui.add_space(3.0);
+                        ui.add_space(SPACE_XS);
                         let cur_skin_label =
                             popout_skin_short_label(self.app.theme.active_skin_id.as_str());
                         egui::ComboBox::from_id_salt("sidebar_popout_skin_combo")
@@ -2550,7 +2553,7 @@ impl GuiApp {
                                     }
                                 }
                             });
-                        ui.add_space(2.0);
+                        ui.add_space(SPACE_XS);
                         if ui
                             .small_button("Reset Popout Position")
                             .on_hover_text(
@@ -2570,14 +2573,14 @@ impl GuiApp {
                         }
                     });
 
-                ui.add_space(6.0);
+                ui.add_space(SPACE_SM);
 
                 // Compact Theme Preset Selector
                 egui::Frame::new()
                     .fill(surf_col)
                     .stroke(pill_border)
                     .corner_radius(CornerRadius::same(9))
-                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .inner_margin(egui::Margin::same(SPACE_MD as i8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(
@@ -2585,10 +2588,10 @@ impl GuiApp {
                                 "Theme Preset ({})",
                                 CrystalGlassPreset::ALL.len()
                             ))
-                            .font(FontId::proportional(12.5))
+                            .font(FontId::proportional(TEXT_BODY))
                             .strong(),
                         );
-                        ui.add_space(3.0);
+                        ui.add_space(SPACE_XS);
                         let active_name = meta.name.to_string();
                         egui::ComboBox::from_id_salt("sidebar_theme_preset_combo")
                             .width(ui.available_width())
@@ -2639,7 +2642,7 @@ impl GuiApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Process Inspector")
-                                    .font(FontId::proportional(15.0))
+                                    .font(FontId::proportional(TEXT_SECTION))
                                     .strong(),
                             );
                             ui.with_layout(
@@ -2651,7 +2654,7 @@ impl GuiApp {
                                 },
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         egui::Grid::new("inspector_facts_grid")
                             .num_columns(2)
                             .spacing([12.0, 6.0])
@@ -2713,7 +2716,7 @@ impl GuiApp {
                                 ui.end_row();
                             });
 
-                        ui.add_space(8.0);
+                        ui.add_space(SPACE_SM);
                         hig_card_header(
                             ui,
                             "PID-Reuse-Safe Controls",
@@ -2754,7 +2757,7 @@ impl GuiApp {
                                 );
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.horizontal_wrapped(|ui| {
                             for &nice in &PRIORITY_PRESET_VALUES {
                                 if ui.button(format!("Nice {nice:+}")).clicked() {
@@ -2782,7 +2785,7 @@ impl GuiApp {
         // Main Central Panel dispatching all 18 views
         egui::CentralPanel::default().show(ui, |ui| {
             self.draw_vfd_meter_strip(ui, accent);
-            ui.add_space(6.0);
+            ui.add_space(SPACE_SM);
 
             match self.active_view {
                 GuiView::Dest(Destination::Summary) => {
@@ -3089,7 +3092,7 @@ impl GuiApp {
                     .fill(win_bg)
                     .stroke(Stroke::new(1.5, win_stroke))
                     .corner_radius(CornerRadius::same(pop.corner_radius.clamp(0.0, 20.0) as u8))
-                    .inner_margin(egui::Margin::same(8))
+                    .inner_margin(egui::Margin::same(SPACE_SM as i8))
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
 
@@ -3097,7 +3100,7 @@ impl GuiApp {
                         egui::Frame::new()
                             .fill(apply_alpha(pop.header_bg_rgba))
                             .corner_radius(CornerRadius::same(4))
-                            .inner_margin(egui::Margin::symmetric(6, 4))
+                            .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let hdr = ui.add(
@@ -3131,11 +3134,11 @@ impl GuiApp {
                                 });
                             });
 
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
 
                         // Skin Selector Pills
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().item_spacing.x = SPACE_XS;
                             for (skin_id, short_lbl) in [
                                 ("com.nexus.console", "Console"),
                                 ("com.nexus.traces", "Traces"),
@@ -3147,7 +3150,8 @@ impl GuiApp {
                                 if ui
                                     .selectable_label(
                                         is_cur,
-                                        RichText::new(short_lbl).font(FontId::proportional(10.5)),
+                                        RichText::new(short_lbl)
+                                            .font(FontId::proportional(TEXT_CAPTION)),
                                     )
                                     .clicked()
                                 {
@@ -3159,7 +3163,7 @@ impl GuiApp {
 
                         // Window Level Pills
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().item_spacing.x = SPACE_XS;
                             for (pm, lbl) in [
                                 (PopoutMode::TopMost, "TopMost"),
                                 (PopoutMode::Normal, "Normal"),
@@ -3168,7 +3172,7 @@ impl GuiApp {
                                 if ui
                                     .selectable_label(
                                         self.app.theme.popout_mode == pm,
-                                        RichText::new(lbl).font(FontId::proportional(10.5)),
+                                        RichText::new(lbl).font(FontId::proportional(TEXT_CAPTION)),
                                     )
                                     .clicked()
                                 {
@@ -3182,7 +3186,7 @@ impl GuiApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Opacity")
-                                    .font(FontId::proportional(10.5))
+                                    .font(FontId::proportional(TEXT_CAPTION))
                                     .color(secondary_ink),
                             );
                             if ui
@@ -3200,7 +3204,8 @@ impl GuiApp {
                             if ui
                                 .checkbox(
                                     &mut self.app.theme.popout_opaque_on_hover,
-                                    RichText::new("Hover=100%").font(FontId::proportional(10.5)),
+                                    RichText::new("Hover=100%")
+                                        .font(FontId::proportional(TEXT_CAPTION)),
                                 )
                                 .changed()
                             {
@@ -3208,7 +3213,7 @@ impl GuiApp {
                             }
                         });
 
-                        ui.add_space(3.0);
+                        ui.add_space(SPACE_XS);
 
                         // .nexusskin Quadrants Grid with VFD digital readouts
                         let cols = (pop.columns as usize).clamp(1, 2);
@@ -3293,7 +3298,10 @@ impl GuiApp {
                                             .fill(tile_bg)
                                             .stroke(Stroke::new(1.0, tile_stroke))
                                             .corner_radius(CornerRadius::same(4))
-                                            .inner_margin(egui::Margin::symmetric(6, 4))
+                                            .inner_margin(egui::Margin::symmetric(
+                                                SPACE_SM as i8,
+                                                SPACE_XS as i8,
+                                            ))
                                             .show(col_ui, |ui| {
                                                 ui.set_min_width(ui.available_width());
                                                 ui.horizontal(|ui| {
@@ -3348,7 +3356,7 @@ impl GuiApp {
                                                     );
                                                 }
                                             });
-                                        col_ui.add_space(3.0);
+                                        col_ui.add_space(SPACE_XS);
                                     }
                                 });
                             });
@@ -3974,7 +3982,7 @@ impl GuiApp {
                     .fill(ui.visuals().extreme_bg_color)
                     .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
                     .show(ui, |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             for (mode_id, label, tip) in [
@@ -4038,7 +4046,7 @@ impl GuiApp {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         draw_health_ring_mini(ui, health.overall_score, health.overall_level);
-                        ui.add_space(12.0);
+                        ui.add_space(SPACE_MD);
 
                         // Center Plain-English Summary
                         ui.vertical(|ui| {
@@ -4063,7 +4071,7 @@ impl GuiApp {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(headline)
-                                        .font(FontId::proportional(17.5))
+                                        .font(FontId::proportional(TEXT_TITLE))
                                         .strong()
                                         .color(ui.visuals().strong_text_color()),
                                 );
@@ -4089,11 +4097,11 @@ impl GuiApp {
                                         hw.hostname,
                                         up_text
                                     ))
-                                    .font(FontId::proportional(12.5))
+                                    .font(FontId::proportional(TEXT_BODY))
                                     .color(ui.visuals().weak_text_color()),
                                 );
                             }
-                            ui.add_space(4.0);
+                            ui.add_space(SPACE_XS);
 
                             let cpu_desc = match cpu_pct {
                                 Some(c) if c < 35.0 => format!("light ({c:.1}%)"),
@@ -4136,7 +4144,7 @@ impl GuiApp {
                             );
                             ui.label(
                                 RichText::new(summary_prose)
-                                    .font(FontId::proportional(13.0))
+                                    .font(FontId::proportional(TEXT_BODY))
                                     .color(ui.visuals().text_color()),
                             );
                         });
@@ -4147,7 +4155,7 @@ impl GuiApp {
                                 ui.set_min_width(155.0);
                                 ui.label(
                                     RichText::new("Quick Actions")
-                                        .font(FontId::proportional(12.0))
+                                        .font(FontId::proportional(TEXT_BODY))
                                         .strong()
                                         .color(ui.visuals().weak_text_color()),
                                 );
@@ -4238,7 +4246,7 @@ impl GuiApp {
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Section 2: Four Visual At-a-Glance Environment Pillars (2x2 Grid)
                 ui.columns(2, |cols| {
@@ -4250,7 +4258,7 @@ impl GuiApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Processor (CPU & Clusters)")
-                                    .font(FontId::proportional(15.5))
+                                    .font(FontId::proportional(TEXT_SECTION))
                                     .strong()
                                     .color(ui.visuals().strong_text_color()),
                             );
@@ -4265,10 +4273,10 @@ impl GuiApp {
                         });
                         ui.label(
                             RichText::new("Total, user-space, and kernel utilization across Performance and Efficiency cores.")
-                                .font(FontId::proportional(13.0))
+                                .font(FontId::proportional(TEXT_BODY))
                                 .color(ui.visuals().weak_text_color()),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         let p_user = self
                             .perf_cpu_user_history
                             .samples
@@ -4311,7 +4319,7 @@ impl GuiApp {
                                 hig_red(ui),
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         let series = [
                             ("Total CPU", accent, &self.app.cpu_history),
                             ("User", hig_blue(ui), &self.perf_cpu_user_history),
@@ -4334,7 +4342,7 @@ impl GuiApp {
                             100.0,
                             "%",
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         let p_mhz_part = measured_opt(&sp.p_cluster_mhz)
                             .map_or_else(String::new, |m| format!(" ({m:.0} MHz)"));
                         let e_mhz_part = measured_opt(&sp.e_cluster_mhz)
@@ -4348,7 +4356,7 @@ impl GuiApp {
                                 e_mhz_part,
                                 self.snapshot.system.load_avg_1m.format_with_unit(2, "")
                             ))
-                            .font(FontId::proportional(12.0))
+                            .font(FontId::proportional(TEXT_BODY))
                             .color(ui.visuals().weak_text_color()),
                         );
                     });
@@ -4361,7 +4369,7 @@ impl GuiApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Memory (RAM Composition)")
-                                    .font(FontId::proportional(15.5))
+                                    .font(FontId::proportional(TEXT_SECTION))
                                     .strong()
                                     .color(ui.visuals().strong_text_color()),
                             );
@@ -4376,10 +4384,10 @@ impl GuiApp {
                         });
                         ui.label(
                             RichText::new("Physical memory allocation across apps, kernel wired pages, compression, and free headroom.")
-                                .font(FontId::proportional(13.0))
+                                .font(FontId::proportional(TEXT_BODY))
                                 .color(ui.visuals().weak_text_color()),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
 
                         let total_b = measured_zero(&self.snapshot.system.mem_total_bytes).max(1.0);
                         let active_b = measured_zero(&self.snapshot.system.mem_active_bytes);
@@ -4402,7 +4410,7 @@ impl GuiApp {
                                 format_metric_bytes(&self.snapshot.system.swap_used_bytes),
                             ));
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         let mem_segs = [
                             ("App Memory", active_b, hig_blue(ui)),
                             ("Wired System", wired_b, hig_amber(ui)),
@@ -4410,7 +4418,7 @@ impl GuiApp {
                             ("Cached / Free", cached_free_b, hig_green(ui)),
                         ];
                         draw_stacked_bar(ui, ui.available_width(), 14.0, 4, &mem_segs, total_b);
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.horizontal_wrapped(|ui| {
                             for (lbl, bytes, col) in mem_segs {
                                 ui.colored_label(
@@ -4419,11 +4427,11 @@ impl GuiApp {
                                         "* {lbl}: {}",
                                         format_bytes(bytes as u64)
                                     ))
-                                    .font(FontId::proportional(12.0)),
+                                    .font(FontId::proportional(TEXT_BODY)),
                                 );
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         let mem_series = [("Memory %", hig_blue(ui), &self.perf_mem_history)];
                         draw_multi_series_history_canvas(
                             ui,
@@ -4445,7 +4453,7 @@ impl GuiApp {
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 ui.columns(2, |cols| {
                     // Pillar 3: Graphics & Silicon Power
@@ -4456,7 +4464,7 @@ impl GuiApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Graphics & Silicon Power")
-                                    .font(FontId::proportional(15.5))
+                                    .font(FontId::proportional(TEXT_SECTION))
                                     .strong()
                                     .color(ui.visuals().strong_text_color()),
                             );
@@ -4489,10 +4497,10 @@ impl GuiApp {
                             };
                             ui.label(
                                 RichText::new(gpu_sub)
-                                    .font(FontId::proportional(13.0))
+                                    .font(FontId::proportional(TEXT_BODY))
                                     .color(ui.visuals().weak_text_color()),
                             );
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         ui.horizontal_wrapped(|ui| {
                             let (temp_lbl, temp_col) = match die_c {
                                 Some(t) if t > 85.0 => (format!("Hot · {t:.1} C"), hig_red(ui)),
@@ -4520,7 +4528,7 @@ impl GuiApp {
                                 hig_green(ui),
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         let gfx_series = [
                             ("GPU %", hig_green(ui), &self.perf_gpu_history),
                             ("Package W", hig_amber(ui), &self.perf_pkg_watts_history),
@@ -4542,7 +4550,7 @@ impl GuiApp {
                             100.0,
                             "",
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         let gpu_explain = match (gpu_pct, pkg_w) {
                             (Some(g), Some(w)) => format!(
                                 "{} is at {g:.1}% utilization while drawing {w:.1} W.",
@@ -4560,7 +4568,7 @@ impl GuiApp {
                         };
                         ui.label(
                             RichText::new(gpu_explain)
-                                .font(FontId::proportional(12.0))
+                                .font(FontId::proportional(TEXT_BODY))
                                 .color(ui.visuals().weak_text_color()),
                         );
                     });
@@ -4573,7 +4581,7 @@ impl GuiApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Storage & Network")
-                                    .font(FontId::proportional(15.5))
+                                    .font(FontId::proportional(TEXT_SECTION))
                                     .strong()
                                     .color(ui.visuals().strong_text_color()),
                             );
@@ -4588,10 +4596,10 @@ impl GuiApp {
                         });
                         ui.label(
                             RichText::new("Root volume capacity and live disk and network throughput.")
-                                .font(FontId::proportional(13.0))
+                                .font(FontId::proportional(TEXT_BODY))
                                 .color(ui.visuals().weak_text_color()),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
 
                         let (vol_total_b, vol_used_b, vol_avail_b) =
                             if let Some(root_v) = self
@@ -4629,9 +4637,9 @@ impl GuiApp {
                             ))
                             .strong(),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         draw_hig_progress_bar(ui, ui.available_width(), 14.0, used_frac, vol_col);
-                        ui.add_space(8.0);
+                        ui.add_space(SPACE_SM);
 
                         let d_read = sum_measured_metrics(
                             self.snapshot.disks.iter().map(|d| &d.read_bytes_per_sec),
@@ -4678,7 +4686,7 @@ impl GuiApp {
                                 hig_purple(ui),
                             );
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         ui.label(
                             RichText::new(format!(
                                 "Volume is {:.1}% full with {:.1} MB/s total disk activity and {:.1} Mbps combined network traffic.",
@@ -4686,13 +4694,13 @@ impl GuiApp {
                                 d_read + d_write,
                                 n_down + n_up
                             ))
-                            .font(FontId::proportional(12.0))
+                            .font(FontId::proportional(TEXT_BODY))
                             .color(ui.visuals().weak_text_color()),
                         );
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Section 3: What Is Using My Host Right Now (Top 5 Active Processes)
                 hig_card(ui, |ui| {
@@ -4700,7 +4708,7 @@ impl GuiApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(HostPlatform::current().what_is_using_my_host_title())
-                                .font(FontId::proportional(15.5))
+                                .font(FontId::proportional(TEXT_SECTION))
                                 .strong()
                                 .color(ui.visuals().strong_text_color()),
                         );
@@ -4712,10 +4720,10 @@ impl GuiApp {
                     });
                     ui.label(
                         RichText::new("Top 5 active applications and processes ranked by combined processor and memory impact.")
-                            .font(FontId::proportional(13.0))
+                            .font(FontId::proportional(TEXT_BODY))
                             .color(ui.visuals().weak_text_color()),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
 
                     let total_mem_mib = measured_opt(&self.snapshot.system.mem_total_bytes)
                         .map_or(16_384.0, |b| (b / (1024.0 * 1024.0)).max(1.0));
@@ -4754,7 +4762,7 @@ impl GuiApp {
                                         ui.label(RichText::new(proc_snap.name.as_str()).strong());
                                         ui.label(
                                             RichText::new(format!("PID {}", proc_snap.key.pid))
-                                                .font(FontId::proportional(12.0))
+                                                .font(FontId::proportional(TEXT_BODY))
                                                 .color(ui.visuals().weak_text_color()),
                                         );
                                     });
@@ -4816,7 +4824,7 @@ impl GuiApp {
 
                 // Section 4: Composable Power-User Workspace (`KDE Face x Sensor` Grid)
                 if self.dashboard_mode >= 1 {
-                    ui.add_space(12.0);
+                    ui.add_space(SPACE_MD);
                     hig_card(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
@@ -4881,7 +4889,7 @@ impl GuiApp {
                                 .fill(ui.visuals().faint_bg_color)
                                 .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                                 .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .inner_margin(egui::Margin::same(SPACE_MD as i8))
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label("New Tile Title:");
@@ -4943,11 +4951,11 @@ impl GuiApp {
                                         }
                                     });
                                 });
-                            ui.add_space(6.0);
+                            ui.add_space(SPACE_SM);
                         }
                     });
 
-                    ui.add_space(8.0);
+                    ui.add_space(SPACE_SM);
 
                     let tiles_snapshot = self.page_edit.current.tiles.clone();
                     let mut remove_id: Option<CompactString> = None;
@@ -4986,7 +4994,7 @@ impl GuiApp {
                                 &mut move_down_id,
                                 &mut remove_id,
                             );
-                            ui.add_space(8.0);
+                            ui.add_space(SPACE_SM);
                         } else {
                             ui.columns(2, |cols| {
                                 for (c_idx, tile) in row.iter().enumerate() {
@@ -5004,7 +5012,7 @@ impl GuiApp {
                                     }
                                 }
                             });
-                            ui.add_space(8.0);
+                            ui.add_space(SPACE_SM);
                         }
                     }
 
@@ -5674,7 +5682,7 @@ impl GuiApp {
                             hig_green(ui),
                         );
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
                     let cpu_series = [
                         ("Total CPU", accent, &self.app.cpu_history),
                         (
@@ -5707,7 +5715,7 @@ impl GuiApp {
                     );
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Card 2: Efficiency & Performance Core Cards
                 hig_card(ui, |ui| {
@@ -5755,7 +5763,7 @@ impl GuiApp {
                                         .fill(ui.visuals().faint_bg_color)
                                         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                                         .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .inner_margin(egui::Margin::same(SPACE_MD as i8))
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
                                                 ui.set_min_width(142.0);
@@ -5765,14 +5773,14 @@ impl GuiApp {
                                                         "Core {} · {cluster_tag}",
                                                         core.core_index + 1
                                                     ))
-                                                    .font(FontId::proportional(12.0))
+                                                    .font(FontId::proportional(TEXT_BODY))
                                                     .strong(),
                                                 );
-                                                ui.add_space(3.0);
+                                                ui.add_space(SPACE_XS);
                                                 ui.horizontal(|ui| {
                                                     ui.label(
                                                         RichText::new(&pct_text)
-                                                            .font(FontId::proportional(15.0))
+                                                            .font(FontId::proportional(TEXT_SECTION))
                                                             .strong()
                                                             .color(val_col),
                                                     );
@@ -5783,7 +5791,7 @@ impl GuiApp {
                                                     };
                                                     hig_status_pill(ui, badge, cluster_col);
                                                 });
-                                                ui.add_space(3.0);
+                                                ui.add_space(SPACE_XS);
                                                 draw_hig_progress_bar(
                                                     ui, 130.0, 6.0, pct_frac, val_col,
                                                 );
@@ -5791,7 +5799,7 @@ impl GuiApp {
                                                     .perf_core_sparklines
                                                     .get(core.core_index as usize)
                                                 {
-                                                    ui.add_space(4.0);
+                                                    ui.add_space(SPACE_XS);
                                                     draw_inline_sparkline(
                                                         ui,
                                                         spark,
@@ -5810,7 +5818,7 @@ impl GuiApp {
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Card 3: Memory & Swap Pressure Card
                 hig_card(ui, |ui| {
@@ -5875,7 +5883,7 @@ impl GuiApp {
                             hig_gray(ui),
                         );
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
                     let mem_segs = [
                         ("App Memory", active_b, hig_blue(ui)),
                         ("Wired", wired_b, hig_amber(ui)),
@@ -5883,7 +5891,7 @@ impl GuiApp {
                         ("Cached / Free", cached_free_b, hig_green(ui)),
                     ];
                     draw_stacked_bar(ui, ui.available_width(), 18.0, 5, &mem_segs, total_b);
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
                     let mem_series = [("Memory Used %", hig_blue(ui), &self.perf_mem_history)];
                     draw_multi_series_history_canvas(
                         ui,
@@ -5904,7 +5912,7 @@ impl GuiApp {
                     );
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Card 4: 2-Column Side-by-Side Graphics/Power & Disk/Network Throughput
                 ui.columns(2, |cols| {
@@ -5962,7 +5970,7 @@ impl GuiApp {
                                 die_col,
                             );
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         let gfx_series = [
                             ("GPU Active %", hig_green(ui), &self.perf_gpu_history),
                             ("Package Watts", hig_amber(ui), &self.perf_pkg_watts_history),
@@ -6015,7 +6023,7 @@ impl GuiApp {
                             100.0,
                             " MB/s",
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         let net_series = [
                             ("Net Down", hig_green(ui), &self.perf_net_down_history),
                             ("Net Up", hig_purple(ui), &self.perf_net_up_history),
@@ -6527,7 +6535,7 @@ impl GuiApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("Volume Total: {}", format_bytes(vol_total_b)))
-                                .font(FontId::proportional(14.0))
+                                .font(FontId::proportional(TEXT_BODY))
                                 .strong(),
                         );
                         ui.separator();
@@ -6543,7 +6551,7 @@ impl GuiApp {
                                 .color(hig_green(ui)),
                         );
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
 
                     let cap_segs: Vec<(&str, f64, Color32)> = self
                         .disk_report
@@ -6559,7 +6567,7 @@ impl GuiApp {
                         })
                         .collect();
                     draw_stacked_bar(ui, ui.available_width(), 20.0, 6, &cap_segs, 1.0);
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
                     ui.horizontal_wrapped(|ui| {
                         for c in &self.disk_report.categories {
                             let col = srgb_to_color32(c.category.default_color_srgb());
@@ -6571,13 +6579,13 @@ impl GuiApp {
                                     c.share_fraction * 100.0,
                                     format_bytes(c.bytes)
                                 ))
-                                .font(FontId::proportional(11.5)),
+                                .font(FontId::proportional(TEXT_CAPTION)),
                             );
                         }
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(SPACE_SM);
 
                 // Guided Full Disk Access / Storage Permission & Action Card
                 {
@@ -6740,7 +6748,7 @@ impl GuiApp {
                             self.start_disk_scan(target);
                         }
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(SPACE_SM);
                 }
 
                 // Segmented Subtab Bar + Scan Root Controls
@@ -6759,7 +6767,7 @@ impl GuiApp {
                             }
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Scan Root:").strong());
                         ui.add(
@@ -6796,7 +6804,7 @@ impl GuiApp {
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(SPACE_SM);
 
                 if self.disk_subtab == DiskSubTab::Visualizer {
                     hig_card(ui, |ui| {
@@ -6825,7 +6833,7 @@ impl GuiApp {
                                 }
                             }
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         let shader_sz = Vec2::new(ui.available_width(), 200.0);
                         let resp =
                             self.embed_disk_shader_with_mode(ui, shader_sz, self.disk_shader_mode);
@@ -6884,7 +6892,7 @@ impl GuiApp {
                             }
                         }
 
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         ui.horizontal_wrapped(|ui| {
                             for cat in &self.disk_report.categories {
                                 let is_sel = self.disk_selected_category == Some(cat.category);
@@ -6902,7 +6910,7 @@ impl GuiApp {
                                         },
                                     ))
                                     .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(8, 5))
+                                    .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
                                     .show(ui, |ui| {
                                         ui.set_min_width(142.0);
                                         if ui
@@ -6924,14 +6932,14 @@ impl GuiApp {
                                                 format_bytes(cat.bytes),
                                                 cat.file_count
                                             ))
-                                            .font(FontId::proportional(11.5))
+                                            .font(FontId::proportional(TEXT_CAPTION))
                                             .color(ui.visuals().weak_text_color()),
                                         );
                                     });
                             }
                         });
                         if let Some(sel) = self.disk_selected_category {
-                            ui.add_space(6.0);
+                            ui.add_space(SPACE_SM);
                             ui.label(
                                 RichText::new(format!("Filtered Subdirectories ({})", sel.label()))
                                     .strong(),
@@ -7052,10 +7060,10 @@ impl GuiApp {
                                     }
                                 }
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(SPACE_XS);
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(SPACE_SM);
                 }
 
                 draw_disk_space_extra_tabs(
@@ -7437,7 +7445,7 @@ impl GuiApp {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new("Composite NexusScore")
-                                    .font(FontId::proportional(13.0))
+                                    .font(FontId::proportional(TEXT_BODY))
                                     .strong()
                                     .color(ui.visuals().weak_text_color()),
                             );
@@ -7448,11 +7456,11 @@ impl GuiApp {
                             );
                             ui.label(
                                 RichText::new("100 = Reference Baseline · 300 Max")
-                                    .font(FontId::proportional(11.5))
+                                    .font(FontId::proportional(TEXT_CAPTION))
                                     .color(ui.visuals().weak_text_color()),
                             );
                         });
-                        ui.add_space(16.0);
+                        ui.add_space(SPACE_LG);
                         ui.vertical(|ui| {
                             ui.set_min_width((ui.available_width() - 210.0).max(280.0));
                             ui.horizontal_wrapped(|ui| {
@@ -7480,7 +7488,7 @@ impl GuiApp {
                                     self.bench_cancel.store(true, AtomicOrdering::Relaxed);
                                 }
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(SPACE_SM);
                             ui.horizontal(|ui| {
                                 let status_col = if running {
                                     hig_blue(ui)
@@ -7502,7 +7510,7 @@ impl GuiApp {
                                     );
                                 }
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(SPACE_SM);
 
                             // Visual 100 = Baseline comparison gauge bar (0..300)
                             let gauge_w = ui.available_width().max(180.0);
@@ -7537,14 +7545,14 @@ impl GuiApp {
                                 Stroke::new(2.0, hig_amber(ui)),
                             );
                             if running {
-                                ui.add_space(4.0);
+                                ui.add_space(SPACE_XS);
                                 ui.add(egui::ProgressBar::new(progress).show_percentage());
                             }
                         });
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // 4 Category Cards with plain-English relative multipliers
                 ui.columns(4, |cols| {
@@ -7557,17 +7565,17 @@ impl GuiApp {
                         );
                         ui.label(
                             RichText::new(format!("{:.2}x Reference Single-Core", ratios[0]))
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(hig_blue(ui)),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.label(
                             RichText::new(format!("Multi: {} Mops/s", six_character_ratio(cpu_m)))
                                 .strong(),
                         );
                         ui.label(
                             RichText::new(format!("{:.2}x Reference Multi-Core", ratios[1]))
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(hig_green(ui)),
                         );
                     });
@@ -7583,10 +7591,10 @@ impl GuiApp {
                         );
                         ui.label(
                             RichText::new(format!("{:.2}x Reference Compute", ratios[2]))
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(hig_blue(ui)),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.label(
                             RichText::new(format!(
                                 "Graphics: {} GFLOPS",
@@ -7596,7 +7604,7 @@ impl GuiApp {
                         );
                         ui.label(
                             RichText::new(format!("{:.2}x Reference Graphics", ratios[3]))
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(hig_green(ui)),
                         );
                     });
@@ -7609,17 +7617,17 @@ impl GuiApp {
                         );
                         ui.label(
                             RichText::new(format!("{:.2}x Reference Read", ratios[4]))
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(hig_blue(ui)),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.label(
                             RichText::new(format!("Write: {} MB/s", six_character_ratio(disk_w)))
                                 .strong(),
                         );
                         ui.label(
                             RichText::new(format!("{:.2}x Reference Write", ratios[5]))
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(hig_green(ui)),
                         );
                     });
@@ -7632,23 +7640,23 @@ impl GuiApp {
                         );
                         ui.label(
                             RichText::new("Download transfer rate")
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(ui.visuals().weak_text_color()),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.label(
                             RichText::new(format!("Up: {} Mbps", six_character_ratio(net_u)))
                                 .strong(),
                         );
                         ui.label(
                             RichText::new("Upload transfer rate")
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(ui.visuals().weak_text_color()),
                         );
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Recent Benchmark History Card
                 hig_card(ui, |ui| {
@@ -7677,7 +7685,7 @@ impl GuiApp {
                                 e.note
                             ));
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                     }
                     if !any_entries {
                         ui.label(
@@ -7980,7 +7988,7 @@ impl GuiApp {
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(SPACE_SM);
 
                 hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -8013,7 +8021,7 @@ impl GuiApp {
                             .fill(ui.visuals().faint_bg_color)
                             .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(12, 7))
+                            .inner_margin(egui::Margin::same(SPACE_MD as i8))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -8021,17 +8029,17 @@ impl GuiApp {
                                         ui.set_max_width((ui.available_width() - 180.0).max(200.0));
                                         ui.label(
                                             RichText::new(title)
-                                                .font(FontId::proportional(13.5))
+                                                .font(FontId::proportional(TEXT_BODY))
                                                 .strong()
                                                 .color(ui.visuals().strong_text_color()),
                                         );
                                         ui.label(
                                             RichText::new(bullet)
-                                                .font(FontId::proportional(13.0))
+                                                .font(FontId::proportional(TEXT_BODY))
                                                 .color(ui.visuals().text_color()),
                                         );
                                         if let Some((cmd, salt)) = command {
-                                            ui.add_space(4.0);
+                                            ui.add_space(SPACE_XS);
                                             draw_hig_command_box(ui, cmd, salt);
                                         }
                                     });
@@ -8042,7 +8050,7 @@ impl GuiApp {
                                                 if ui
                                                     .button(
                                                         RichText::new(btn_lbl)
-                                                            .font(FontId::proportional(12.5))
+                                                            .font(FontId::proportional(TEXT_BODY))
                                                             .strong(),
                                                     )
                                                     .clicked()
@@ -8054,7 +8062,7 @@ impl GuiApp {
                                     }
                                 });
                             });
-                        ui.add_space(5.0);
+                        ui.add_space(SPACE_XS);
                         clicked
                     };
 
@@ -8158,7 +8166,7 @@ impl GuiApp {
                     }
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(SPACE_SM);
 
                 hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -8186,7 +8194,7 @@ impl GuiApp {
                                     ui.label(RichText::new(desc).strong());
                                     ui.label(
                                         RichText::new(name)
-                                            .font(FontId::proportional(11.5))
+                                            .font(FontId::proportional(TEXT_CAPTION))
                                             .color(ui.visuals().weak_text_color()),
                                     );
                                 });
@@ -9893,7 +9901,7 @@ pub fn render_hardware_architecture_view_for_platform(
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(SPACE_MD);
 
             if platform.is_macos() {
                 // Row 1: Efficiency Cluster & Performance Cluster
@@ -9912,7 +9920,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 RichText::new(
                                     sp.e_cluster_active_residency_percent.format_with_unit(1, "%"),
                                 )
-                                .font(FontId::proportional(20.0))
+                                .font(FontId::proportional(TEXT_TITLE))
                                 .strong()
                                 .color(hig_green(ui)),
                             );
@@ -9927,7 +9935,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 hig_green(ui),
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         draw_hig_progress_bar(
                             ui,
                             ui.available_width(),
@@ -9951,7 +9959,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 RichText::new(
                                     sp.p_cluster_active_residency_percent.format_with_unit(1, "%"),
                                 )
-                                .font(FontId::proportional(20.0))
+                                .font(FontId::proportional(TEXT_TITLE))
                                 .strong()
                                 .color(hig_blue(ui)),
                             );
@@ -9966,7 +9974,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 hig_blue(ui),
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         draw_hig_progress_bar(
                             ui,
                             ui.available_width(),
@@ -9977,7 +9985,7 @@ pub fn render_hardware_architecture_view_for_platform(
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Row 2: Apple GPU & Neural Engine (ANE)
                 ui.columns(2, |cols| {
@@ -9995,7 +10003,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 RichText::new(
                                     snap.system.gpu_utilization_percent.format_with_unit(1, "%"),
                                 )
-                                .font(FontId::proportional(20.0))
+                                .font(FontId::proportional(TEXT_TITLE))
                                 .strong()
                                 .color(accent),
                             );
@@ -10008,7 +10016,7 @@ pub fn render_hardware_architecture_view_for_platform(
                             };
                             hig_status_pill(ui, &gpu_badge, accent);
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         draw_hig_progress_bar(
                             ui,
                             ui.available_width(),
@@ -10016,14 +10024,14 @@ pub fn render_hardware_architecture_view_for_platform(
                             (gpu_pct.unwrap_or(0.0) / 100.0) as f32,
                             accent,
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.label(
                             RichText::new(format!(
                                 "Memory In-Use: {} · Allocated: {}",
                                 format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
                                 format_metric_bytes(&snap.system.gpu_alloc_memory_bytes),
                             ))
-                            .font(FontId::proportional(11.5))
+                            .font(FontId::proportional(TEXT_CAPTION))
                             .color(ui.visuals().weak_text_color()),
                         );
                     });
@@ -10052,7 +10060,7 @@ pub fn render_hardware_architecture_view_for_platform(
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(ane_headline)
-                                    .font(FontId::proportional(20.0))
+                                    .font(FontId::proportional(TEXT_TITLE))
                                     .strong()
                                     .color(hig_purple(ui)),
                             );
@@ -10066,7 +10074,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 hig_purple(ui),
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         draw_hig_progress_bar(
                             ui,
                             ui.available_width(),
@@ -10074,19 +10082,19 @@ pub fn render_hardware_architecture_view_for_platform(
                             (ane_res.unwrap_or(0.0) / 100.0) as f32,
                             hig_purple(ui),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.label(
                             RichText::new(format!(
                                 "PMP / Auxiliary SoC Power: {}",
                                 sp.pmp_power_watts.format_with_unit(2, "W")
                             ))
-                            .font(FontId::proportional(11.5))
+                            .font(FontId::proportional(TEXT_CAPTION))
                             .color(ui.visuals().weak_text_color()),
                         );
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Row 3: Media Engine Blocks & Thermal Sensors
                 ui.columns(2, |cols| {
@@ -10151,7 +10159,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 },
                             );
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         if th.sensors.is_empty() {
                             ui.label(
                                 RichText::new("No individual SMC die sensors available.")
@@ -10215,7 +10223,7 @@ pub fn render_hardware_architecture_view_for_platform(
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(snap.system.cpu_percent.format_with_unit(1, "%"))
-                                    .font(FontId::proportional(20.0))
+                                    .font(FontId::proportional(TEXT_TITLE))
                                     .strong()
                                     .color(hig_blue(ui)),
                             );
@@ -10229,7 +10237,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 hig_blue(ui),
                             );
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         draw_hig_progress_bar(
                             ui,
                             ui.available_width(),
@@ -10237,14 +10245,14 @@ pub fn render_hardware_architecture_view_for_platform(
                             (cpu_pct.unwrap_or(0.0) / 100.0) as f32,
                             hig_blue(ui),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         ui.label(
                             RichText::new(format!("Model: {chip_name}"))
-                                .font(FontId::proportional(12.0))
+                                .font(FontId::proportional(TEXT_BODY))
                                 .strong(),
                         );
                         if !snap.system.cores.is_empty() {
-                            ui.add_space(4.0);
+                            ui.add_space(SPACE_XS);
                             egui::ScrollArea::vertical()
                                 .id_salt("win_linux_core_topology_scroll")
                                 .max_height(145.0)
@@ -10259,7 +10267,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                                         "Thread #{}",
                                                         c.core_index
                                                     ))
-                                                    .font(FontId::proportional(11.5)),
+                                                    .font(FontId::proportional(TEXT_CAPTION)),
                                                 ),
                                             );
                                             draw_hig_progress_bar(
@@ -10271,7 +10279,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                             );
                                             ui.label(
                                                 RichText::new(c.total_percent.format_with_unit(1, "%"))
-                                                    .font(FontId::proportional(11.5)),
+                                                    .font(FontId::proportional(TEXT_CAPTION)),
                                             );
                                         });
                                     }
@@ -10303,7 +10311,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                         .gpu_utilization_percent
                                         .format_with_unit(1, "%"),
                                 )
-                                .font(FontId::proportional(20.0))
+                                .font(FontId::proportional(TEXT_TITLE))
                                 .strong()
                                 .color(accent),
                             );
@@ -10330,7 +10338,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 );
                             }
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         draw_hig_progress_bar(
                             ui,
                             ui.available_width(),
@@ -10338,7 +10346,7 @@ pub fn render_hardware_architecture_view_for_platform(
                             (gpu_pct.unwrap_or(0.0) / 100.0) as f32,
                             accent,
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         let vram_used = measured_zero(&snap.system.gpu_in_use_memory_bytes);
                         let vram_tot = measured_zero(&snap.system.gpu_alloc_memory_bytes);
                         let vram_frac = if vram_tot > 0.0 {
@@ -10352,10 +10360,10 @@ pub fn render_hardware_architecture_view_for_platform(
                                 format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
                                 format_metric_bytes(&snap.system.gpu_alloc_memory_bytes),
                             ))
-                            .font(FontId::proportional(12.0))
+                            .font(FontId::proportional(TEXT_BODY))
                             .strong(),
                         );
-                        ui.add_space(3.0);
+                        ui.add_space(SPACE_XS);
                         draw_hig_progress_bar(
                             ui,
                             ui.available_width(),
@@ -10364,7 +10372,7 @@ pub fn render_hardware_architecture_view_for_platform(
                             hig_purple(ui),
                         );
                         if !sp.cluster_clocks.is_empty() {
-                            ui.add_space(4.0);
+                            ui.add_space(SPACE_XS);
                             let clocks_str = sp
                                 .cluster_clocks
                                 .iter()
@@ -10379,14 +10387,14 @@ pub fn render_hardware_architecture_view_for_platform(
                                 .join(" · ");
                             ui.label(
                                 RichText::new(clocks_str)
-                                    .font(FontId::proportional(11.5))
+                                    .font(FontId::proportional(TEXT_CAPTION))
                                     .color(ui.visuals().weak_text_color()),
                             );
                         }
                     });
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_MD);
 
                 // Row 2: (3) Compute & Media Engines Card + (4) Hardware Thermal Sensors Card
                 ui.columns(2, |cols| {
@@ -10462,7 +10470,7 @@ pub fn render_hardware_architecture_view_for_platform(
                                 },
                             );
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         if th.sensors.is_empty() {
                             ui.label(
                                 RichText::new(

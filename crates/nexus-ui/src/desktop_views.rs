@@ -3,6 +3,7 @@ use crate::faces::{
     VfdSegmentedMeterState, default_app_columns, default_process_columns,
 };
 use crate::prefs::default_telemetry_db_path;
+use crate::theme::spacing::{SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_SECTION};
 use crate::theme::{
     CrystalGlassPreset, ThemeEngine, ThemePresetMetadata, VfdLitAppearance, hsv_to_rgb,
     parse_hex_rgba, rgb_to_hex, rgb_to_hsv, vfd_dark_unlit_segment_srgb, vfd_positional_lit_srgb,
@@ -2999,7 +3000,7 @@ pub fn draw_system_info_and_health_view(
 
                     cols[1].horizontal(|ui| {
                         draw_health_ring_gauge(ui, health.overall_score, health.overall_level, trend);
-                        ui.add_space(10.0);
+                        ui.add_space(SPACE_MD);
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(format!(
@@ -3007,7 +3008,7 @@ pub fn draw_system_info_and_health_view(
                                     health.overall_score,
                                     health.overall_level.as_str()
                                 ))
-                                .font(FontId::proportional(15.0))
+                                .font(FontId::proportional(TEXT_SECTION))
                                 .strong()
                                 .color(health_level_color(health.overall_level)),
                             );
@@ -3017,10 +3018,10 @@ pub fn draw_system_info_and_health_view(
                                     trend.as_str(),
                                     cache.health_tracker.points().len()
                                 ))
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(ui.visuals().weak_text_color()),
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(SPACE_SM);
                             let (sev_label, sev_col) = match health.bottleneck.severity {
                                 BottleneckSeverity::None => ("Healthy", hig_green(ui)),
                                 BottleneckSeverity::Mild => ("Mild Load", hig_blue(ui)),
@@ -3034,7 +3035,7 @@ pub fn draw_system_info_and_health_view(
                             ui.label(RichText::new(health.bottleneck.headline.as_str()).strong());
                             ui.label(
                                 RichText::new(health.bottleneck.explanation.as_str())
-                                    .font(FontId::proportional(11.5))
+                                    .font(FontId::proportional(TEXT_CAPTION))
                                     .color(ui.visuals().weak_text_color()),
                             );
                             if !health.bottleneck.upgrade_advice.is_empty() {
@@ -3043,7 +3044,7 @@ pub fn draw_system_info_and_health_view(
                                         "Tip: {}",
                                         health.bottleneck.upgrade_advice
                                     ))
-                                    .font(FontId::proportional(11.5))
+                                    .font(FontId::proportional(TEXT_CAPTION))
                                     .color(accent),
                                 );
                             }
@@ -3052,7 +3053,7 @@ pub fn draw_system_info_and_health_view(
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(SPACE_MD);
             // 5 Subsystem Health Cards
             ui.columns(5, |cols| {
                 let subs = [
@@ -3078,17 +3079,17 @@ pub fn draw_system_info_and_health_view(
                             accent,
                             theme,
                         );
-                        ui.add_space(3.0);
+                        ui.add_space(SPACE_XS);
                         ui.label(
                             RichText::new(sub.summary.as_str())
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(ui.visuals().weak_text_color()),
                         );
                     });
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(SPACE_MD);
             ui.columns(2, |cols| {
                 hig_card(&mut cols[0], |ui| {
                     ui.set_min_width(ui.available_width());
@@ -3171,7 +3172,7 @@ pub fn draw_system_info_and_health_view(
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(SPACE_MD);
             ui.columns(2, |cols| {
                 hig_card(&mut cols[0], |ui| {
                     ui.set_min_width(ui.available_width());
@@ -3201,7 +3202,7 @@ pub fn draw_system_info_and_health_view(
                         snap.system.load_avg_5m.format_with_unit(2, ""),
                         snap.system.load_avg_15m.format_with_unit(2, ""),
                     ));
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
                     draw_single_vfd_bar(
                         ui,
                         &format!(
@@ -3220,7 +3221,7 @@ pub fn draw_system_info_and_health_view(
                         theme,
                     );
                     if HostPlatform::current().is_macos() || hw.e_cores > 0 {
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         draw_single_vfd_bar(
                             ui,
                             &format!("E-Cluster ({})", sp.e_cluster_mhz.format_with_unit(0, "MHz")),
@@ -3264,7 +3265,7 @@ pub fn draw_system_info_and_health_view(
                         snap.system.mem_used_percent.format_with_unit(1, "%"),
                         snap.system.system_pressure_percent.format_with_unit(1, "%"),
                     ));
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_XS);
                     let segs = [
                         ("Active", active_b, Color32::from_rgb(10, 132, 255)),
                         ("Wired", wired_b, Color32::from_rgb(255, 159, 10)),
@@ -3299,7 +3300,7 @@ pub fn draw_system_info_and_health_view(
                             x += w;
                         }
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_XS);
                     ui.horizontal_wrapped(|ui| {
                         for (name, bytes, col) in segs {
                             ui.colored_label(
@@ -3317,7 +3318,7 @@ pub fn draw_system_info_and_health_view(
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(SPACE_MD);
             ui.columns(2, |cols| {
                 hig_card(&mut cols[0], |ui| {
                     ui.set_min_width(ui.available_width());
@@ -3355,7 +3356,7 @@ pub fn draw_system_info_and_health_view(
                         accent,
                         theme,
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_XS);
                     ui.label(format!(
                         "GPU Memory In-Use: {} · Total / Allocated: {}",
                         format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
@@ -3406,7 +3407,7 @@ pub fn draw_system_info_and_health_view(
                             accent,
                             theme,
                         );
-                        ui.add_space(3.0);
+                        ui.add_space(SPACE_XS);
                     }
                     for v in cache.volumes.iter().take(4) {
                         ui.label(format!(
@@ -3420,7 +3421,7 @@ pub fn draw_system_info_and_health_view(
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(SPACE_MD);
             hig_card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 hig_card_header(
@@ -4566,7 +4567,7 @@ pub fn draw_power_and_freq_view(
                     accent,
                 );
 
-                ui.add_space(8.0);
+                ui.add_space(SPACE_SM);
                 ui.label(
                     RichText::new(if plat.is_macos() {
                         "DVFS Clocks & SoC Residency"
@@ -4575,7 +4576,7 @@ pub fn draw_power_and_freq_view(
                     })
                     .strong(),
                 );
-                ui.add_space(4.0);
+                ui.add_space(SPACE_XS);
                 ui.horizontal_wrapped(|ui| {
                     if plat.is_macos() {
                         hig_status_pill(
@@ -4614,7 +4615,7 @@ pub fn draw_power_and_freq_view(
                     }
                 });
                 if !sp.cluster_clocks.is_empty() {
-                    ui.add_space(6.0);
+                    ui.add_space(SPACE_SM);
                     for cluster in &sp.cluster_clocks {
                         ui.label(format!(
                             "• {}: {} ({})",
@@ -4626,7 +4627,7 @@ pub fn draw_power_and_freq_view(
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(SPACE_MD);
             hig_card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -4686,7 +4687,7 @@ pub fn draw_power_and_freq_view(
                     .color(ui.visuals().weak_text_color()),
                 );
             });
-            ui.add_space(6.0);
+            ui.add_space(SPACE_SM);
 
             for idx in 0..perf_profiles.profiles.len() {
                 let p_id = perf_profiles.profiles[idx].id.clone();
@@ -4708,7 +4709,7 @@ pub fn draw_power_and_freq_view(
                         },
                     ))
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .inner_margin(egui::Margin::same(SPACE_MD as i8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -4752,11 +4753,11 @@ pub fn draw_power_and_freq_view(
                         });
                         ui.label(
                             RichText::new(p_desc.as_str())
-                                .font(FontId::proportional(11.5))
+                                .font(FontId::proportional(TEXT_CAPTION))
                                 .color(ui.visuals().weak_text_color()),
                         );
                     });
-                ui.add_space(6.0);
+                ui.add_space(SPACE_SM);
             }
         });
     });
