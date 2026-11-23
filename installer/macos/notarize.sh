@@ -9,8 +9,8 @@
 #   notarize.sh app.zip --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD"
 #   notarize.sh app.zip --keychain-profile nexus-notary
 #
-# `notarytool submit --wait` can return success even when the submission is
-# "Invalid", so the status is read from the JSON output and checked here.
+# Do not trust the exit code of `notarytool submit --wait` alone to mean
+# "Accepted". The status is read from the JSON output and checked here.
 # On failure the notary log is printed to help find the rejected binary.
 
 set -euo pipefail
