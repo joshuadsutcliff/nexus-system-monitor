@@ -772,3 +772,36 @@ fn fuzz_import_never_panics() {
         "{outcomes:?}"
     );
 }
+
+#[test]
+fn import_error_text_is_capped_for_a_huge_sensor_path() {
+    let mut p = perf_page();
+    first_tile_mut(&mut p).bindings[0].selector = SensorSelector::Exact {
+        path: "é".repeat(1024 * 1024 / 2 - 4096),
+    };
+    let err = import_raw_page(&p).expect_err("bad path");
+    let text = err.to_string();
+    assert!(
+        text.chars().count() <= 300,
+        "{} chars",
+        text.chars().count()
+    );
+    assert!(text.contains("bad sensor path"));
+}
+
+#[test]
+fn duplicate_id_message_shows_a_shortened_id() {
+    let mut v = base_value();
+    let long = "x".repeat(5000);
+    v["page"]["rows"][0]["id"] = json!(long.clone());
+    v["page"]["rows"][1]["id"] = json!(long);
+    match import_value(&v) {
+        Err(ImportError::Invalid(msg)) => {
+            assert!(msg.starts_with("duplicate node id `"), "{msg}");
+            assert!(msg.chars().count() < 100, "{msg}");
+            assert!(msg.contains('…'));
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    assert_eq!(cap_notice(&"é".repeat(500)).chars().count(), 201);
+}

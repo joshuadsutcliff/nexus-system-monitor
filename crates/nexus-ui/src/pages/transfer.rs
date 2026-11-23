@@ -59,10 +59,24 @@ pub enum ImportError {
     Invalid(String),
 }
 
+/// Longest error text shown to the user, in characters.
+pub const MAX_NOTICE_CHARS: usize = 200;
+
+/// Cuts `s` to [`MAX_NOTICE_CHARS`] characters (on a character boundary) and adds `…` when cut.
+pub fn cap_notice(s: &str) -> String {
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(MAX_NOTICE_CHARS).collect();
+    if it.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 impl From<PageParseError> for ImportError {
     fn from(e: PageParseError) -> Self {
         match e {
-            PageParseError::Json(msg) => Self::Invalid(msg),
+            PageParseError::Json(msg) => Self::Invalid(cap_notice(&msg)),
             PageParseError::WrongFormat => Self::WrongFormat,
             PageParseError::BadVersion(_) => Self::BadVersion,
             PageParseError::NewerVersion => Self::NewerVersion,
@@ -88,8 +102,8 @@ pub fn import_page_bytes(bytes: &[u8], registry: &FaceRegistry) -> Result<Page, 
     let page = file.page;
     // 6 to 9. The same structure checks a local page file passes.
     store::check_page(&page, registry).map_err(|e| match e {
-        StoreError::Invalid(msg) => ImportError::Invalid(msg),
-        other => ImportError::Invalid(other.to_string()),
+        StoreError::Invalid(msg) => ImportError::Invalid(cap_notice(&msg)),
+        other => ImportError::Invalid(cap_notice(&other.to_string())),
     })?;
     // Import-only limits on the two free strings `check_page` does not bound.
     for (what, value) in [
@@ -113,7 +127,7 @@ pub fn import_page_bytes(bytes: &[u8], registry: &FaceRegistry) -> Result<Page, 
 pub fn read_import_file(path: &Path, registry: &FaceRegistry) -> Result<Page, ImportError> {
     let bytes = store::read_bounded(path).map_err(|e| match e {
         StoreError::TooLarge => ImportError::TooLarge,
-        other => ImportError::Io(other.to_string()),
+        other => ImportError::Io(cap_notice(&other.to_string())),
     })?;
     import_page_bytes(&bytes, registry)
 }

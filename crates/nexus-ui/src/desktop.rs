@@ -2277,9 +2277,19 @@ impl GuiApp {
     }
 
     /// Writes export bytes (tmp file and rename). Adds `.nexuspage` to a path with no
-    /// extension. Returns the written path.
+    /// extension. Returns the written path. When the extension was added and that file
+    /// already exists, nothing is written: the OS dialog confirmed only the name without it.
     fn write_page_export(bytes: &[u8], path: PathBuf) -> Result<PathBuf, String> {
-        let path = crate::pages::transfer::with_page_extension(path);
+        let chosen = path;
+        let path = crate::pages::transfer::with_page_extension(chosen.clone());
+        if path != chosen && path.exists() {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            return Err(format!(
+                "A file named {name} already exists. Export again and pick that name to replace it."
+            ));
+        }
         match crate::pages::transfer::write_export(&path, bytes) {
             Ok(()) => {
                 eprintln!("nexus: pages: exported a page to {}", path.display());
@@ -2349,7 +2359,7 @@ impl GuiApp {
     fn show_page_notice(&mut self, title: &str, text: String) {
         self.page_dialog = Some(PageDialog::Notice {
             title: title.to_string(),
-            text,
+            text: crate::pages::transfer::cap_notice(&text),
         });
     }
 
