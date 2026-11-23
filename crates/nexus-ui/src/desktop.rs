@@ -555,13 +555,47 @@ enum EditIntent {
 /// What the edit drawer shows (one drawer pattern for the page and for tiles).
 #[derive(Debug, Clone, PartialEq)]
 enum PageDrawer {
+    Page,
     Tile(crate::pages::model::NodeId),
 }
 
 /// An edit action collected while the page draws; applied after the loop.
 #[derive(Debug, Clone)]
 enum PageEditOp {
+    SelectRow(crate::pages::model::NodeId),
     SelectTile(crate::pages::model::NodeId),
+    RemoveRow(crate::pages::model::NodeId),
+    MoveRow {
+        id: crate::pages::model::NodeId,
+        target: crate::pages::model::NodeId,
+    },
+    AddColumn(crate::pages::model::NodeId),
+    RemoveColumn(crate::pages::model::NodeId),
+    AddSection(crate::pages::model::NodeId),
+    RemoveSection(crate::pages::model::NodeId),
+    AddTile(crate::pages::model::NodeId),
+    MoveTile {
+        id: crate::pages::model::NodeId,
+        section: crate::pages::model::NodeId,
+        before: Option<crate::pages::model::NodeId>,
+    },
+}
+
+/// Drag payloads of the page editor. The mutation runs on release only.
+#[derive(Debug, Clone)]
+struct RowDrag(crate::pages::model::NodeId);
+#[derive(Debug, Clone)]
+struct TileDrag(crate::pages::model::NodeId);
+
+/// The payload released over `resp`, taken only when it has type `T`. egui's take removes
+/// the payload before the type check, so an unguarded call for the wrong type would destroy
+/// a row drag released over a section or a tile.
+fn release_payload<T: std::any::Any + Send + Sync>(resp: &egui::Response) -> Option<Arc<T>> {
+    if egui::DragAndDrop::has_payload_of_type::<T>(&resp.ctx) {
+        resp.dnd_release_payload::<T>()
+    } else {
+        None
+    }
 }
 
 struct GuiApp {
@@ -621,6 +655,8 @@ struct GuiApp {
     page_editor: crate::pages::edit::PageEditor<EditIntent>,
     /// What the right drawer shows while editing: the page settings or one tile.
     page_drawer: Option<PageDrawer>,
+    /// The row Add Row and Add Title insert below. `None` appends at the end.
+    selected_row: Option<crate::pages::model::NodeId>,
     /// Set when a Quit intent completes after a Save or Discard prompt.
     pending_quit: bool,
     /// Page store folder, derived from the resolved preferences path (Edit Page spec, PR 5).
@@ -1153,6 +1189,7 @@ impl GuiApp {
             perf_core_sparklines: Vec::new(),
             page_editor: crate::pages::edit::PageEditor::default(),
             page_drawer: None,
+            selected_row: None,
             pending_quit: false,
             pages_dir,
             dashboard_page,
@@ -1722,6 +1759,7 @@ impl GuiApp {
     fn begin_page_edit(&mut self) {
         self.page_editor.begin(&self.dashboard_page);
         self.page_drawer = None;
+        self.selected_row = None;
         self.refresh_page_view(true);
     }
 
@@ -1762,6 +1800,7 @@ impl GuiApp {
 
     fn after_page_edit_closed(&mut self) {
         self.page_drawer = None;
+        self.selected_row = None;
         self.refresh_page_view(true);
     }
 
@@ -2287,39 +2326,6 @@ impl GuiApp {
                 }
             }
         });
-
-        // Page edit shortcuts: Cmd/Ctrl+Z, Shift+Cmd/Ctrl+Z and Esc, only when no text field
-        // has focus and no prompt or palette is open.
-        if self.page_editor.is_editing()
-            && !self.page_editor.is_confirming()
-            && esc_was_free
-            && !self.command_palette_open
-            && self.active_view == GuiView::Dest(Destination::Summary)
-            && !ui.ctx().egui_wants_keyboard_input()
-        {
-            // Esc is consumed so the ConfirmLeave modal it may open does not read the same
-            // press as its own close (Keep editing).
-            let (redo, undo, esc) = ui.ctx().input_mut(|i| {
-                let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z);
-                let undo = i.consume_key(egui::Modifiers::COMMAND, Key::Z);
-                (
-                    redo,
-                    undo,
-                    i.consume_key(egui::Modifiers::NONE, Key::Escape),
-                )
-            });
-            if redo {
-                self.page_edit_redo();
-            } else if undo {
-                self.page_edit_undo();
-            }
-            if redo || undo {
-                self.drop_stale_page_selection();
-            }
-            if esc {
-                self.leave_page_edit(EditIntent::CloseEditor);
-            }
-        }
 
         // Fullscreen F12 VFD Vector Tunnel Screensaver with 5s honesty & 8s auto-fade HUD
         if self.screensaver_active {
@@ -3074,6 +3080,41 @@ impl GuiApp {
         self.draw_process_dialogs(&update_ctx);
         self.draw_process_confirm(&update_ctx);
 
+        // Page edit shortcuts: Cmd/Ctrl+Z, Shift+Cmd/Ctrl+Z and Esc. They run after every
+        // dialog and modal of the frame, so a dialog that closes on Esc takes the key first,
+        // and only when no text field has focus and no popup, prompt or palette is open.
+        if self.page_editor.is_editing()
+            && !self.page_editor.is_confirming()
+            && esc_was_free
+            && !self.command_palette_open
+            && self.active_view == GuiView::Dest(Destination::Summary)
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !ui.ctx().any_popup_open()
+        {
+            // Esc is consumed so the ConfirmLeave modal it may open does not read the same
+            // press as its own close (Keep editing).
+            let (redo, undo, esc) = ui.ctx().input_mut(|i| {
+                let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z);
+                let undo = i.consume_key(egui::Modifiers::COMMAND, Key::Z);
+                (
+                    redo,
+                    undo,
+                    i.consume_key(egui::Modifiers::NONE, Key::Escape),
+                )
+            });
+            if redo {
+                self.page_edit_redo();
+            } else if undo {
+                self.page_edit_undo();
+            }
+            if redo || undo {
+                self.drop_stale_page_selection();
+            }
+            if esc {
+                self.leave_page_edit(EditIntent::CloseEditor);
+            }
+        }
+
         // Navigation guard: any path that switched away from the Dashboard this frame while
         // its page is in Editing goes through ConfirmLeave (no path commits silently).
         if self.page_editor.is_editing()
@@ -3722,7 +3763,10 @@ impl GuiApp {
             .show(ui, |ui| {
                 hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    let heading = "Configure Tile";
+                    let heading = match &target {
+                        PageDrawer::Page => "Configure Page",
+                        PageDrawer::Tile(_) => "Configure Tile",
+                    };
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(heading)
@@ -3738,16 +3782,80 @@ impl GuiApp {
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
                         .id_salt("page_edit_drawer_scroll")
-                        .show(ui, |ui| {
-                            let PageDrawer::Tile(id) = &target;
-                            if !self.draw_tile_config_fields(ui, id) {
-                                close = true;
+                        .show(ui, |ui| match &target {
+                            PageDrawer::Page => self.draw_page_config_fields(ui),
+                            PageDrawer::Tile(id) => {
+                                if !self.draw_tile_config_fields(ui, id) {
+                                    close = true;
+                                }
                             }
                         });
                 });
             });
         if close {
             self.page_drawer = None;
+        }
+    }
+
+    /// Configure Page: title, icon, margin and load mode, all staged.
+    fn draw_page_config_fields(&mut self, ui: &mut egui::Ui) {
+        use crate::pages::model::{LoadMode, PageMargin};
+        let Some(page) = self.page_editor.session().map(|s| s.current()) else {
+            return;
+        };
+        let mut title = page.title.clone();
+        let mut icon = page.icon.clone().unwrap_or_default();
+        let (old_margin, old_load) = (page.margin, page.load);
+        let (mut margin, mut load) = (old_margin, old_load);
+
+        ui.label("Title");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut title)
+                .char_limit(crate::pages::store::MAX_TEXT_CHARS)
+                .desired_width(f32::INFINITY),
+        );
+        if r.changed() {
+            self.page_edit_mutate_coalesced(r.id, move |p| p.title = title);
+        }
+        self.end_page_gesture_if(&r);
+
+        ui.label("Icon");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut icon)
+                .char_limit(crate::pages::store::MAX_TEXT_CHARS)
+                .hint_text("gauge")
+                .desired_width(f32::INFINITY),
+        );
+        if r.changed() {
+            let v = icon.trim().to_string();
+            self.page_edit_mutate_coalesced(r.id, move |p| {
+                p.icon = (!v.is_empty()).then_some(v);
+            });
+        }
+        self.end_page_gesture_if(&r);
+
+        ui.add_space(SPACE_SM);
+        egui::ComboBox::from_label("Margin")
+            .selected_text(format!("{margin:?}"))
+            .show_ui(ui, |ui| {
+                for m in [PageMargin::None, PageMargin::Small, PageMargin::Large] {
+                    ui.selectable_value(&mut margin, m, format!("{m:?}"));
+                }
+            });
+        egui::ComboBox::from_label("Load")
+            .selected_text(match load {
+                LoadMode::OnStart => "On start",
+                LoadMode::OnDemand => "On demand",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut load, LoadMode::OnDemand, "On demand");
+                ui.selectable_value(&mut load, LoadMode::OnStart, "On start");
+            });
+        if margin != old_margin || load != old_load {
+            self.page_edit_mutate(|p| {
+                p.margin = margin;
+                p.load = load;
+            });
         }
     }
 
@@ -4954,13 +5062,22 @@ impl GuiApp {
     }
 
     /// Draws the Dashboard page rows from the cached view-model. Reads only; no expansion and
-    /// no page clone per frame. In Editing a click on a tile selects it for the tile drawer.
+    /// no page clone per frame. In Editing it adds the edit chrome (row, column and section
+    /// controls, drag handles) and applies the collected actions after the loop.
     fn draw_dashboard_page(&mut self, ui: &mut egui::Ui, positional: bool, accent: Color32) {
         use crate::pages::view::ResolvedRow;
         let view = Arc::clone(&self.page_view);
         let editing = self.page_editor.is_editing();
         let mut ops: Vec<PageEditOp> = Vec::new();
-        for row in &view.rows {
+        for (ri, row) in view.rows.iter().enumerate() {
+            let Some(row_id) = view.row_ids.get(ri) else {
+                continue;
+            };
+            if editing {
+                self.draw_edit_row(ui, row_id, row, positional, accent, &mut ops);
+                ui.add_space(SPACE_SM);
+                continue;
+            }
             match row {
                 ResolvedRow::Title(text) => {
                     ui.label(RichText::new(text.as_str()).strong().color(accent));
@@ -4976,9 +5093,95 @@ impl GuiApp {
             }
         }
         if editing && view.rows.is_empty() {
-            ui.label(RichText::new("This page has no rows.").weak());
+            ui.label(RichText::new("This page has no rows. Use Add Row or Add Title.").weak());
         }
         self.apply_page_edit_ops(ops);
+    }
+
+    /// One row in Editing: an outlined drop zone with a drag handle and the row controls.
+    fn draw_edit_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        row_id: &crate::pages::model::NodeId,
+        row: &crate::pages::view::ResolvedRow,
+        positional: bool,
+        accent: Color32,
+        ops: &mut Vec<PageEditOp>,
+    ) {
+        use crate::pages::view::ResolvedRow;
+        let selected = self.selected_row.as_ref() == Some(row_id);
+        let stroke = if selected {
+            egui::Stroke::new(1.5, accent)
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        let frame = egui::Frame::new()
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(6));
+        let zone = frame.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.dnd_drag_source(
+                    egui::Id::unique(("nexus_page_row_drag", row_id.as_str())),
+                    RowDrag(row_id.clone()),
+                    |ui| {
+                        ui.label(RichText::new("Drag row").weak());
+                    },
+                )
+                .response
+                .on_hover_text("Drag onto another row to move this row there");
+                let label = match row {
+                    ResolvedRow::Title(_) => "Title row",
+                    ResolvedRow::Tiles(_) => "Row",
+                };
+                if ui
+                    .selectable_label(selected, label)
+                    .on_hover_text("Add Row and Add Title insert below the selected row")
+                    .clicked()
+                {
+                    ops.push(PageEditOp::SelectRow(row_id.clone()));
+                }
+                if matches!(row, ResolvedRow::Tiles(_)) && ui.small_button("Add column").clicked() {
+                    ops.push(PageEditOp::AddColumn(row_id.clone()));
+                }
+                if ui.small_button("Remove row").clicked() {
+                    ops.push(PageEditOp::RemoveRow(row_id.clone()));
+                }
+            });
+            match row {
+                ResolvedRow::Title(text) => {
+                    let mut t = text.clone();
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut t)
+                            .char_limit(crate::pages::store::MAX_TEXT_CHARS)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if r.changed() {
+                        let rid = row_id.clone();
+                        self.page_edit_mutate_coalesced(r.id, move |p| {
+                            crate::pages::edit::set_title_text(p, &rid, &t);
+                        });
+                    }
+                    self.end_page_gesture_if(&r);
+                }
+                ResolvedRow::Tiles(cols) => {
+                    if cols.is_empty() {
+                        ui.label(RichText::new("No columns. Use Add column.").weak());
+                    } else {
+                        self.draw_tiles_row(ui, cols, positional, accent, ops);
+                    }
+                }
+            }
+        });
+        if let Some(p) = release_payload::<RowDrag>(&zone.response)
+            && p.0 != *row_id
+        {
+            ops.push(PageEditOp::MoveRow {
+                id: p.0.clone(),
+                target: row_id.clone(),
+            });
+        }
     }
 
     /// The columns of a Tiles row: `ui.columns` for equal weights (parity), weighted widths
@@ -5046,51 +5249,169 @@ impl GuiApp {
             return;
         }
 
-        // Editing: a click on a tile selects it and opens the tile drawer.
-        let mut first = true;
-        for tile in col.sections.iter().flatten() {
-            if !first {
-                ui.add_space(SPACE_SM);
+        // Editing: column controls, then each section as a tile drop zone.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Width").weak());
+            let mut w = col.weight;
+            let r = ui
+                .add(egui::DragValue::new(&mut w).range(1..=12))
+                .on_hover_text("Relative column width, 1 to 12");
+            if w != col.weight {
+                let cid = col.id.clone();
+                self.page_edit_mutate_coalesced(r.id, move |p| {
+                    crate::pages::edit::set_column_weight(p, &cid, w);
+                });
             }
-            first = false;
-            let selected = matches!(&self.page_drawer, Some(PageDrawer::Tile(t)) if *t == tile.id);
-            let inner = ui.scope(|ui| self.draw_page_tile(ui, tile, positional, accent));
-            let rect = inner.response.rect;
-            let resp = ui.interact(
-                rect,
-                egui::Id::unique(("nexus_page_tile_select", tile.id.as_str())),
-                egui::Sense::click(),
-            );
-            if selected {
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(8),
-                    egui::Stroke::new(2.0, accent),
-                    egui::StrokeKind::Outside,
-                );
+            self.end_page_gesture_if(&r);
+            if ui.small_button("Add section").clicked() {
+                ops.push(PageEditOp::AddSection(col.id.clone()));
             }
-            if resp.clicked() {
-                ops.push(PageEditOp::SelectTile(tile.id.clone()));
+            if ui.small_button("Remove column").clicked() {
+                ops.push(PageEditOp::RemoveColumn(col.id.clone()));
             }
+        });
+        if col.sections.is_empty() {
+            ui.label(RichText::new("No sections. Use Add section.").weak());
+        }
+        for (tiles, sid) in col.sections.iter().zip(col.section_ids.iter()) {
+            let frame = egui::Frame::new()
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(4));
+            let mut tile_drop = false;
+            let zone = frame.show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if tiles.is_empty() {
+                    ui.label(RichText::new("Empty section. Drop a tile here.").weak());
+                }
+                for tile in tiles {
+                    let selected =
+                        matches!(&self.page_drawer, Some(PageDrawer::Tile(t)) if *t == tile.id);
+                    ui.horizontal(|ui| {
+                        ui.dnd_drag_source(
+                            egui::Id::unique(("nexus_page_tile_drag", tile.id.as_str())),
+                            TileDrag(tile.id.clone()),
+                            |ui| {
+                                ui.label(RichText::new("Drag tile").weak());
+                            },
+                        )
+                        .response
+                        .on_hover_text("Drag onto a tile or a section to move this tile");
+                        if ui.selectable_label(selected, "Configure").clicked() {
+                            ops.push(PageEditOp::SelectTile(tile.id.clone()));
+                        }
+                    });
+                    let inner = ui.scope(|ui| self.draw_page_tile(ui, tile, positional, accent));
+                    let rect = inner.response.rect;
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::unique(("nexus_page_tile_select", tile.id.as_str())),
+                        egui::Sense::click(),
+                    );
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(8),
+                            egui::Stroke::new(2.0, accent),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    if resp.clicked() {
+                        ops.push(PageEditOp::SelectTile(tile.id.clone()));
+                    }
+                    if let Some(p) = release_payload::<TileDrag>(&resp) {
+                        tile_drop = true;
+                        if p.0 != tile.id {
+                            ops.push(PageEditOp::MoveTile {
+                                id: p.0.clone(),
+                                section: sid.clone(),
+                                before: Some(tile.id.clone()),
+                            });
+                        }
+                    }
+                    ui.add_space(SPACE_SM);
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Add tile").clicked() {
+                        ops.push(PageEditOp::AddTile(sid.clone()));
+                    }
+                    if ui.small_button("Remove section").clicked() {
+                        ops.push(PageEditOp::RemoveSection(sid.clone()));
+                    }
+                });
+            });
+            if !tile_drop && let Some(p) = release_payload::<TileDrag>(&zone.response) {
+                ops.push(PageEditOp::MoveTile {
+                    id: p.0.clone(),
+                    section: sid.clone(),
+                    before: None,
+                });
+            }
+            ui.add_space(SPACE_SM);
         }
     }
 
     /// Applies the edit actions collected while drawing. Each is one staged mutation and one
     /// undo entry. Drag moves run here, on release only.
     fn apply_page_edit_ops(&mut self, ops: Vec<PageEditOp>) {
+        use crate::pages::edit as ed;
         for op in ops {
             match op {
+                PageEditOp::SelectRow(id) => {
+                    self.selected_row = if self.selected_row.as_ref() == Some(&id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
+                }
                 PageEditOp::SelectTile(id) => {
                     self.app.process_table.inspector_open = false;
                     self.page_drawer = Some(PageDrawer::Tile(id));
+                }
+                PageEditOp::RemoveRow(id) => {
+                    self.page_edit_mutate(|p| ed::remove_row(p, &id));
+                }
+                PageEditOp::MoveRow { id, target } => {
+                    self.page_edit_mutate(|p| {
+                        ed::row_index(p, &target).is_some_and(|to| ed::move_row(p, &id, to))
+                    });
+                }
+                PageEditOp::AddColumn(row) => {
+                    self.page_edit_mutate(|p| ed::add_column(p, &row));
+                }
+                PageEditOp::RemoveColumn(id) => {
+                    self.page_edit_mutate(|p| ed::remove_column(p, &id));
+                }
+                PageEditOp::AddSection(col) => {
+                    self.page_edit_mutate(|p| ed::add_section(p, &col));
+                }
+                PageEditOp::RemoveSection(id) => {
+                    self.page_edit_mutate(|p| ed::remove_section(p, &id));
+                }
+                PageEditOp::AddTile(sec) => {
+                    if let Some(Some(id)) =
+                        self.page_edit_mutate(|p| ed::add_tile(p, &sec, ed::new_tile()))
+                    {
+                        self.page_drawer = Some(PageDrawer::Tile(id));
+                    }
+                }
+                PageEditOp::MoveTile {
+                    id,
+                    section,
+                    before,
+                } => {
+                    self.page_edit_mutate(|p| ed::move_tile(p, &id, &section, before.as_ref()));
                 }
             }
         }
         self.drop_stale_page_selection();
     }
 
-    /// Closes the tile drawer when its tile no longer exists (after a remove, an undo or a
-    /// redo).
+    /// Closes the tile drawer and clears the row selection when their node no longer exists
+    /// (after a remove, an undo or a redo).
     fn drop_stale_page_selection(&mut self) {
         let Some(page) = self.page_editor.session().map(|s| s.current()) else {
             return;
@@ -5100,10 +5421,15 @@ impl GuiApp {
         {
             self.page_drawer = None;
         }
+        if let Some(id) = &self.selected_row
+            && crate::pages::edit::row_index(page, id).is_none()
+        {
+            self.selected_row = None;
+        }
     }
 
-    /// The edit toolbar: Save, Discard and the "More" menu with Undo, Redo and Reset to
-    /// template. Add Row, Add Title and Configure Page join in PR 5 part 4.
+    /// The edit toolbar (spec: exactly 5 controls plus a sixth "More" menu with Undo, Redo
+    /// and Reset to template).
     fn draw_page_edit_toolbar(&mut self, ui: &mut egui::Ui, accent: Color32) {
         let dirty = self.page_editor.is_dirty();
         let (can_undo, can_redo) = self
@@ -5114,8 +5440,10 @@ impl GuiApp {
             .page_editor
             .session()
             .map_or(0, |s| crate::pages::edit::tile_count(s.current()));
-        let (mut save, mut discard) = (false, false);
+        let (mut save, mut discard, mut add_row, mut add_title, mut configure) =
+            (false, false, false, false, false);
         let (mut undo, mut redo, mut reset) = (false, false, false);
+        let page_drawer_open = self.page_drawer == Some(PageDrawer::Page);
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
             .stroke(egui::Stroke::new(1.0, accent))
@@ -5139,6 +5467,14 @@ impl GuiApp {
                     discard = ui
                         .button("Discard")
                         .on_hover_text("Drop every change since Edit")
+                        .clicked();
+                    add_row = ui
+                        .button("Add Row")
+                        .on_hover_text("Insert a row below the selected row, or at the end")
+                        .clicked();
+                    add_title = ui.button("Add Title").clicked();
+                    configure = ui
+                        .selectable_label(page_drawer_open, "Configure Page")
                         .clicked();
                     ui.menu_button("More", |ui| {
                         let cmd = if cfg!(target_os = "macos") {
@@ -5197,6 +5533,27 @@ impl GuiApp {
         if discard {
             self.discard_page_edit();
             return;
+        }
+        let after = self.selected_row.clone();
+        if add_row
+            && let Some(Some(id)) =
+                self.page_edit_mutate(|p| crate::pages::edit::add_row(p, after.as_ref()))
+        {
+            self.selected_row = Some(id);
+        }
+        if add_title
+            && let Some(Some(id)) = self.page_edit_mutate(|p| {
+                crate::pages::edit::add_title_row(p, after.as_ref(), "New title")
+            })
+        {
+            self.selected_row = Some(id);
+        }
+        if configure {
+            self.page_drawer = if page_drawer_open {
+                None
+            } else {
+                Some(PageDrawer::Page)
+            };
         }
         if undo {
             self.page_edit_undo();
