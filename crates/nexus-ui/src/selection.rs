@@ -159,6 +159,18 @@ mod tests {
     }
 
     #[test]
+    fn every_selected_row_reports_contained_for_highlighting() {
+        let mut s = SelectionSet::default();
+        s.click(&1, PLAIN, &order());
+        s.click(&3, SHIFT, &order());
+        // Row highlight uses `contains`, not the primary key alone.
+        for k in [1, 2, 3] {
+            assert!(s.contains(&k), "row {k} must be highlighted");
+        }
+        assert!(!s.contains(&4));
+    }
+
+    #[test]
     fn shift_without_anchor_acts_as_plain_click() {
         let mut s = SelectionSet::default();
         s.click(&3, SHIFT, &order());

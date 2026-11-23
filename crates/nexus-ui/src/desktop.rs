@@ -6157,8 +6157,11 @@ impl GuiApp {
                             ui.end_row();
 
                             for row in rows.iter().take(60) {
-                                let is_sel =
-                                    self.app.process_table.selected_key == Some(row.snapshot.key);
+                                let is_sel = self
+                                    .app
+                                    .process_table
+                                    .selection
+                                    .contains(&row.snapshot.key);
                                 let name_color = if row.exited_wash.is_some() {
                                     hig_red(ui)
                                 } else if row.rank_glow_rgba.is_some() {
@@ -8310,12 +8313,14 @@ impl GuiApp {
             ui.add_space(SPACE_SM);
             ui.label(p.action.effect());
             ui.add_space(SPACE_SM);
-            for (key, name) in p.targets.iter().take(8) {
-                ui.label(format!("{name}  (PID {})", key.pid));
-            }
-            if p.targets.len() > 8 {
-                ui.label(format!("and {} more", p.targets.len() - 8));
-            }
+            egui::ScrollArea::vertical()
+                .id_salt("process_confirm_targets")
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for (key, name) in &p.targets {
+                        ui.label(format!("{name}  (PID {})", key.pid));
+                    }
+                });
             if let Some(n) = p.priority {
                 ui.label(format!("Nice value: {n:+}"));
             }
