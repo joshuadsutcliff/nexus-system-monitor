@@ -1,6 +1,6 @@
 use std::fs;
 
-use update_feed::{Config, build_feed, rfc3339};
+use update_feed::{Config, build_feed, parse_exclude_keys, rfc3339};
 
 fn setup(tag: &str) -> (std::path::PathBuf, minisign::KeyPair, Config) {
     let root = std::env::temp_dir().join(format!("update-feed-test-{tag}-{}", std::process::id()));
@@ -28,6 +28,7 @@ fn setup(tag: &str) -> (std::path::PathBuf, minisign::KeyPair, Config) {
         base_url: "https://example.test/dl/".into(),
         secret_key_file: sk_path,
         out_dir: out,
+        exclude_keys: Vec::new(),
     };
     (root, kp, cfg)
 }
@@ -83,4 +84,30 @@ fn tampered_feed_fails() {
 fn rfc3339_known_values() {
     assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
     assert_eq!(rfc3339(1_795_305_600), "2026-11-22T00:00:00Z");
+}
+
+#[test]
+fn excluded_keys_are_dropped_but_others_stay() {
+    let (root, kp, mut cfg) = setup("excl");
+    cfg.exclude_keys = parse_exclude_keys(
+        "# comment\nwindows-x86_64-portable  # trailing\n\nlinux-x86_64-portable\n",
+    );
+    assert_eq!(
+        cfg.exclude_keys,
+        ["windows-x86_64-portable", "linux-x86_64-portable"]
+    );
+    let n = build_feed(&cfg).unwrap();
+    assert_eq!(n, 1);
+    let bytes = fs::read(cfg.out_dir.join("latest.json")).unwrap();
+    let sig = fs::read_to_string(cfg.out_dir.join("latest.json.minisig")).unwrap();
+    let feed = nexus_update::feed::parse_and_verify(&bytes, &sig, &kp.pk.to_base64()).unwrap();
+    assert!(!feed.assets.contains_key("windows-x86_64-portable"));
+    assert!(feed.assets.contains_key("linux-x86_64-appimage"));
+    // The excluded asset file itself is untouched in the assets dir.
+    assert!(
+        cfg.assets_dir
+            .join("NexusMonitor-Windows-Portable-9.9.9.zip")
+            .is_file()
+    );
+    let _ = fs::remove_dir_all(root);
 }

@@ -184,6 +184,9 @@ jobs:
         run: |
           $v = "${{ steps.ver.outputs.VERSION }}"
           New-Item -ItemType Directory -Force -Path dist/out | Out-Null
+          # Ownership marker: the in-app updater swaps a portable folder only if it has this.
+          New-Item -ItemType File -Force -Path dist/stage/win-x64-ui/.nexus-portable | Out-Null
+          New-Item -ItemType File -Force -Path dist/stage/win-arm64-ui/.nexus-portable | Out-Null
           Compress-Archive -Path dist/stage/win-x64-ui/*   -DestinationPath "dist/out/NexusMonitor-Windows-Portable-$v.zip" -Force
           Compress-Archive -Path dist/stage/win-arm64-ui/* -DestinationPath "dist/out/NexusMonitor-Windows-ARM-Portable-$v.zip" -Force
           Compress-Archive -Path dist/stage/win-x64-cli/*  -DestinationPath "dist/out/NexusCLI-Windows-$v.zip" -Force
@@ -675,7 +678,24 @@ jobs:
             --notes-file "${RUNNER_TEMP}/feed-notes.md" \
             --base-url "https://github.com/joshuadsutcliff/nexus-system-monitor/releases/download/${TAG_NAME}" \
             --secret-key-file "${KEY_FILE}" \
-            --out-dir feed-out
+            --out-dir feed-out \
+            --exclude-keys-file packaging/feed-exclude-keys.txt
+          # Guard: the feed must still offer the macOS, AppImage and Windows installer updates.
+          for k in macos-aarch64-app macos-x86_64-app linux-x86_64-appimage windows-x86_64-installer windows-aarch64-installer; do
+            if ! grep -q "\"$k\"" feed-out/latest.json; then
+              echo "::error::latest.json is missing required key $k"
+              exit 1
+            fi
+          done
+          # Guard: excluded keys must be absent from the feed.
+          while IFS= read -r line; do
+            k="${line%%#*}"; k="${k//[[:space:]]/}"
+            [[ -z "$k" ]] && continue
+            if grep -q "\"$k\"" feed-out/latest.json; then
+              echo "::error::latest.json still contains excluded key $k"
+              exit 1
+            fi
+          done < packaging/feed-exclude-keys.txt
           cp feed-out/* release-assets/
 
       - name: Remove update signing key

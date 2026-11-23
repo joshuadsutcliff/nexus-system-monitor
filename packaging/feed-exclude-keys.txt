@@ -1,0 +1,9 @@
+# Feed keys omitted from latest.json (one per line, `#` starts a comment).
+# v0.9.0 portable clients would run the old unsafe folder swap if the feed
+# offered them an install. The portable assets stay attached to the GitHub
+# release for manual download; only the in-app update offer is dropped.
+# Remove these lines once most portable users run 0.9.1 or later (the first build with the sentinel).
+linux-x86_64-portable
+linux-aarch64-portable
+windows-x86_64-portable
+windows-aarch64-portable

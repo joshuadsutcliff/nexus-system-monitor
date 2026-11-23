@@ -32,6 +32,8 @@ pub struct Config {
     pub base_url: String,
     pub secret_key_file: PathBuf,
     pub out_dir: PathBuf,
+    /// Feed keys to leave out of `latest.json` (the assets stay on the release).
+    pub exclude_keys: Vec<String>,
 }
 
 /// (feed key, file name template with `{v}` for the version)
@@ -114,6 +116,10 @@ pub fn build_feed(cfg: &Config) -> Result<usize, Box<dyn std::error::Error>> {
     let base = cfg.base_url.trim_end_matches('/');
     let mut assets = BTreeMap::new();
     for (key, tmpl) in ASSET_MAP {
+        if cfg.exclude_keys.iter().any(|k| k == key) {
+            eprintln!("note: feed key {key} excluded by --exclude-keys-file");
+            continue;
+        }
         let name = tmpl.replace("{v}", &cfg.version);
         let path = cfg.assets_dir.join(&name);
         if !path.is_file() {
@@ -144,6 +150,15 @@ pub fn build_feed(cfg: &Config) -> Result<usize, Box<dyn std::error::Error>> {
     fs::write(cfg.out_dir.join("latest.json"), &json)?;
     fs::write(cfg.out_dir.join("latest.json.minisig"), sign(&sk, &json)?)?;
     Ok(count)
+}
+
+/// Parse an exclude-keys file: one feed key per line, `#` starts a comment.
+pub fn parse_exclude_keys(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn read_notes(path: &Path) -> std::io::Result<String> {

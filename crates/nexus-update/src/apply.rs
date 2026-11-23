@@ -495,6 +495,8 @@ mod windows_impl {
     }
 
     fn swap_portable(zip: &Path, dir: &Path, stamp: u64) -> Result<(), UpdateError> {
+        // Refuse before touching anything: the folder must be one this app owns.
+        super::check_portable_target(dir)?;
         let name = dir
             .file_name()
             .ok_or_else(|| UpdateError::Install("bad install folder".into()))?
@@ -930,7 +932,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[cfg(unix)]
     #[test]
     fn check_portable_target_needs_sentinel() {
         let base = std::env::temp_dir().join(format!("nexus-sent-test-{}", std::process::id()));
@@ -939,6 +940,17 @@ mod tests {
         assert!(check_portable_target(&base).is_err());
         std::fs::write(base.join(PORTABLE_SENTINEL), "").unwrap();
         assert!(check_portable_target(&base).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_portable_target_rejects_sentinel_directory() {
+        // The Windows helper's swap_portable calls this guard first; a
+        // directory named like the marker must not count as ownership.
+        let base = std::env::temp_dir().join(format!("nexus-sentdir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(PORTABLE_SENTINEL)).unwrap();
+        assert!(check_portable_target(&base).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
