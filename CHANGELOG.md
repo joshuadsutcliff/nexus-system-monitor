@@ -2,6 +2,19 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.9.1] - 2026-11-23
+
+### Highlights
+- **Linux NVIDIA GPU sensors:** NVIDIA GPU sensors now work on Linux through `nvidia-smi`.
+- **CPU temperature:** CPU temperature comes from k10temp Tdie/Tctl or coretemp.
+- **Per-disk used percent:** Each disk shows its used percent. The root disk is first.
+- **Suspend/Resume fix:** The Linux Suspend/Resume signal now works correctly.
+- **TUI version:** The TUI header shows the real version.
+- **Updater hardening:** The updater uses a private download folder and a safer hand-off. Portable updates touch only shipped files.
+- **Portable feed keys:** The portable feed keys are renamed.
+
+**Full Changelog**: https://github.com/joshuadsutcliff/nexus-system-monitor/compare/v0.9.0...v0.9.1
+
 ## [v0.9.0] - 2026-11-22
 
 ### Highlights
