@@ -76,7 +76,11 @@ pub const SCRIPT_DIR_PREFIX: &str = "nexus-update-";
 /// (for example a shared one) is left alone.
 const UNIX_SELF_CLEANUP: &str = "SELF_DIR=\"$(dirname \"$0\")\"\n\
 case \"$(basename \"$SELF_DIR\")\" in\n\
-\x20 nexus-update-[0-9]*-[0-9]*) rm -rf -- \"$SELF_DIR\" ;;\n\
+\x20 nexus-update-[0-9]*-[0-9]*)\n\
+\x20   case \"$(basename \"$SELF_DIR\")\" in\n\
+\x20     *[!0-9-]*) ;;\n\
+\x20     nexus-update-*) rm -rf -- \"$SELF_DIR\" ;;\n\
+\x20   esac ;;\n\
 esac\n";
 
 /// Render the POSIX sh hand-off script (pure).
@@ -252,6 +256,12 @@ pub fn is_helper_copy(p: &Path) -> bool {
         let n = n.to_string_lossy().to_ascii_lowercase();
         n.starts_with(HELPER_COPY_PREFIX) && n.ends_with(".exe")
     })
+}
+
+/// True when the self-delete command line is safe for `exe`. `cmd` expands
+/// `%NAME%` inside the command line, so a path with `%` is never scheduled.
+pub fn self_delete_path_ok(exe: &Path) -> bool {
+    !exe.to_string_lossy().contains('%')
 }
 
 /// `cmd /C` command line that waits about 3 seconds, then deletes `exe`.
@@ -451,13 +461,17 @@ mod windows_impl {
             super::append_log(log, "self-delete skipped: not a helper temp copy");
             return;
         }
+        if !super::self_delete_path_ok(&exe) {
+            super::append_log(log, "self-delete skipped: helper path contains '%'");
+            return;
+        }
         let r = Command::new("cmd")
             .arg("/C")
             .raw_arg(super::self_delete_cmdline(&exe))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn();
         match r {
             Ok(_) => super::append_log(log, "scheduled deletion of the helper temp copy"),
@@ -674,6 +688,8 @@ mod tests {
         assert!(!run_cleanup_in("Downloads"));
         assert!(!run_cleanup_in("nexus-update-dl-4242-1700000000"));
         assert!(!run_cleanup_in("nexus-update-"));
+        assert!(!run_cleanup_in("nexus-update-9x-9y"));
+        assert!(!run_cleanup_in("nexus-update-12-3x"));
     }
 
     #[test]
@@ -702,6 +718,16 @@ mod tests {
         let c = self_delete_cmdline(Path::new("C:\\Temp\\nexus-update-helper-9.exe"));
         assert!(c.contains("del /f /q \"C:\\Temp\\nexus-update-helper-9.exe\""));
         assert!(c.starts_with("ping -n 4"));
+    }
+
+    #[test]
+    fn self_delete_skipped_for_percent_paths() {
+        assert!(self_delete_path_ok(Path::new(
+            "C:\\Temp\\nexus-update-helper-9.exe"
+        )));
+        assert!(!self_delete_path_ok(Path::new(
+            "C:\\Users\\%USERNAME%\\nexus-update-helper-9.exe"
+        )));
     }
 
     #[test]
