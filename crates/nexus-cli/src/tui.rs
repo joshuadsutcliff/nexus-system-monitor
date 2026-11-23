@@ -350,15 +350,10 @@ pub fn draw_tui_frame(f: &mut Frame<'_>, state: &mut TuiState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(
-                    " Nexus System Monitor v0.8.3 | Mode: {} | GamingMode: {} | Gen: {} ",
-                    state.app.theme.display_mode.title(),
-                    if state.gaming_mode.active {
-                        "ON"
-                    } else {
-                        "OFF"
-                    },
-                    state.snapshot.generation
+                .title(tui_header_title(
+                    state.app.theme.display_mode,
+                    state.gaming_mode.active,
+                    state.snapshot.generation,
                 ))
                 .border_style(Style::default().fg(accent)),
         )
@@ -445,6 +440,20 @@ pub fn draw_tui_frame(f: &mut Frame<'_>, state: &mut TuiState) {
             .border_style(Style::default().fg(accent)),
     );
     f.render_widget(footer, chunks[3]);
+}
+
+fn tui_header_title(
+    display_mode: DisplayMode,
+    gaming_mode_active: bool,
+    generation: u64,
+) -> String {
+    format!(
+        " Nexus System Monitor v{} | Mode: {} | GamingMode: {} | Gen: {} ",
+        env!("CARGO_PKG_VERSION"),
+        display_mode.title(),
+        if gaming_mode_active { "ON" } else { "OFF" },
+        generation
+    )
 }
 
 fn draw_summary_health_pane(f: &mut Frame<'_>, area: Rect, state: &mut TuiState, accent: Color) {
@@ -899,5 +908,17 @@ fn metric_gib(m: &Metric<f64>) -> f64 {
     match m.reading {
         MetricReading::Measured { value, .. } => value / (1024.0 * 1024.0 * 1024.0),
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_contains_cargo_package_version() {
+        let header = tui_header_title(DisplayMode::Color, false, 1);
+
+        assert!(header.contains(env!("CARGO_PKG_VERSION")));
     }
 }
