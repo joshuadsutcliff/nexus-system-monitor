@@ -1,7 +1,7 @@
 use crate::faces::{
-    ColumnDisplayStyle, TableColumnConfig, WorkspaceProfile, default_app_columns,
-    default_process_columns,
+    ColumnDisplayStyle, TableColumnConfig, default_app_columns, default_process_columns,
 };
+use crate::pages::legacy::LegacyWorkspace;
 use crate::theme::{CrystalGlassPreset, ThemeEngine, ThemePresetMetadata};
 use compact_str::CompactString;
 use nexus_automation::ProcessRule;
@@ -44,14 +44,14 @@ fn default_one_f32() -> f32 {
 
 /// Parses `workspaceProfile` through a `serde_json::Value`. Any error logs and yields `None`
 /// instead of failing the whole preferences file.
-fn lenient_workspace_profile<'de, D>(d: D) -> Result<Option<WorkspaceProfile>, D::Error>
+fn lenient_workspace_profile<'de, D>(d: D) -> Result<Option<LegacyWorkspace>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let raw = Option::<serde_json::Value>::deserialize(d)?;
     match raw {
         None | Some(serde_json::Value::Null) => Ok(None),
-        Some(v) => match serde_json::from_value::<WorkspaceProfile>(v) {
+        Some(v) => match serde_json::from_value::<LegacyWorkspace>(v) {
             Ok(wp) => Ok(Some(wp)),
             Err(e) => {
                 eprintln!("nexus: ignoring unreadable legacy workspaceProfile: {e}");
@@ -87,11 +87,16 @@ pub struct UserPreferences {
     pub rules: Vec<ProcessRule>,
     #[serde(default)]
     pub custom_preset: Option<ThemePresetMetadata>,
-    /// Legacy page layout. Read leniently: a bad legacy page costs the page, never the rest of
-    /// the preferences (Edit Page spec, Migration step 1). The page store reads it once at the
-    /// first start of the page build and it stays as written for one release.
-    #[serde(default, deserialize_with = "lenient_workspace_profile")]
-    pub workspace_profile: Option<WorkspaceProfile>,
+    /// Legacy page layout, read only. Read leniently: a bad legacy page costs the page, never
+    /// the rest of the preferences (Edit Page spec, Migration step 1). The page store migrates
+    /// it at the first start without `pages/`. It is never written again (legacy removal, PR
+    /// 9), so the next save drops it from the file.
+    #[serde(
+        default,
+        deserialize_with = "lenient_workspace_profile",
+        skip_serializing
+    )]
+    pub workspace_profile: Option<LegacyWorkspace>,
     #[serde(default)]
     pub quiet_hours_enabled: bool,
     #[serde(default = "default_quiet_start")]
@@ -447,20 +452,57 @@ mod tests {
         assert_eq!(loaded.text_size_percent, 125);
     }
 
+    /// A `preferences.json` written by a version before the page store (schema 3): a custom
+    /// legacy page plus a key no current field names.
+    pub(crate) const LEGACY_PREFS_V3: &str =
+        include_str!("pages/testdata/legacy_preferences_v3.json");
+
     #[test]
     fn good_legacy_workspace_still_loads() {
-        let prefs = UserPreferences {
-            workspace_profile: Some(WorkspaceProfile {
-                id: CompactString::const_new("default"),
-                name: CompactString::const_new("Default Workspace"),
-                page: crate::faces::PageEngine::new_default_summary(),
-            }),
-            ..UserPreferences::default()
-        };
         let path = tmp_file("good_legacy");
-        prefs.save_to(&path).expect("save");
+        std::fs::write(&path, LEGACY_PREFS_V3).expect("write");
         let loaded = UserPreferences::load_from(&path).expect("load");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(loaded.workspace_profile, prefs.workspace_profile);
+        let wp = loaded.workspace_profile.expect("legacy page read");
+        assert_eq!(wp.page.tiles.len(), 7);
+        let t = &wp.page.tiles[0];
+        assert_eq!(t.title, "Golden Legacy Cores");
+        assert_eq!(t.col_span, 2);
+        assert_eq!(t.config.min_update_ms, 2500);
+        assert_eq!(loaded.update_interval_ms, 1500);
+        assert_eq!(loaded.text_size_percent, 125);
+    }
+
+    #[test]
+    fn prefs_without_legacy_workspace_load() {
+        let mut v: serde_json::Value = serde_json::from_str(LEGACY_PREFS_V3).expect("fixture");
+        v.as_object_mut()
+            .expect("object")
+            .remove("workspaceProfile");
+        let path = tmp_file("no_legacy");
+        std::fs::write(&path, v.to_string()).expect("write");
+        let loaded = UserPreferences::load_from(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.workspace_profile.is_none());
+        assert_eq!(loaded.update_interval_ms, 1500);
+    }
+
+    #[test]
+    fn save_never_writes_the_legacy_page() {
+        let src = tmp_file("legacy_src");
+        std::fs::write(&src, LEGACY_PREFS_V3).expect("write");
+        let loaded = UserPreferences::load_from(&src).expect("load");
+        let _ = std::fs::remove_file(&src);
+        assert!(loaded.workspace_profile.is_some());
+        let out = tmp_file("legacy_out");
+        loaded.save_to(&out).expect("save");
+        let raw = std::fs::read_to_string(&out).expect("read");
+        let _ = std::fs::remove_file(&out);
+        let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        assert!(v.get("workspaceProfile").is_none(), "legacy field written");
+        assert!(v.get("retiredKeyFromAnOlderNexus").is_none());
+        let again: UserPreferences = serde_json::from_str(&raw).expect("reload");
+        assert!(again.workspace_profile.is_none());
+        assert_eq!(again.update_interval_ms, 1500);
     }
 }

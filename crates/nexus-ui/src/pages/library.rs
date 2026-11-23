@@ -555,7 +555,7 @@ fn fix_start(index: &mut PageIndex) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::faces::PageEngine;
+    use crate::pages::legacy::LegacyPage;
     use crate::pages::store::{INDEX_FILE, page_path, startup};
     use crate::pages::templates::{
         BLANK_TEMPLATE_ID, NETWORK_TEMPLATE_ID, PERFORMANCE_TEMPLATE_ID,
@@ -578,7 +578,7 @@ mod tests {
 
     /// A start, as the app does it: `startup` then `PageLibrary::open`.
     fn boot(dir: &Path, write: bool) -> PageLibrary {
-        let s = startup(dir, &PageEngine::new_default_summary(), &reg(), write);
+        let s = startup(dir, &LegacyPage::default_summary(), &reg(), write);
         let (lib, _) = PageLibrary::open(dir, write, &s, &reg());
         lib.check_invariants().expect("invariants after start");
         lib

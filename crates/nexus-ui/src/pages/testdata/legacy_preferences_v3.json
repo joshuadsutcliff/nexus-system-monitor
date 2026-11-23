@@ -1,0 +1,406 @@
+{
+  "schemaRevision": 3,
+  "displayMode": "color",
+  "vfdTextColor": "automatic",
+  "glassPreset": "CrystalGlass",
+  "useCrystalGlassBackdrop": true,
+  "popoutMode": "off",
+  "popoutOpacity": 1.0,
+  "popoutOpaqueOnHover": true,
+  "activeSkinId": "com.nexus.console",
+  "updateIntervalMs": 1500,
+  "textSizePercent": 125,
+  "visualBloom": true,
+  "visualBloomLevel": 7,
+  "rules": [
+    {
+      "id": "watchdog.renderer_cpu",
+      "process_pattern": "*Helper*",
+      "cpu_percent_threshold": 3.0,
+      "memory_bytes_threshold": null,
+      "target_priority": 10,
+      "affinity_mask": null,
+      "action": null,
+      "name": "Background Helper Throttle",
+      "enabled": true,
+      "group_name": null,
+      "prevent_sleep": false,
+      "disallowed": false,
+      "keep_running": false,
+      "max_instances": null,
+      "efficiency_mode": null,
+      "watchdog_action": "None",
+      "condition_duration_secs": 0
+    }
+  ],
+  "customPreset": null,
+  "workspaceProfile": {
+    "id": "default",
+    "name": "Default Workspace",
+    "page": {
+      "tiles": [
+        {
+          "id": "tile.custom_7",
+          "title": "Golden Legacy Cores",
+          "face": "CompressedHistoryGraph",
+          "sensors": [
+            {
+              "category": "cpu",
+              "instance": "[Group:AllCores]",
+              "metric": "utilization"
+            }
+          ],
+          "col_span": 2,
+          "row_span": 1,
+          "config": {
+            "showTitle": true,
+            "showLegend": true,
+            "stacked": false,
+            "smooth": false,
+            "fillOpacity": 0.35,
+            "gridLines": true,
+            "rangeAutoY": true,
+            "rangeFrom": 0.0,
+            "rangeTo": 100.0,
+            "pieStartAngle": -180.0,
+            "pieEndAngle": 180.0,
+            "gridColumns": 4,
+            "nestedFace": "VfdSegmentedMeter",
+            "minUpdateMs": 2500,
+            "sensorColors": {
+              "cpu/[Group:AllCores]/utilization": [
+                255,
+                16,
+                32
+              ]
+            },
+            "lowPrioritySensors": [],
+            "totalSensors": []
+          }
+        },
+        {
+          "id": "tile.cpu",
+          "title": "CPU Load",
+          "face": "VfdSegmentedMeter",
+          "sensors": [
+            {
+              "category": "cpu",
+              "instance": "total",
+              "metric": "utilization"
+            }
+          ],
+          "col_span": 1,
+          "row_span": 1,
+          "config": {
+            "showTitle": true,
+            "showLegend": true,
+            "stacked": false,
+            "smooth": true,
+            "fillOpacity": 0.35,
+            "gridLines": true,
+            "rangeAutoY": true,
+            "rangeFrom": 0.0,
+            "rangeTo": 100.0,
+            "pieStartAngle": -180.0,
+            "pieEndAngle": 180.0,
+            "gridColumns": 4,
+            "nestedFace": "VfdSegmentedMeter",
+            "minUpdateMs": 0,
+            "sensorColors": {},
+            "lowPrioritySensors": [],
+            "totalSensors": []
+          }
+        },
+        {
+          "id": "tile.cpu_history",
+          "title": "CPU History",
+          "face": "CompressedHistoryGraph",
+          "sensors": [
+            {
+              "category": "cpu",
+              "instance": "total",
+              "metric": "utilization"
+            }
+          ],
+          "col_span": 1,
+          "row_span": 1,
+          "config": {
+            "showTitle": true,
+            "showLegend": true,
+            "stacked": false,
+            "smooth": true,
+            "fillOpacity": 0.35,
+            "gridLines": true,
+            "rangeAutoY": true,
+            "rangeFrom": 0.0,
+            "rangeTo": 100.0,
+            "pieStartAngle": -180.0,
+            "pieEndAngle": 180.0,
+            "gridColumns": 4,
+            "nestedFace": "VfdSegmentedMeter",
+            "minUpdateMs": 0,
+            "sensorColors": {},
+            "lowPrioritySensors": [],
+            "totalSensors": []
+          }
+        },
+        {
+          "id": "tile.soc_clusters",
+          "title": "Apple Silicon Clusters",
+          "face": "ProcessorClusterGrid",
+          "sensors": [
+            {
+              "category": "soc",
+              "instance": "p_cluster",
+              "metric": "residency"
+            },
+            {
+              "category": "soc",
+              "instance": "e_cluster",
+              "metric": "residency"
+            }
+          ],
+          "col_span": 1,
+          "row_span": 1,
+          "config": {
+            "showTitle": true,
+            "showLegend": true,
+            "stacked": false,
+            "smooth": true,
+            "fillOpacity": 0.35,
+            "gridLines": true,
+            "rangeAutoY": true,
+            "rangeFrom": 0.0,
+            "rangeTo": 100.0,
+            "pieStartAngle": -180.0,
+            "pieEndAngle": 180.0,
+            "gridColumns": 4,
+            "nestedFace": "VfdSegmentedMeter",
+            "minUpdateMs": 0,
+            "sensorColors": {},
+            "lowPrioritySensors": [],
+            "totalSensors": []
+          }
+        },
+        {
+          "id": "tile.memory_bar",
+          "title": "Memory Composition",
+          "face": "HorizontalCompositionBar",
+          "sensors": [
+            {
+              "category": "memory",
+              "instance": "system",
+              "metric": "used_percent"
+            },
+            {
+              "category": "memory",
+              "instance": "system",
+              "metric": "pressure"
+            }
+          ],
+          "col_span": 1,
+          "row_span": 1,
+          "config": {
+            "showTitle": true,
+            "showLegend": true,
+            "stacked": false,
+            "smooth": true,
+            "fillOpacity": 0.35,
+            "gridLines": true,
+            "rangeAutoY": true,
+            "rangeFrom": 0.0,
+            "rangeTo": 100.0,
+            "pieStartAngle": -180.0,
+            "pieEndAngle": 180.0,
+            "gridColumns": 4,
+            "nestedFace": "VfdSegmentedMeter",
+            "minUpdateMs": 0,
+            "sensorColors": {},
+            "lowPrioritySensors": [],
+            "totalSensors": []
+          }
+        },
+        {
+          "id": "tile.soc_power",
+          "title": "SoC Package Watts",
+          "face": "KpiTextReadout",
+          "sensors": [
+            {
+              "category": "soc",
+              "instance": "package",
+              "metric": "watts"
+            }
+          ],
+          "col_span": 1,
+          "row_span": 1,
+          "config": {
+            "showTitle": true,
+            "showLegend": true,
+            "stacked": false,
+            "smooth": true,
+            "fillOpacity": 0.35,
+            "gridLines": true,
+            "rangeAutoY": true,
+            "rangeFrom": 0.0,
+            "rangeTo": 100.0,
+            "pieStartAngle": -180.0,
+            "pieEndAngle": 180.0,
+            "gridColumns": 4,
+            "nestedFace": "VfdSegmentedMeter",
+            "minUpdateMs": 0,
+            "sensorColors": {},
+            "lowPrioritySensors": [],
+            "totalSensors": []
+          }
+        },
+        {
+          "id": "tile.disk_ocean",
+          "title": "Disk Space Ocean",
+          "face": "DiskOceanMetaballs",
+          "sensors": [
+            {
+              "category": "disk",
+              "instance": "root",
+              "metric": "categories"
+            }
+          ],
+          "col_span": 1,
+          "row_span": 1,
+          "config": {
+            "showTitle": true,
+            "showLegend": true,
+            "stacked": false,
+            "smooth": true,
+            "fillOpacity": 0.35,
+            "gridLines": true,
+            "rangeAutoY": true,
+            "rangeFrom": 0.0,
+            "rangeTo": 100.0,
+            "pieStartAngle": -180.0,
+            "pieEndAngle": 180.0,
+            "gridColumns": 4,
+            "nestedFace": "VfdSegmentedMeter",
+            "minUpdateMs": 0,
+            "sensorColors": {},
+            "lowPrioritySensors": [],
+            "totalSensors": []
+          }
+        }
+      ]
+    }
+  },
+  "quietHoursEnabled": false,
+  "quietHoursStart": "22:00",
+  "quietHoursEnd": "07:00",
+  "alertsCpuThreshold": 95.0,
+  "alertsMemThreshold": 90.0,
+  "alertsTempThreshold": 105.0,
+  "alertsDiskThreshold": 95.0,
+  "alertsWebhookUrl": null,
+  "sleepPreventionEnabled": false,
+  "idleThrottleEnabled": false,
+  "autobalanceEnabled": true,
+  "smoothGraphCurves": true,
+  "highFrequencyVisuals": true,
+  "displaySaturation": 1.0,
+  "savedCustomPresets": [],
+  "processColumns": [
+    {
+      "id": "name",
+      "label": "Application / Process",
+      "is_percentage": false,
+      "style": "TextOnly"
+    },
+    {
+      "id": "impact",
+      "label": "Impact",
+      "is_percentage": false,
+      "style": "TextOnly"
+    },
+    {
+      "id": "cpu",
+      "label": "CPU %",
+      "is_percentage": true,
+      "style": "LineChart"
+    },
+    {
+      "id": "mem",
+      "label": "Memory",
+      "is_percentage": false,
+      "style": "HorizontalBar"
+    },
+    {
+      "id": "group",
+      "label": "Group",
+      "is_percentage": false,
+      "style": "TextOnly"
+    },
+    {
+      "id": "pid",
+      "label": "PID",
+      "is_percentage": false,
+      "style": "TextOnly"
+    },
+    {
+      "id": "token",
+      "label": "CreationToken",
+      "is_percentage": false,
+      "style": "Hidden"
+    }
+  ],
+  "appColumns": [
+    {
+      "id": "name",
+      "label": "App Name",
+      "is_percentage": false,
+      "style": "TextOnly"
+    },
+    {
+      "id": "version",
+      "label": "Version",
+      "is_percentage": false,
+      "style": "TextOnly"
+    },
+    {
+      "id": "size",
+      "label": "Size",
+      "is_percentage": false,
+      "style": "HorizontalBar"
+    },
+    {
+      "id": "cpu",
+      "label": "CPU %",
+      "is_percentage": true,
+      "style": "LineChartScaled100"
+    },
+    {
+      "id": "mem",
+      "label": "Memory",
+      "is_percentage": false,
+      "style": "HorizontalBar"
+    },
+    {
+      "id": "bundle_id",
+      "label": "Bundle ID",
+      "is_percentage": false,
+      "style": "TextOnly"
+    },
+    {
+      "id": "inspect",
+      "label": "Inspect",
+      "is_percentage": false,
+      "style": "TextOnly"
+    }
+  ],
+  "processShowFilter": "All",
+  "processTreeMode": false,
+  "popoutPosX": null,
+  "popoutPosY": null,
+  "retiredKeyFromAnOlderNexus": {
+    "anything": [
+      1,
+      2,
+      3
+    ]
+  }
+}

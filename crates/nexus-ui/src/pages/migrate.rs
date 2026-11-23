@@ -1,14 +1,16 @@
-//! Pure migration from the legacy dashboard state (`PageEngine` of `DashboardTile`s) to a v1
-//! [`Page`]. Writes nothing and nothing in the app calls it yet (Edit Page spec, PR 3; the
-//! cutover lives in PR 5). See the spec section "Migration".
+//! Pure migration from the legacy dashboard layout ([`LegacyPage`] of [`LegacyTile`]s, read by
+//! [`super::legacy`]) to a v1 [`Page`]. Writes nothing. The page store runs it once, at the
+//! first start without `pages/` (Edit Page spec, PR 3 and PR 5). See the spec section
+//! "Migration".
 
+use super::legacy::{LegacyPage, LegacyTile};
 use super::model::{
     BindingRole, Column, ColumnsConfig, FaceConfig, FaceId, LoadMode, NodeId, Page, PageMargin,
     RangeConfig, Rgb, Row, RowHeight, RowKind, Section, SensorBinding, SensorSelector, TemplateId,
     Tile,
 };
 use super::patterns::{NoGroups, Pattern};
-use crate::faces::{DashboardTile, FaceKind, PageEngine, SensorPath};
+use crate::faces::{FaceKind, SensorPath};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -45,13 +47,13 @@ pub struct MigrationReport {
 }
 
 /// Migrates with random node ids.
-pub fn migrate_legacy_page(engine: &PageEngine) -> (Page, MigrationReport) {
+pub fn migrate_legacy_page(engine: &LegacyPage) -> (Page, MigrationReport) {
     migrate_legacy_page_with(engine, &mut NodeId::random)
 }
 
 /// Migrates with a caller-supplied id source, so tests can get a deterministic page.
 pub fn migrate_legacy_page_with(
-    engine: &PageEngine,
+    engine: &LegacyPage,
     new_id: &mut dyn FnMut() -> NodeId,
 ) -> (Page, MigrationReport) {
     let mut report = MigrationReport::default();
@@ -67,8 +69,8 @@ pub fn migrate_legacy_page_with(
     // Same pairing rule as the live renderer: a tile with col_span >= 2 takes a full row,
     // two consecutive half tiles share a row. A lone half tile keeps half width through an
     // empty spacer column.
-    let mut groups: Vec<Vec<&DashboardTile>> = Vec::new();
-    let mut pending: Option<&DashboardTile> = None;
+    let mut groups: Vec<Vec<&LegacyTile>> = Vec::new();
+    let mut pending: Option<&LegacyTile> = None;
     for t in &engine.tiles {
         if t.col_span >= 2 {
             if let Some(p) = pending.take() {
@@ -165,7 +167,7 @@ fn rgb(c: [u8; 3]) -> Rgb {
 }
 
 fn migrate_tile(
-    t: &DashboardTile,
+    t: &LegacyTile,
     new_id: &mut dyn FnMut() -> NodeId,
     report: &mut MigrationReport,
 ) -> Tile {
@@ -260,7 +262,7 @@ fn migrate_tile(
 /// Moves `sensor_colors` onto bindings. A key equal to a binding's legacy path string colors
 /// that binding (a group key colors the pattern binding). A concrete member key colors the
 /// matching member of a pattern binding. Anything left is reported as dropped.
-fn apply_colors(t: &DashboardTile, bindings: &mut [SensorBinding], report: &mut MigrationReport) {
+fn apply_colors(t: &LegacyTile, bindings: &mut [SensorBinding], report: &mut MigrationReport) {
     let colors: &HashMap<_, _> = &t.config.sensor_colors;
     if colors.is_empty() {
         return;
@@ -396,8 +398,8 @@ mod tests {
         }
     }
 
-    fn fixture_tile(i: usize, face: FaceKind) -> DashboardTile {
-        DashboardTile {
+    fn fixture_tile(i: usize, face: FaceKind) -> LegacyTile {
+        LegacyTile {
             id: CompactString::from(format!("tile.fx{i}")),
             title: CompactString::from(format!("Fixture {i}")),
             face,
@@ -406,13 +408,12 @@ mod tests {
                 SensorPath::new("cpu", "[Group:AllCores]", "utilization"),
             ],
             col_span: 1,
-            row_span: 3,
             config: non_default_cfg(),
         }
     }
 
-    fn fixture_engine() -> PageEngine {
-        PageEngine {
+    fn fixture_engine() -> LegacyPage {
+        LegacyPage {
             tiles: FaceKind::ALL
                 .iter()
                 .enumerate()
@@ -532,7 +533,7 @@ mod tests {
 
     #[test]
     fn f32_style_values_stay_clean_decimals() {
-        let (page, _) = migrate_legacy_page(&PageEngine::new_default_summary());
+        let (page, _) = migrate_legacy_page(&LegacyPage::default_summary());
         let t = all_tiles(&page)[0];
         assert_eq!(t.face_config.style["fillOpacity"], json!(0.35));
         assert_eq!(t.face_config.style["startAngle"], json!(-180.0));
@@ -542,14 +543,14 @@ mod tests {
     fn update_interval_clamps_and_reports() {
         let mut t = fixture_tile(0, FaceKind::BarChart);
         t.config.min_update_ms = u64::MAX;
-        let (page, report) = migrate_legacy_page(&PageEngine { tiles: vec![t] });
+        let (page, report) = migrate_legacy_page(&LegacyPage { tiles: vec![t] });
         assert_eq!(all_tiles(&page)[0].min_update_ms, MAX_MIN_UPDATE_MS);
         assert_eq!(report.clamped_update_interval, vec!["tile.fx0".to_string()]);
     }
 
     #[test]
     fn default_legacy_tiles_all_map_into_pro_rows() {
-        let engine = PageEngine::new_default_summary();
+        let engine = LegacyPage::default_summary();
         let (page, report) = migrate_legacy_page(&engine);
         assert!(report.dropped_color_keys.is_empty());
         assert_eq!(page.id.as_str(), "dashboard");
@@ -597,17 +598,16 @@ mod tests {
 
     #[test]
     fn layout_follows_the_renderer_pairing_rule() {
-        let mk = |id: &str, span: u8| DashboardTile {
+        let mk = |id: &str, span: u8| LegacyTile {
             id: CompactString::from(id),
             title: CompactString::from(id),
             face: FaceKind::KpiTextReadout,
             sensors: vec![],
             col_span: span,
-            row_span: 1,
             config: TileFaceConfig::default(),
         };
         // half, half | full | half, full | half
-        let engine = PageEngine {
+        let engine = LegacyPage {
             tiles: vec![
                 mk("a", 1),
                 mk("b", 1),
@@ -690,7 +690,7 @@ mod tests {
             CompactString::from("network/[Group:AllInterfaces]/rx_bps"),
             [9, 9, 9],
         );
-        let t = DashboardTile {
+        let t = LegacyTile {
             id: CompactString::from("t"),
             title: CompactString::from("t"),
             face: FaceKind::CompressedHistoryGraph,
@@ -700,10 +700,9 @@ mod tests {
                 "rx_bps",
             )],
             col_span: 1,
-            row_span: 1,
             config: cfg,
         };
-        let (page, report) = migrate_legacy_page(&PageEngine { tiles: vec![t] });
+        let (page, report) = migrate_legacy_page(&LegacyPage { tiles: vec![t] });
         assert!(report.dropped_color_keys.is_empty());
         assert_eq!(
             all_tiles(&page)[0].bindings[0].color,
@@ -730,9 +729,9 @@ mod tests {
     #[test]
     fn migrated_page_round_trips_through_page_file() {
         for engine in [
-            PageEngine::new_default_summary(),
+            LegacyPage::default_summary(),
             fixture_engine(),
-            PageEngine::default(),
+            LegacyPage::default(),
         ] {
             let (page, _) = migrate_legacy_page(&engine);
             let json = page_file_to_json(&PageFile::new(page.clone())).unwrap();
@@ -743,7 +742,7 @@ mod tests {
 
     #[test]
     fn empty_legacy_page_still_has_the_pro_title_row() {
-        let (page, _) = migrate_legacy_page(&PageEngine::default());
+        let (page, _) = migrate_legacy_page(&LegacyPage::default());
         assert_eq!(page.rows.len(), 1);
     }
 

@@ -5,7 +5,7 @@
 //! [`discovery_signature`] changes, never per frame (spec, risk 8). The draw path only reads
 //! the result.
 //!
-//! Each tile with a face the legacy drawer knows gets an adapter [`DashboardTile`], so the
+//! Each tile with a face the legacy drawer knows gets an adapter [`FaceTile`], so the
 //! existing face drawing code draws it unchanged. A face without a legacy drawer (`gauge`, or
 //! an unknown face id from a newer Nexus) has no adapter and draws a placeholder.
 
@@ -14,7 +14,7 @@ use super::model::{
 };
 use super::patterns::{GroupTable, NamedGroups, Pattern};
 use super::store::MAX_COLUMNS_PER_ROW;
-use crate::faces::{DashboardTile, FaceKind, SensorDescriptor, SensorPath, TileFaceConfig};
+use crate::faces::{FaceKind, FaceTile, SensorDescriptor, SensorPath, TileFaceConfig};
 use compact_str::CompactString;
 use nexus_core::{LogicalProcessorClass, SystemSnapshot};
 use std::collections::{BTreeMap, HashMap};
@@ -136,7 +136,7 @@ pub struct ResolvedTile {
     /// Face id as stored in the page.
     pub face_id: String,
     /// Adapter for the legacy face drawer. `None` draws the placeholder.
-    pub legacy: Option<DashboardTile>,
+    pub legacy: Option<FaceTile>,
     /// Concrete members of the Primary bindings, in binding order.
     pub members: Vec<Member>,
     /// Concrete members of every binding (Primary, Total, LowPriority), for history recording.
@@ -376,13 +376,11 @@ pub fn resolve_tile(tile: &Tile, d: &Discovery<'_>) -> ResolvedTile {
         let def = TileFaceConfig::default();
         let range = tile.face_config.range.unwrap_or_default();
         let has_range = tile.face_config.range.is_some();
-        DashboardTile {
+        FaceTile {
             id: CompactString::from(tile.id.as_str()),
             title: CompactString::from(tile.title.as_str()),
             face,
             sensors: members.iter().map(|(sp, _)| sp.clone()).collect(),
-            col_span: 1,
-            row_span: 1,
             config: TileFaceConfig {
                 show_title: tile.show_title,
                 show_legend: tile.face_config.legend.unwrap_or(def.show_legend),
@@ -700,7 +698,8 @@ pub fn legacy_member_label(sp: &SensorPath, snap: &SystemSnapshot) -> CompactStr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::faces::{PageEngine, ValueKind};
+    use crate::faces::ValueKind;
+    use crate::pages::legacy::LegacyPage;
     use crate::pages::migrate::migrate_legacy_page;
     use crate::pages::model::{FaceId, NodeId, Rgb, SensorBinding};
 
@@ -757,7 +756,7 @@ mod tests {
 
     #[test]
     fn default_legacy_page_resolves_to_the_same_drawable_tiles() {
-        let legacy = PageEngine::new_default_summary();
+        let legacy = LegacyPage::default_summary();
         let (page, _) = migrate_legacy_page(&legacy);
         let sensors = fake_sensors();
         let g = groups();
@@ -908,7 +907,7 @@ mod tests {
             other => panic!("gauge expected, got {other:?}"),
         }
         // A plain vfdRow and table (migrated tiles) keep the legacy drawer.
-        let (page, _) = migrate_legacy_page(&PageEngine::new_default_summary());
+        let (page, _) = migrate_legacy_page(&LegacyPage::default_summary());
         let view = resolve_page(&page, &disc);
         assert!(view.tiles().all(|t| t.view.is_none()));
     }
@@ -1108,15 +1107,14 @@ mod tests {
 
     #[test]
     fn tables_map_back_by_collection_binding() {
-        let mut engine = PageEngine::default();
+        let mut engine = LegacyPage::default();
         for face in [FaceKind::ProcessTable, FaceKind::ApplicationsTable] {
-            engine.tiles.push(crate::faces::DashboardTile {
+            engine.tiles.push(crate::pages::legacy::LegacyTile {
                 id: CompactString::const_new("t"),
                 title: CompactString::const_new("T"),
                 face,
                 sensors: Vec::new(),
                 col_span: 2,
-                row_span: 1,
                 config: TileFaceConfig::default(),
             });
         }

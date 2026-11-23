@@ -7,6 +7,7 @@
 //!
 //! Nothing here reads or writes `preferences.json`: a page error never costs other settings.
 
+use super::legacy::LegacyPage;
 use super::migrate::migrate_legacy_page;
 use super::model::{
     Page, PageId, PageParseError, SensorSelector, page_file_to_json, parse_page_file,
@@ -14,7 +15,6 @@ use super::model::{
 use super::model::{PageFile, RowKind};
 use super::patterns::Pattern;
 use super::registry::FaceRegistry;
-use crate::faces::PageEngine;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
@@ -642,7 +642,7 @@ pub fn is_migrated(dir: &Path) -> bool {
 }
 
 /// Migrates the legacy engine to the Dashboard page and repairs it so it passes the checks.
-pub fn migrated_dashboard(legacy: &PageEngine, registry: &FaceRegistry) -> (Page, Vec<String>) {
+pub fn migrated_dashboard(legacy: &LegacyPage, registry: &FaceRegistry) -> (Page, Vec<String>) {
     let (mut page, report) = migrate_legacy_page(legacy);
     let mut notes: Vec<String> = report
         .dropped_color_keys
@@ -703,7 +703,7 @@ pub struct Startup {
 /// With `write == false` (test and screenshot runs) nothing is written and the page lives in
 /// memory only. A write failure is logged in `notes` and the in-memory page is still returned.
 /// `preferences.json` is never read or written here.
-pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: bool) -> Startup {
+pub fn startup(dir: &Path, legacy: &LegacyPage, registry: &FaceRegistry, write: bool) -> Startup {
     let mut notes = Vec::new();
     if !is_migrated(dir) {
         let (page, mnotes) = migrated_dashboard(legacy, registry);
@@ -824,7 +824,8 @@ pub fn save_edited_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::faces::{DashboardTile, FaceKind, SensorPath, TileFaceConfig};
+    use crate::faces::{FaceKind, SensorPath, TileFaceConfig};
+    use crate::pages::legacy::LegacyTile;
     use crate::pages::model::{FaceId, Section, Tile};
     use compact_str::CompactString;
 
@@ -851,9 +852,9 @@ mod tests {
         v
     }
 
-    fn legacy_custom() -> PageEngine {
-        let mut engine = PageEngine::new_default_summary();
-        engine.tiles.push(DashboardTile {
+    fn legacy_custom() -> LegacyPage {
+        let mut engine = LegacyPage::default_summary();
+        engine.tiles.push(LegacyTile {
             id: CompactString::const_new("tile.custom_1"),
             title: CompactString::const_new("Net"),
             face: FaceKind::CompressedHistoryGraph,
@@ -863,7 +864,6 @@ mod tests {
                 "rx_bps",
             )],
             col_span: 2,
-            row_span: 1,
             config: TileFaceConfig::default(),
         });
         engine
@@ -902,7 +902,7 @@ mod tests {
         assert_eq!(idx.start_page, Some(PageId("dashboard".into())));
 
         // Second start loads the file and writes nothing.
-        let again = startup(&dir, &PageEngine::default(), &reg(), true);
+        let again = startup(&dir, &LegacyPage::default(), &reg(), true);
         assert_eq!(again.kind, StartupKind::Loaded(PageSource::File));
         assert!(!again.wrote);
         assert_eq!(again.page, s.page, "the legacy engine is not read again");
@@ -912,7 +912,7 @@ mod tests {
     #[test]
     fn test_runs_write_nothing() {
         let dir = tmp_dir("no_write");
-        let s = startup(&dir, &PageEngine::new_default_summary(), &reg(), false);
+        let s = startup(&dir, &LegacyPage::default_summary(), &reg(), false);
         assert_eq!(s.kind, StartupKind::Migrated);
         assert!(!s.wrote);
         assert!(!dir.exists());
@@ -925,7 +925,7 @@ mod tests {
         fs::create_dir_all(&parent).expect("mkdir");
         fs::write(&prefs_path, b"{\"prefs\":\"untouched\"}").expect("prefs");
         let dir = pages_dir_for(&prefs_path);
-        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let first = startup(&dir, &LegacyPage::default_summary(), &reg(), true);
         // A second save makes the .bak copy of the first.
         let mut second = first.page.clone();
         second.title = "Second".into();
@@ -933,7 +933,7 @@ mod tests {
         assert!(dir.join("dashboard.json.bak").exists());
 
         fs::write(dir.join("dashboard.json"), b"{ truncated").expect("corrupt");
-        let s = startup(&dir, &PageEngine::default(), &reg(), true);
+        let s = startup(&dir, &LegacyPage::default(), &reg(), true);
         assert_eq!(s.kind, StartupKind::Loaded(PageSource::Backup));
         assert_eq!(s.page, first.page);
         assert!(
@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn empty_object_page_fails_and_both_bad_copies_fall_back_to_migration() {
         let dir = tmp_dir("both_bad");
-        let _ = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let _ = startup(&dir, &LegacyPage::default_summary(), &reg(), true);
         fs::write(dir.join("dashboard.json"), b"{}").expect("write");
         fs::write(dir.join("dashboard.json.bak"), b"not json").expect("write");
         let legacy = legacy_custom();
@@ -985,7 +985,7 @@ mod tests {
     #[test]
     fn corrupt_index_is_rebuilt_from_page_files() {
         let dir = tmp_dir("bad_index");
-        let _ = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let _ = startup(&dir, &LegacyPage::default_summary(), &reg(), true);
         fs::write(dir.join(INDEX_FILE), b"{\"order\":[]}").expect("write");
         let (idx, rebuilt, notes) = load_index(&dir, &reg());
         assert!(rebuilt, "{notes:?}");
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[test]
     fn legacy_grid_with_nested_grid_migrates_to_a_valid_page() {
-        let mut engine = PageEngine::default();
+        let mut engine = LegacyPage::default();
         let config = TileFaceConfig {
             nested_face: FaceKind::FaceGrid,
             range_auto_y: false,
@@ -1090,13 +1090,12 @@ mod tests {
             range_to: 10.0,
             ..TileFaceConfig::default()
         };
-        engine.tiles.push(DashboardTile {
+        engine.tiles.push(LegacyTile {
             id: CompactString::const_new("tile.grid"),
             title: CompactString::const_new("Cores"),
             face: FaceKind::FaceGrid,
             sensors: vec![SensorPath::new("cpu", "[Group:AllCores]", "utilization")],
             col_span: 2,
-            row_span: 1,
             config,
         });
         let dir = tmp_dir("repair");
@@ -1109,14 +1108,14 @@ mod tests {
     #[test]
     fn edited_page_save_round_trips_and_keeps_a_backup() {
         let dir = tmp_dir("edited_save");
-        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let first = startup(&dir, &LegacyPage::default_summary(), &reg(), true);
         let mut s = crate::pages::edit::PageEditSession::new(first.page.clone());
         s.mutate(|p| crate::pages::edit::add_title_row(p, None, "Network"));
         let staged = s.current().clone();
         // Nothing reaches the disk before Save.
         let before = fs::read(dir.join("dashboard.json")).expect("page");
         assert_eq!(
-            startup(&dir, &PageEngine::default(), &reg(), true).page,
+            startup(&dir, &LegacyPage::default(), &reg(), true).page,
             first.page
         );
         save_edited_page(&dir, &staged, &reg()).expect("save");
@@ -1124,7 +1123,7 @@ mod tests {
             fs::read(dir.join("dashboard.json.bak")).expect("bak"),
             before
         );
-        let again = startup(&dir, &PageEngine::default(), &reg(), true);
+        let again = startup(&dir, &LegacyPage::default(), &reg(), true);
         assert_eq!(again.page, staged, "ids and rows survive a restart");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1132,7 +1131,7 @@ mod tests {
     #[test]
     fn edited_page_save_rebuilds_a_missing_index() {
         let dir = tmp_dir("edited_save_index");
-        let (page, _) = migrated_dashboard(&PageEngine::new_default_summary(), &reg());
+        let (page, _) = migrated_dashboard(&LegacyPage::default_summary(), &reg());
         save_edited_page(&dir, &page, &reg()).expect("save");
         assert_eq!(files_in(&dir), vec!["dashboard.json", "index.json"]);
         let _ = fs::remove_dir_all(&dir);
@@ -1141,7 +1140,7 @@ mod tests {
     #[test]
     fn missing_index_next_to_saved_pages_never_migrates_again() {
         let dir = tmp_dir("no_remigrate");
-        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let first = startup(&dir, &LegacyPage::default_summary(), &reg(), true);
         let mut s = crate::pages::edit::PageEditSession::new(first.page.clone());
         s.mutate(|p| crate::pages::edit::add_title_row(p, None, "Edited"));
         let edited = s.current().clone();
@@ -1172,7 +1171,7 @@ mod tests {
     #[test]
     fn newer_version_page_is_left_untouched_and_blocks_save() {
         let dir = tmp_dir("newer_page");
-        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let first = startup(&dir, &LegacyPage::default_summary(), &reg(), true);
         let newer = br#"{"format":"nexus.page","version":99,"page":{"future":true}}"#;
         fs::write(dir.join("dashboard.json"), newer).expect("write");
         let index_before = fs::read(dir.join(INDEX_FILE)).expect("index");
@@ -1205,7 +1204,7 @@ mod tests {
         let (page, source, _) = load_page(&dir, DASHBOARD_PAGE_ID, &reg(), &mut || None);
         assert_eq!(source, PageSource::NewerVersion, "Save stays blocked");
         assert_eq!(page, first, "the .bak beats the fallback");
-        let s = startup(&dir, &PageEngine::default(), &reg(), true);
+        let s = startup(&dir, &LegacyPage::default(), &reg(), true);
         assert_eq!(s.kind, StartupKind::Loaded(PageSource::NewerVersion));
         assert!(!s.wrote);
         assert_eq!(fs::read(dir.join("dashboard.json")).expect("page"), newer);
@@ -1231,7 +1230,7 @@ mod tests {
         save_index(&dir, &PageIndex::with_pages(vec![pr5.id.clone()])).expect("index");
 
         let n_tpl = dashboard_template_rows().len();
-        let first = startup(&dir, &PageEngine::default(), &reg(), true);
+        let first = startup(&dir, &LegacyPage::default(), &reg(), true);
         assert_eq!(first.kind, StartupKind::Loaded(PageSource::File));
         assert!(first.wrote, "the upgraded page is saved");
         assert_eq!(first.page.template_revision, DASHBOARD_TEMPLATE_REVISION);
@@ -1247,17 +1246,17 @@ mod tests {
 
         // Second start: nothing to do, nothing written.
         let on_disk = fs::read(dir.join("dashboard.json")).expect("page");
-        let second = startup(&dir, &PageEngine::default(), &reg(), true);
+        let second = startup(&dir, &LegacyPage::default(), &reg(), true);
         assert!(!second.wrote);
         assert_eq!(second.page, first.page);
         assert_eq!(fs::read(dir.join("dashboard.json")).expect("page"), on_disk);
 
         // A fresh migration already holds the template rows.
         let dir2 = tmp_dir("fresh_has_template");
-        let fresh = startup(&dir2, &PageEngine::new_default_summary(), &reg(), true);
+        let fresh = startup(&dir2, &LegacyPage::default_summary(), &reg(), true);
         assert_eq!(fresh.kind, StartupKind::Migrated);
         assert_eq!(fresh.page.template_revision, DASHBOARD_TEMPLATE_REVISION);
-        let again = startup(&dir2, &PageEngine::default(), &reg(), true);
+        let again = startup(&dir2, &LegacyPage::default(), &reg(), true);
         assert!(!again.wrote);
         assert_eq!(again.page, fresh.page);
 
@@ -1267,7 +1266,7 @@ mod tests {
         save_page(&dir3, &pr5, &reg()).expect("save");
         save_index(&dir3, &PageIndex::with_pages(vec![pr5.id.clone()])).expect("index");
         let before = files_in(&dir3);
-        let ro = startup(&dir3, &PageEngine::default(), &reg(), false);
+        let ro = startup(&dir3, &LegacyPage::default(), &reg(), false);
         assert_eq!(ro.page.rows.len(), pr5.rows.len() + n_tpl);
         assert!(!ro.wrote);
         assert_eq!(files_in(&dir3), before);
@@ -1283,11 +1282,11 @@ mod tests {
     #[test]
     fn newer_version_index_is_left_untouched() {
         let dir = tmp_dir("newer_index");
-        let _ = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let _ = startup(&dir, &LegacyPage::default_summary(), &reg(), true);
         let newer = br#"{"version":99,"order":["dashboard"]}"#;
         fs::write(dir.join(INDEX_FILE), newer).expect("write");
         let files_before = files_in(&dir);
-        let s = startup(&dir, &PageEngine::default(), &reg(), true);
+        let s = startup(&dir, &LegacyPage::default(), &reg(), true);
         assert_eq!(s.kind, StartupKind::Loaded(PageSource::File));
         assert!(!s.wrote);
         assert_eq!(fs::read(dir.join(INDEX_FILE)).expect("index"), newer);
@@ -1298,12 +1297,12 @@ mod tests {
     #[test]
     fn load_forces_the_page_id_to_the_file_id() {
         let dir = tmp_dir("forced_id");
-        let first = startup(&dir, &PageEngine::new_default_summary(), &reg(), true);
+        let first = startup(&dir, &LegacyPage::default_summary(), &reg(), true);
         let mut edited = first.page.clone();
         edited.id = PageId("other".into());
         let json = page_file_to_json(&PageFile::new(edited)).expect("json");
         fs::write(dir.join("dashboard.json"), json).expect("write");
-        let s = startup(&dir, &PageEngine::default(), &reg(), true);
+        let s = startup(&dir, &LegacyPage::default(), &reg(), true);
         assert_eq!(s.page.id.as_str(), "dashboard");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1323,7 +1322,7 @@ mod tests {
     #[test]
     fn index_write_failure_still_reports_the_page_as_saved() {
         let dir = tmp_dir("index_fail");
-        let (page, _) = migrated_dashboard(&PageEngine::new_default_summary(), &reg());
+        let (page, _) = migrated_dashboard(&LegacyPage::default_summary(), &reg());
         // A directory where the index temp file would go makes only the index write fail.
         fs::create_dir_all(dir.join(format!("index.json.tmp.{}", std::process::id())))
             .expect("blocker dir");
@@ -1333,5 +1332,51 @@ mod tests {
         assert!(warning.contains("index was not written"), "{warning}");
         assert!(dir.join("dashboard.json").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A user upgrading straight from a version before the page store: no `pages/` folder and
+    /// a custom layout in `preferences.json`. The legacy reader still migrates it, and a later
+    /// start (the legacy field gone from preferences after the first save) keeps it.
+    #[test]
+    fn legacy_preferences_fixture_migrates_on_first_start() {
+        let base = tmp_dir("legacy_fixture");
+        fs::create_dir_all(&base).expect("dir");
+        let prefs_path = base.join("preferences.json");
+        fs::write(
+            &prefs_path,
+            include_str!("testdata/legacy_preferences_v3.json"),
+        )
+        .expect("fixture");
+        let mut prefs = crate::prefs::UserPreferences::load_from(&prefs_path).expect("load");
+        let legacy = crate::pages::legacy::startup_legacy_page(
+            prefs.workspace_profile.take(),
+            &base.join("workspace_profile.json"),
+        );
+        assert_eq!(legacy.tiles[0].title, "Golden Legacy Cores");
+
+        let dir = pages_dir_for(&prefs_path);
+        let first = startup(&dir, &legacy, &reg(), true);
+        assert_eq!(first.kind, StartupKind::Migrated);
+        assert!(first.wrote, "notes: {:?}", first.notes);
+        let json = serde_json::to_string(&first.page).expect("json");
+        assert!(json.contains("Golden Legacy Cores"));
+        assert!(
+            json.contains("cpu/core_*/utilization"),
+            "group became a pattern"
+        );
+
+        // The next save drops the legacy field, so the next start passes the default layout.
+        prefs.save_to(&prefs_path).expect("save");
+        let reloaded = crate::prefs::UserPreferences::load_from(&prefs_path).expect("reload");
+        assert!(reloaded.workspace_profile.is_none());
+        let legacy2 = crate::pages::legacy::startup_legacy_page(
+            reloaded.workspace_profile,
+            &base.join("workspace_profile.json"),
+        );
+        assert_eq!(legacy2, LegacyPage::default_summary());
+        let second = startup(&dir, &legacy2, &reg(), true);
+        assert!(matches!(second.kind, StartupKind::Loaded(_)));
+        assert_eq!(second.page, first.page, "pages/ is the source of truth");
+        let _ = fs::remove_dir_all(&base);
     }
 }

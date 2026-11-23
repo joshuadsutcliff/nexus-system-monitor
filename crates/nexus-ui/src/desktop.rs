@@ -13,9 +13,9 @@ use crate::desktop_views::{
     srgb_rgba_to_color32, srgb_to_color32, trigger_wireless_scans,
 };
 use crate::faces::{
-    ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind, SensorPath,
-    SensorRegistry, SensorValue, TableColumnConfig, WorkspaceProfile, build_disk_shader_blobs,
-    build_vector_tunnel_segments, default_process_columns,
+    ColumnDisplayStyle, CompressedHistoryGraph, FaceKind, FaceTile, SensorPath, SensorRegistry,
+    SensorValue, TableColumnConfig, build_disk_shader_blobs, build_vector_tunnel_segments,
+    default_process_columns,
 };
 use crate::ipc::{
     InstanceLockOutcome, IpcCommand, SCREENSAVER_STALENESS_LIMIT, SharedScreensaverTelemetry,
@@ -823,8 +823,8 @@ struct GuiApp {
     /// Set when a Quit intent completes after a Save or Discard prompt.
     pending_quit: bool,
     /// Every listed page and `index.json` (PR 7). Edits stage in `page_editor` and reach the
-    /// library and `pages/<id>.json` only through Save. The legacy `page_engine` is frozen
-    /// and still written to preferences for downgrade safety.
+    /// library and `pages/<id>.json` only through Save. The legacy layout in preferences is
+    /// read once for the first-start migration and never written.
     page_library: crate::pages::library::PageLibrary,
     /// The page the Dashboard view (`Destination::Summary`) shows, and the one an open edit
     /// session belongs to.
@@ -1163,14 +1163,10 @@ impl GuiApp {
         ));
 
         let mut app = TaskManagerApp::new();
-        if let Some(wp) = saved_prefs.workspace_profile.take() {
-            app.page_engine = wp.page;
-        } else {
-            let profile_path = app_support_dir().join("workspace_profile.json");
-            if let Ok(wp) = WorkspaceProfile::load_from(&profile_path) {
-                app.page_engine = wp.page;
-            }
-        }
+        let legacy_page = crate::pages::legacy::startup_legacy_page(
+            saved_prefs.workspace_profile.take(),
+            &app_support_dir().join("workspace_profile.json"),
+        );
         saved_prefs.apply_to_theme(&mut app.theme);
         if let Some(ref q) = harness.preset_query {
             let ql = q.trim().to_ascii_lowercase();
@@ -1299,7 +1295,7 @@ impl GuiApp {
         let face_registry = crate::pages::registry::FaceRegistry::builtin();
         let page_startup = crate::pages::store::startup(
             &pages_dir,
-            &app.page_engine,
+            &legacy_page,
             &face_registry,
             !skip_save_prefs,
         );
@@ -1713,11 +1709,6 @@ impl GuiApp {
             self.preferred_interval_ms,
             &self.rules_engine.rules,
         );
-        prefs.workspace_profile = Some(WorkspaceProfile {
-            id: CompactString::const_new("default"),
-            name: CompactString::const_new("Default Workspace"),
-            page: self.app.page_engine.clone(),
-        });
         prefs.quiet_hours_enabled = self.quiet_hours.enabled;
         prefs.quiet_hours_start = self.quiet_hours.start_hhmm.clone();
         prefs.quiet_hours_end = self.quiet_hours.end_hhmm.clone();
@@ -6819,7 +6810,7 @@ impl GuiApp {
 
     fn sensor_accent(
         &self,
-        tile: &DashboardTile,
+        tile: &FaceTile,
         sp: &SensorPath,
         idx: usize,
         default_accent: Color32,
@@ -6848,7 +6839,7 @@ impl GuiApp {
     fn draw_tile_face_body(
         &mut self,
         ui: &mut egui::Ui,
-        tile: &DashboardTile,
+        tile: &FaceTile,
         face: FaceKind,
         expanded: &[(SensorPath, CompactString)],
         positional: bool,

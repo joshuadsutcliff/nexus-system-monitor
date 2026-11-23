@@ -6,13 +6,13 @@
 //! [`upgrade_from_template`], which is versioned by `Page::template_revision`.
 
 use super::edit::{all_ids, tile_count};
+use super::legacy::LegacyPage;
 use super::migrate::migrate_legacy_page;
 use super::model::{
     BindingRole, Column, FaceConfig, FaceId, NodeId, Page, RangeConfig, Row, RowHeight, RowKind,
     Section, SensorBinding, SensorSelector, TemplateId, Tile,
 };
 use super::store::{MAX_ROWS, MAX_TILES_PER_PAGE};
-use crate::faces::PageEngine;
 use std::collections::{BTreeMap, HashSet};
 
 /// Template id of the Dashboard page.
@@ -255,7 +255,7 @@ pub fn upgrade_from_template(page: &mut Page) -> Result<bool, UpgradeSkip> {
 /// the default legacy layout (cluster grid, SoC power and disk ocean among them, spec
 /// migration step 3). "Reset to template" uses this.
 pub fn builtin_dashboard() -> Page {
-    let (mut page, _) = migrate_legacy_page(&PageEngine::new_default_summary());
+    let (mut page, _) = migrate_legacy_page(&LegacyPage::default_summary());
     page.template = Some(TemplateId(DASHBOARD_TEMPLATE_ID.to_string()));
     // The default page is far below the limits, so the upgrade always applies.
     let _ = upgrade_from_template(&mut page);
@@ -495,7 +495,7 @@ mod tests {
     }
 
     fn migrated_legacy() -> Page {
-        migrate_legacy_page(&PageEngine::new_default_summary()).0
+        migrate_legacy_page(&LegacyPage::default_summary()).0
     }
 
     #[test]

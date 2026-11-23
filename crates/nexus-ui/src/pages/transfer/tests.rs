@@ -2,7 +2,7 @@
 //! trip through the page library, and a deterministic fuzz pass (fixed seed, fixed count).
 
 use super::*;
-use crate::faces::PageEngine;
+use crate::pages::legacy::LegacyPage;
 use crate::pages::library::PageLibrary;
 use crate::pages::model::{
     FaceId, NodeId, PageId, RangeConfig, Row, RowKind, SensorBinding, SensorSelector, TemplateId,
@@ -25,7 +25,7 @@ fn tmp_dir(name: &str) -> PathBuf {
 }
 
 fn boot(dir: &Path, write: bool) -> PageLibrary {
-    let s = startup(dir, &PageEngine::new_default_summary(), &reg(), write);
+    let s = startup(dir, &LegacyPage::default_summary(), &reg(), write);
     let (lib, _) = PageLibrary::open(dir, write, &s, &reg());
     lib.check_invariants().expect("invariants after start");
     lib

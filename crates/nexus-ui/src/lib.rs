@@ -33,12 +33,11 @@ pub use desktop_views::{
     hig_red, hig_secondary_text,
 };
 pub use faces::{
-    BezierSegment, ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind,
-    FaceProperties, PageEditSession, PageEngine, ProcessorClusterGridState, SensorDescriptor,
-    SensorPath, SensorRegistry, SensorValue, TableColumnConfig, TileFaceConfig, TimedHistorySample,
-    ValueKind, VfdSegmentGeometry, VfdSegmentedMeterState, WorkspaceProfile,
-    build_disk_shader_blobs, build_vector_tunnel_segments, default_app_columns,
-    default_process_columns,
+    BezierSegment, ColumnDisplayStyle, CompressedHistoryGraph, FaceKind, FaceProperties, FaceTile,
+    ProcessorClusterGridState, SensorDescriptor, SensorPath, SensorRegistry, SensorValue,
+    TableColumnConfig, TileFaceConfig, TimedHistorySample, ValueKind, VfdSegmentGeometry,
+    VfdSegmentedMeterState, build_disk_shader_blobs, build_vector_tunnel_segments,
+    default_app_columns, default_process_columns,
 };
 pub use ipc::{
     InstanceLockOutcome, IpcCommand, SCREENSAVER_STALENESS_LIMIT, ScreensaverTelemetryPayload,
@@ -67,12 +66,11 @@ pub use views::{
     compute_exited_row_wash, heat_ramp_rgba, process_update_excitation,
 };
 
-/// Root application shell coordinating `ThemeEngine`, `PageEngine`, `ProcessTableState`,
+/// Root application shell coordinating `ThemeEngine`, `ProcessTableState`,
 /// VFD meters, and `GamingModeVisualThrottle`.
 pub struct TaskManagerApp {
     pub active_destination: Destination,
     pub theme: ThemeEngine,
-    pub page_engine: PageEngine,
     pub process_table: ProcessTableState,
     pub cpu_meter: VfdSegmentedMeterState,
     pub mem_meter: VfdSegmentedMeterState,
@@ -93,7 +91,6 @@ impl TaskManagerApp {
         Self {
             active_destination: Destination::Summary,
             theme: ThemeEngine::new(),
-            page_engine: PageEngine::new_default_summary(),
             process_table: ProcessTableState::new(),
             cpu_meter: VfdSegmentedMeterState::new(),
             mem_meter: VfdSegmentedMeterState::new(),
@@ -306,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn page_edit_session_and_sensor_registry_work_end_to_end() {
+    fn sensor_registry_and_face_properties_work_end_to_end() {
         let mut snap = SystemSnapshot::new_empty(1, 5_000_000_000);
         let prov = MetricProvenance {
             source: SourceId(1),
@@ -329,30 +326,6 @@ mod tests {
             SensorPath::new("system", "uptime", "duration").resolve_value(&snap),
             Some(SensorValue::DurationSeconds(_))
         ));
-
-        let page = PageEngine::new_default_summary();
-        let start_count = page.tiles.len();
-        let mut edit = PageEditSession::new(page);
-        let custom_id = edit.add_tile(
-            "Thermal Test",
-            FaceKind::KpiTextReadout,
-            SensorPath::new("thermal", "soc", "max_celsius"),
-        );
-        assert_eq!(edit.current.tiles.len(), start_count + 1);
-        assert!(edit.swap_face(&custom_id, FaceKind::VfdSegmentedMeter));
-        assert!(edit.can_undo());
-        assert!(edit.undo());
-        assert_eq!(
-            edit.current.tiles.last().unwrap().face,
-            FaceKind::KpiTextReadout
-        );
-        assert!(edit.redo());
-        assert_eq!(
-            edit.current.tiles.last().unwrap().face,
-            FaceKind::VfdSegmentedMeter
-        );
-        let committed = edit.commit();
-        assert_eq!(committed.tiles.len(), start_count + 1);
 
         assert_eq!(FaceKind::ALL.len(), 14);
         assert!(
@@ -589,7 +562,12 @@ mod tests {
             std::process::id()
         ));
         std::fs::write(&corrupt_wp, "not json at all").expect("write corrupt workspace");
-        assert!(WorkspaceProfile::load_from(&corrupt_wp).is_err());
+        assert!(crate::pages::legacy::LegacyWorkspace::load_from(&corrupt_wp).is_err());
+        // A corrupt fallback file migrates the default layout instead of failing.
+        assert_eq!(
+            crate::pages::legacy::startup_legacy_page(None, &corrupt_wp),
+            crate::pages::legacy::LegacyPage::default_summary()
+        );
         let _ = std::fs::remove_file(&corrupt_wp);
 
         let mut theme = ThemeEngine::new();
