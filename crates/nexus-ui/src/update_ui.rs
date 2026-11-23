@@ -94,13 +94,7 @@ pub fn handle_early_args(args: &[String]) -> Option<i32> {
 
 #[cfg(windows)]
 fn run_helper_mode(h: &HelperArgs) -> i32 {
-    match nexus_update::apply::run_helper(h) {
-        Ok(()) => 0,
-        Err(e) => {
-            eprintln!("nexus-monitor: update helper failed: {e}");
-            1
-        }
-    }
+    nexus_update::apply::run_helper_logged(h)
 }
 
 #[cfg(not(windows))]

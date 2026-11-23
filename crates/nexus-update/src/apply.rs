@@ -67,6 +67,18 @@ pub fn sh_quote(p: &Path) -> String {
     format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"))
 }
 
+/// Prefix of the temp folder that holds the generated hand-off script
+/// (`nexus-update-<pid>-<stamp>`). The download folder uses `nexus-update-dl-`.
+pub const SCRIPT_DIR_PREFIX: &str = "nexus-update-";
+
+/// Last step of the hand-off script: remove the folder holding the script, but
+/// only when its name is `nexus-update-<digits>-<digits>`. Any other folder
+/// (for example a shared one) is left alone.
+const UNIX_SELF_CLEANUP: &str = "SELF_DIR=\"$(dirname \"$0\")\"\n\
+case \"$(basename \"$SELF_DIR\")\" in\n\
+\x20 nexus-update-[0-9]*-[0-9]*) rm -rf -- \"$SELF_DIR\" ;;\n\
+esac\n";
+
 /// Render the POSIX sh hand-off script (pure).
 pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
     let q = sh_quote;
@@ -141,7 +153,7 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
         s.push_str(&format!("DLDIR={}\n", q(dl)));
         s.push_str("rm -rf -- \"$DLDIR\"\n");
     }
-    s.push_str("rm -rf -- \"$(dirname \"$0\")\"\n");
+    s.push_str(UNIX_SELF_CLEANUP);
     s.push_str("exit 0\n");
     Ok(s)
 }
@@ -151,7 +163,10 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
 pub fn write_unix_handoff_script(plan: &HandOffPlan) -> Result<PathBuf, UpdateError> {
     use std::os::unix::fs::PermissionsExt;
     let text = unix_handoff_script(plan)?;
-    let dir = std::env::temp_dir().join(format!("nexus-update-{}-{}", plan.wait_pid, plan.stamp));
+    let dir = std::env::temp_dir().join(format!(
+        "{SCRIPT_DIR_PREFIX}{}-{}",
+        plan.wait_pid, plan.stamp
+    ));
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("handoff.sh");
     std::fs::write(&path, text)?;
@@ -203,8 +218,53 @@ pub fn parse_helper_args(args: &[String]) -> Option<HelperArgs> {
     })
 }
 
+/// File name of the Windows helper log, written in the temp folder.
+pub const HELPER_LOG_NAME: &str = "nexus-update-helper.log";
+/// File-name prefix of the helper's temp copy of the exe.
+pub const HELPER_COPY_PREFIX: &str = "nexus-update-helper-";
+
+/// Path of the helper log: `<temp dir>/nexus-update-helper.log` (on Windows,
+/// `%TEMP%\nexus-update-helper.log`). Every helper run appends to it.
+pub fn helper_log_path() -> PathBuf {
+    std::env::temp_dir().join(HELPER_LOG_NAME)
+}
+
+/// Append one timestamped line to `log`. Best effort: never fails the update.
+pub fn append_log(log: &Path, msg: &str) {
+    use std::io::Write;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+    {
+        let _ = writeln!(f, "{secs} pid={} {msg}", std::process::id());
+    }
+}
+
+/// True when `p` looks like the helper's own temp copy of the exe.
+/// Guards the self-delete so it can never remove the installed app.
+pub fn is_helper_copy(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy().to_ascii_lowercase();
+        n.starts_with(HELPER_COPY_PREFIX) && n.ends_with(".exe")
+    })
+}
+
+/// `cmd /C` command line that waits about 3 seconds, then deletes `exe`.
+/// A running exe cannot delete itself, so a detached `cmd` does it after exit.
+pub fn self_delete_cmdline(exe: &Path) -> String {
+    format!(
+        "ping -n 4 127.0.0.1 >nul & del /f /q \"{}\"",
+        exe.to_string_lossy().replace('"', "")
+    )
+}
+
 #[cfg(windows)]
-pub use windows_impl::{run_helper, spawn_windows_helper};
+pub use windows_impl::{run_helper, run_helper_logged, spawn_windows_helper};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -248,8 +308,12 @@ mod windows_impl {
         };
         let pid = std::process::id();
         let exe = std::env::current_exe()?;
-        let helper = std::env::temp_dir().join(format!("nexus-update-helper-{pid}.exe"));
+        let helper = std::env::temp_dir().join(format!("{}{pid}.exe", super::HELPER_COPY_PREFIX));
         std::fs::copy(&exe, &helper)?;
+        super::append_log(
+            &super::helper_log_path(),
+            &format!("spawning helper {}", helper.display()),
+        );
         let mut cmd = Command::new(&helper);
         cmd.arg("--update-helper")
             .arg("--wait-pid")
@@ -361,6 +425,91 @@ mod windows_impl {
         Ok(())
     }
 
+    fn show_error(msg: &str) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+        let text = wide(msg.as_ref());
+        let title = wide("Nexus System Monitor update".as_ref());
+        // SAFETY: both buffers are NUL-terminated and outlive the call.
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            );
+        }
+    }
+
+    /// Delete this helper's temp copy of the exe once the process has exited.
+    fn schedule_self_delete(log: &Path) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        if !super::is_helper_copy(&exe) {
+            super::append_log(log, "self-delete skipped: not a helper temp copy");
+            return;
+        }
+        let r = Command::new("cmd")
+            .arg("/C")
+            .raw_arg(super::self_delete_cmdline(&exe))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn();
+        match r {
+            Ok(_) => super::append_log(log, "scheduled deletion of the helper temp copy"),
+            Err(e) => super::append_log(log, &format!("could not schedule self-delete: {e}")),
+        }
+    }
+
+    /// Helper entry point used by the app: logs every run to
+    /// [`super::helper_log_path`], shows a message box on failure, and
+    /// schedules deletion of the helper's temp copy. Returns the exit code.
+    pub fn run_helper_logged(args: &HelperArgs) -> i32 {
+        let log = super::helper_log_path();
+        super::append_log(
+            &log,
+            &format!(
+                "helper start: wait_pid={} installer={} relaunch={} portable={}",
+                args.wait_pid,
+                args.installer.display(),
+                args.relaunch.display(),
+                args.portable
+            ),
+        );
+        let hook_log = log.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            super::append_log(&hook_log, &format!("helper panic: {info}"));
+        }));
+        let code = match std::panic::catch_unwind(|| run_helper(args)) {
+            Ok(Ok(())) => {
+                super::append_log(&log, "helper ok: update installed and app relaunched");
+                0
+            }
+            Ok(Err(e)) => {
+                super::append_log(&log, &format!("helper FAILED: {e}"));
+                show_error(&format!(
+                    "{e}\n\nThe app was not updated. Details: {}",
+                    log.display()
+                ));
+                1
+            }
+            Err(_) => {
+                super::append_log(&log, "helper FAILED: internal error (panic)");
+                show_error(&format!(
+                    "The update failed unexpectedly.\n\nDetails: {}",
+                    log.display()
+                ));
+                1
+            }
+        };
+        schedule_self_delete(&log);
+        code
+    }
+
     /// Helper-mode entry point (binary calls this on `--update-helper`).
     pub fn run_helper(args: &HelperArgs) -> Result<(), UpdateError> {
         wait_pid(args.wait_pid);
@@ -445,7 +594,7 @@ mod tests {
         assert!(s.contains("restore"));
         // Not an app-made download dir: only the script dir is removed.
         assert!(!s.contains("DLDIR="));
-        assert!(s.contains("rm -rf -- \"$(dirname \"$0\")\"\nexit 0\n"));
+        assert!(s.ends_with(&format!("{UNIX_SELF_CLEANUP}exit 0\n")));
     }
 
     #[cfg(unix)]
@@ -456,7 +605,7 @@ mod tests {
         let s = unix_handoff_script(&p).unwrap();
         let tail = s.split("nohup \"$RELAUNCH\"").nth(1).unwrap();
         assert!(tail.contains("DLDIR='/tmp/nexus-update-dl-1-7'\nrm -rf -- \"$DLDIR\"\n"));
-        assert!(tail.ends_with("rm -rf -- \"$(dirname \"$0\")\"\nexit 0\n"));
+        assert!(tail.ends_with(&format!("{UNIX_SELF_CLEANUP}exit 0\n")));
         // Failure paths (restore) never touch DLDIR.
         let head = s.split("nohup \"$RELAUNCH\"").next().unwrap();
         assert!(!head.contains("rm -rf -- \"$DLDIR\""));
@@ -497,6 +646,62 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    fn run_cleanup_in(dir_name: &str) -> bool {
+        let base = std::env::temp_dir().join(format!("nexus-guard-test-{}", std::process::id()));
+        let dir = base.join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("handoff.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n{UNIX_SELF_CLEANUP}exit 0\n")).unwrap();
+        let st = std::process::Command::new("/bin/sh")
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let gone = !dir.exists();
+        let _ = std::fs::remove_dir_all(&base);
+        gone
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_cleanup_only_removes_own_temp_dir() {
+        assert!(run_cleanup_in("nexus-update-4242-1700000000"));
+        // Shared, unrelated and download folders are kept.
+        assert!(!run_cleanup_in("shared"));
+        assert!(!run_cleanup_in("Downloads"));
+        assert!(!run_cleanup_in("nexus-update-dl-4242-1700000000"));
+        assert!(!run_cleanup_in("nexus-update-"));
+    }
+
+    #[test]
+    fn helper_log_appends_every_run() {
+        let log =
+            std::env::temp_dir().join(format!("nexus-helper-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        append_log(&log, "first");
+        append_log(&log, "second");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.lines().next().unwrap().ends_with("first"));
+        assert!(text.contains("pid="));
+        assert!(helper_log_path().ends_with(HELPER_LOG_NAME));
+    }
+
+    #[test]
+    fn helper_copy_guard_and_delete_cmd() {
+        assert!(is_helper_copy(Path::new(
+            "Temp/nexus-update-helper-123.exe"
+        )));
+        assert!(!is_helper_copy(Path::new(
+            "Program Files/Nexus/nexus-monitor.exe"
+        )));
+        let c = self_delete_cmdline(Path::new("C:\\Temp\\nexus-update-helper-9.exe"));
+        assert!(c.contains("del /f /q \"C:\\Temp\\nexus-update-helper-9.exe\""));
+        assert!(c.starts_with("ping -n 4"));
     }
 
     #[test]
