@@ -106,6 +106,13 @@ impl<K: Eq + Hash + Clone> SelectionSet<K> {
         }
     }
 
+    /// Selects every key in `order`. The first row becomes the anchor and primary.
+    pub fn select_all(&mut self, order: &[K]) {
+        self.selected = order.iter().cloned().collect();
+        self.anchor = order.first().cloned();
+        self.primary = order.first().cloned();
+    }
+
     /// Drops keys that are no longer in `order` (process exited, filter changed).
     pub fn prune(&mut self, order: &[K]) {
         let live: HashSet<&K> = order.iter().collect();
@@ -219,5 +226,15 @@ mod tests {
         s.clear();
         assert!(s.is_empty());
         assert_eq!(s.primary(), None);
+    }
+
+    #[test]
+    fn select_all_picks_every_visible_row() {
+        let mut s: SelectionSet<u32> = SelectionSet::default();
+        s.select_all(&[4, 5, 6]);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.primary(), Some(&4));
+        s.clear();
+        assert!(s.is_empty());
     }
 }

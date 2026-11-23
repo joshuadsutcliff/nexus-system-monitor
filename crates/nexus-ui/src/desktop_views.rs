@@ -236,7 +236,91 @@ pub fn hig_status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
+// ---- KDE scheme roles (UX plan step 6) ------------------------------------------------
+// The active KDE scheme is published to the egui context once per frame, so charts and
+// the HIG colour helpers read roles from the theme engine, never from per-view literals.
+
+fn kde_scheme_id() -> egui::Id {
+    egui::Id::NULL.with("nexus_kde_scheme")
+}
+
+pub fn publish_kde_scheme(ctx: &egui::Context, scheme: Option<crate::theme::kde::KdeScheme>) {
+    ctx.data_mut(|d| {
+        if let Some(s) = scheme {
+            d.insert_temp(kde_scheme_id(), s);
+        } else {
+            d.remove::<crate::theme::kde::KdeScheme>(kde_scheme_id());
+        }
+    });
+}
+
+pub fn kde_scheme_of(ctx: &egui::Context) -> Option<crate::theme::kde::KdeScheme> {
+    ctx.data(|d| d.get_temp(kde_scheme_id()))
+}
+
+pub fn rgb8(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Bar-chart canvas fill: View background under a KDE scheme, the Nexus ink otherwise.
+pub fn chart_bar_canvas_bg(ui: &egui::Ui) -> Color32 {
+    kde_scheme_of(ui.ctx())
+        .map(|s| rgb8(s.view.background_normal))
+        .unwrap_or(Color32::from_rgb(7, 10, 14))
+}
+
+/// Bar-chart grid line colour.
+pub fn chart_bar_grid(ui: &egui::Ui) -> Color32 {
+    kde_scheme_of(ui.ctx())
+        .map(|s| rgb8(s.separator(0.2)))
+        .unwrap_or(Color32::from_rgba_unmultiplied(120, 140, 160, 32))
+}
+
+/// Maps KDE roles onto egui `Visuals`: selection, links, widget states, striping, separators.
+pub fn apply_kde_scheme_to_visuals(
+    visuals: &mut egui::Visuals,
+    scheme: Option<&crate::theme::kde::KdeScheme>,
+) {
+    let Some(s) = scheme else { return };
+    let w = &s.window;
+    let ink = rgb8(w.foreground_normal);
+    let sep = Stroke::new(1.0, rgb8(s.separator(0.2)));
+    visuals.panel_fill = rgb8(w.background_normal);
+    visuals.window_fill = rgb8(w.background_normal);
+    visuals.window_stroke = Stroke::new(1.0, rgb8(s.separator(0.2)));
+    visuals.extreme_bg_color = rgb8(s.view.background_normal);
+    visuals.faint_bg_color = rgb8(s.view.background_alternate);
+    visuals.code_bg_color = rgb8(s.view.background_alternate);
+    visuals.selection.bg_fill = rgb8(s.selection.background_normal);
+    visuals.selection.stroke = Stroke::new(1.0, rgb8(s.selection.foreground_normal));
+    visuals.hyperlink_color = rgb8(w.foreground_link);
+    visuals.warn_fg_color = rgb8(w.foreground_neutral);
+    visuals.error_fg_color = rgb8(w.foreground_negative);
+    visuals.override_text_color = None;
+    visuals.weak_text_color = Some(rgb8(w.foreground_inactive));
+    visuals.widgets.noninteractive.bg_fill = rgb8(w.background_normal);
+    visuals.widgets.noninteractive.bg_stroke = sep;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, ink);
+    visuals.widgets.inactive.bg_fill = rgb8(s.button.background_normal);
+    visuals.widgets.inactive.weak_bg_fill = rgb8(s.button.background_normal);
+    visuals.widgets.inactive.bg_stroke = sep;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, rgb8(s.button.foreground_normal));
+    visuals.widgets.hovered.bg_fill = rgb8(s.button.background_normal);
+    visuals.widgets.hovered.weak_bg_fill = rgb8(s.button.background_normal);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, rgb8(s.button.decoration_hover));
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, rgb8(s.button.foreground_normal));
+    visuals.widgets.active.bg_fill = rgb8(s.button.background_normal);
+    visuals.widgets.active.weak_bg_fill = rgb8(s.button.background_normal);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, rgb8(s.button.decoration_focus));
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, rgb8(s.button.foreground_active));
+    visuals.widgets.open.bg_fill = rgb8(s.tooltip.background_normal);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, rgb8(s.tooltip.foreground_normal));
+}
+
 pub fn hig_green(ui: &egui::Ui) -> Color32 {
+    if let Some(s) = kde_scheme_of(ui.ctx()) {
+        return rgb8(s.window.foreground_positive);
+    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(48, 209, 88)
     } else {
@@ -245,6 +329,9 @@ pub fn hig_green(ui: &egui::Ui) -> Color32 {
 }
 
 pub fn hig_blue(ui: &egui::Ui) -> Color32 {
+    if let Some(s) = kde_scheme_of(ui.ctx()) {
+        return rgb8(s.window.decoration_focus);
+    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(56, 166, 255)
     } else {
@@ -253,6 +340,9 @@ pub fn hig_blue(ui: &egui::Ui) -> Color32 {
 }
 
 pub fn hig_amber(ui: &egui::Ui) -> Color32 {
+    if let Some(s) = kde_scheme_of(ui.ctx()) {
+        return rgb8(s.window.foreground_neutral);
+    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(255, 204, 56)
     } else {
@@ -261,6 +351,9 @@ pub fn hig_amber(ui: &egui::Ui) -> Color32 {
 }
 
 pub fn hig_red(ui: &egui::Ui) -> Color32 {
+    if let Some(s) = kde_scheme_of(ui.ctx()) {
+        return rgb8(s.window.foreground_negative);
+    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(255, 85, 74)
     } else {
@@ -269,6 +362,9 @@ pub fn hig_red(ui: &egui::Ui) -> Color32 {
 }
 
 pub fn hig_purple(ui: &egui::Ui) -> Color32 {
+    if let Some(s) = kde_scheme_of(ui.ctx()) {
+        return rgb8(s.window.foreground_visited);
+    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(203, 114, 255)
     } else {
@@ -277,6 +373,9 @@ pub fn hig_purple(ui: &egui::Ui) -> Color32 {
 }
 
 pub fn hig_gray(ui: &egui::Ui) -> Color32 {
+    if let Some(s) = kde_scheme_of(ui.ctx()) {
+        return rgb8(s.window.foreground_inactive);
+    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(186, 198, 214)
     } else {
@@ -285,6 +384,9 @@ pub fn hig_gray(ui: &egui::Ui) -> Color32 {
 }
 
 pub fn hig_secondary_text(ui: &egui::Ui) -> Color32 {
+    if let Some(s) = kde_scheme_of(ui.ctx()) {
+        return rgb8(s.window.foreground_inactive);
+    }
     if ui.visuals().dark_mode {
         Color32::from_rgb(194, 206, 222)
     } else {
@@ -1050,23 +1152,50 @@ pub struct ProcessSparklineHistory {
 
 impl ProcessSparklineHistory {
     pub fn push(&mut self, cpu_pct: f64, mem_mib: f64) {
-        if self.cpu.len() >= 30 {
-            self.cpu.pop_front();
-        }
-        self.cpu.push_back(if cpu_pct.is_finite() {
-            cpu_pct.max(0.0)
-        } else {
-            0.0
-        });
-        if self.mem_mib.len() >= 30 {
-            self.mem_mib.pop_front();
-        }
-        self.mem_mib.push_back(if mem_mib.is_finite() {
-            mem_mib.max(0.0)
-        } else {
-            0.0
-        });
+        use crate::process_details::{HISTORY_SAMPLES, push_bounded};
+        push_bounded(&mut self.cpu, cpu_pct, HISTORY_SAMPLES);
+        push_bounded(&mut self.mem_mib, mem_mib, HISTORY_SAMPLES);
     }
+}
+
+/// History line in chart colours: View background for the track, the focus colour for the line.
+/// Under a KDE scheme these are the scheme roles. `scale_100` pins the top to 100.
+pub fn draw_history_line(
+    ui: &mut egui::Ui,
+    values: &VecDeque<f64>,
+    size: Vec2,
+    scale_100: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(3), chart_bar_canvas_bg(ui));
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, chart_bar_grid(ui)),
+    );
+    if values.len() >= 2 {
+        let y_max = if scale_100 {
+            100.0
+        } else {
+            values.iter().copied().fold(1.0_f64, f64::max)
+        };
+        let n = values.len();
+        let pts: Vec<Pos2> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let nx = (i as f32) / ((n - 1) as f32);
+                let ny = (v / y_max).clamp(0.0, 1.0) as f32;
+                Pos2::new(
+                    rect.min.x + nx * rect.width(),
+                    rect.max.y - ny * rect.height(),
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(1.4, hig_blue(ui))));
+    }
+    resp
 }
 
 pub fn draw_inline_sparkline(
@@ -1263,6 +1392,7 @@ pub struct PlatformDataCache {
     pub process_sparklines: HashMap<ProcessKey, ProcessSparklineHistory>,
     pub process_columns: Vec<TableColumnConfig>,
     pub process_columns_open: bool,
+    pub column_catalog_open: bool,
     pub app_columns: Vec<TableColumnConfig>,
     pub app_columns_open: bool,
     pub apps_sort_column: AppSortColumn,
@@ -1318,6 +1448,7 @@ impl PlatformDataCache {
             process_sparklines: HashMap::new(),
             process_columns: default_process_columns(),
             process_columns_open: false,
+            column_catalog_open: false,
             app_columns: default_app_columns(),
             app_columns_open: false,
             apps_sort_column: AppSortColumn::Name,
@@ -2797,16 +2928,21 @@ fn draw_health_trend_sparkline(
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    let canvas_bg = if ui.visuals().dark_mode {
-        Color32::from_rgb(10, 14, 20)
-    } else {
-        Color32::from_rgb(244, 247, 252)
-    };
-    let canvas_border = if ui.visuals().dark_mode {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-    } else {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 26)
-    };
+    let kde = kde_scheme_of(ui.ctx());
+    let canvas_bg =
+        kde.map(|s| rgb8(s.view.background_normal))
+            .unwrap_or(if ui.visuals().dark_mode {
+                Color32::from_rgb(10, 14, 20)
+            } else {
+                Color32::from_rgb(244, 247, 252)
+            });
+    let canvas_border = kde
+        .map(|s| rgb8(s.separator(0.2)))
+        .unwrap_or(if ui.visuals().dark_mode {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 26)
+        });
     let label_col = if ui.visuals().dark_mode {
         Color32::from_gray(210)
     } else {
@@ -5948,21 +6084,24 @@ pub fn draw_multi_series_history_canvas(
     );
     let painter = ui.painter_at(rect);
     let dark = ui.visuals().dark_mode;
-    let canvas_bg = if dark {
-        Color32::from_rgb(10, 14, 20)
-    } else {
-        Color32::from_rgb(244, 247, 252)
-    };
-    let canvas_border = if dark {
+    let kde = kde_scheme_of(ui.ctx());
+    let canvas_bg = kde
+        .map(|s| rgb8(s.view.background_normal))
+        .unwrap_or(if dark {
+            Color32::from_rgb(10, 14, 20)
+        } else {
+            Color32::from_rgb(244, 247, 252)
+        });
+    let canvas_border = kde.map(|s| rgb8(s.separator(0.2))).unwrap_or(if dark {
         Color32::from_rgba_unmultiplied(255, 255, 255, 28)
     } else {
         Color32::from_rgba_unmultiplied(15, 23, 42, 26)
-    };
-    let grid_col = if dark {
+    });
+    let grid_col = kde.map(|s| rgb8(s.separator(0.2))).unwrap_or(if dark {
         Color32::from_rgba_unmultiplied(148, 163, 184, 30)
     } else {
         Color32::from_rgba_unmultiplied(100, 116, 139, 36)
-    };
+    });
     painter.rect_filled(rect, CornerRadius::same(6), canvas_bg);
     painter.rect_stroke(
         rect,
@@ -6342,6 +6481,60 @@ pub fn metric_mib(m: &Metric<f64>) -> f64 {
         MetricReading::Measured { value, .. } => value / (1024.0 * 1024.0),
         _ => 0.0,
     }
+}
+
+/// Floating column catalog (UX plan step 7a): one checkbox per catalog column.
+/// Returns true when the layout changed.
+pub fn draw_column_catalog_window(
+    ctx: &egui::Context,
+    open: &mut bool,
+    columns: &mut [TableColumnConfig],
+) -> bool {
+    use crate::table_header::{can_hide, column_catalog, set_column_visible};
+    let mut dirty = false;
+    let style = ctx.global_style();
+    let solid = egui::Frame::window(&style).fill(style.visuals.panel_fill.to_opaque());
+    egui::Window::new("Column catalog")
+        .frame(solid)
+        .anchor(egui::Align2::RIGHT_TOP, [-SPACE_LG, 96.0])
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new("Choose which columns the table shows.")
+                    .font(FontId::proportional(TEXT_CAPTION))
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.add_space(SPACE_SM);
+            let ids: Vec<(CompactString, CompactString)> = columns
+                .iter()
+                .map(|c| (c.id.clone(), c.label.clone()))
+                .collect();
+            for (id, label) in ids {
+                let mut visible = columns
+                    .iter()
+                    .any(|c| c.id == id && c.style != ColumnDisplayStyle::Hidden);
+                let locked = visible && !can_hide(columns, id.as_str());
+                if ui
+                    .add_enabled(!locked, egui::Checkbox::new(&mut visible, label.as_str()))
+                    .changed()
+                    && set_column_visible(columns, id.as_str(), visible)
+                {
+                    dirty = true;
+                }
+            }
+            ui.add_space(SPACE_SM);
+            if ui.button("Restore default columns").clicked() {
+                for c in column_catalog() {
+                    let want = c.style != ColumnDisplayStyle::Hidden;
+                    if set_column_visible(columns, c.id.as_str(), want) {
+                        dirty = true;
+                    }
+                }
+            }
+        });
+    dirty
 }
 
 #[cfg(test)]

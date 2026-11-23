@@ -57,6 +57,7 @@ pub enum ProcessActionType {
     Resume = 3,      // SIGCONT
     Signal = 4,      // Custom signal 1..=31
     SetPriority = 5, // Nice -20..=20
+    SetAffinity = 6, // CPU list; use `ActionCoordinator::execute_affinity`
 }
 
 #[cfg(unix)]
@@ -66,13 +67,125 @@ const fn standard_signal(action: ProcessActionType) -> Option<i32> {
         ProcessActionType::ForceKill => Some(libc::SIGKILL),
         ProcessActionType::Suspend => Some(libc::SIGSTOP),
         ProcessActionType::Resume => Some(libc::SIGCONT),
-        ProcessActionType::Signal | ProcessActionType::SetPriority => None,
+        ProcessActionType::Signal
+        | ProcessActionType::SetPriority
+        | ProcessActionType::SetAffinity => None,
     }
 }
 
 #[cfg(not(unix))]
 const fn standard_signal(_action: ProcessActionType) -> Option<i32> {
     None
+}
+
+/// One entry in the Send Signal menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalSpec {
+    /// Short name without the `SIG` prefix, for example `TERM`.
+    pub name: &'static str,
+    /// Number for this platform. Linux and macOS differ for USR1, USR2, STOP and CONT.
+    pub number: i32,
+    /// False when this platform cannot send the signal (Windows, except TERM and KILL).
+    pub supported: bool,
+}
+
+#[cfg(unix)]
+pub fn common_signals() -> Vec<SignalSpec> {
+    let s = |name, number| SignalSpec {
+        name,
+        number,
+        supported: true,
+    };
+    vec![
+        s("TERM", libc::SIGTERM),
+        s("KILL", libc::SIGKILL),
+        s("STOP", libc::SIGSTOP),
+        s("CONT", libc::SIGCONT),
+        s("HUP", libc::SIGHUP),
+        s("INT", libc::SIGINT),
+        s("USR1", libc::SIGUSR1),
+        s("USR2", libc::SIGUSR2),
+    ]
+}
+
+/// Windows has no POSIX signals. Numbers are nominal; only TERM and KILL map to `taskkill`.
+#[cfg(not(unix))]
+pub fn common_signals() -> Vec<SignalSpec> {
+    let s = |name, number, supported| SignalSpec {
+        name,
+        number,
+        supported,
+    };
+    vec![
+        s("TERM", 15, true),
+        s("KILL", 9, true),
+        s("STOP", 19, false),
+        s("CONT", 18, false),
+        s("HUP", 1, false),
+        s("INT", 2, false),
+        s("USR1", 10, false),
+        s("USR2", 12, false),
+    ]
+}
+
+/// True when Set Affinity can run on this platform (Linux only).
+pub const fn affinity_supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// Reason the Affinity action is off on this platform.
+pub const fn affinity_unsupported_reason() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS does not let one process set another process's CPU affinity."
+    } else {
+        "Windows affinity is not supported by Nexus yet. It is available on Linux."
+    }
+}
+
+/// Builds the `taskset -c` list ("0,2,3") from CPU indexes. Sorted, no duplicates.
+/// Returns `None` for an empty set (a process must keep at least one CPU).
+pub fn affinity_cpu_list(cpus: &[usize]) -> Option<String> {
+    let mut v = cpus.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    if v.is_empty() {
+        return None;
+    }
+    Some(v.iter().map(usize::to_string).collect::<Vec<_>>().join(","))
+}
+
+/// Parses a CPU list such as "0-3,6" into indexes. Returns `None` on bad text.
+pub fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    for part in text.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            let (a, b): (usize, usize) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+            if a > b || b - a > 4096 {
+                return None;
+            }
+            out.extend(a..=b);
+        } else {
+            out.push(part.parse().ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// Reads the current CPU list of `pid` with `taskset` (Linux). `None` when unknown.
+pub fn read_affinity(pid: i32) -> Option<Vec<usize>> {
+    if !affinity_supported() {
+        return None;
+    }
+    let out = Command::new("taskset")
+        .args(["-p", "-c", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_cpu_list(text.rsplit(':').next()?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +272,11 @@ impl ActionCoordinator {
                 }
                 Self::dispatch_signal(live.pid, sig, dry_run)
             }
+            ProcessActionType::SetAffinity => Err(ActionError::ExecutionFailed {
+                code: 3,
+                errno: 22,
+                tag: "action.affinity.use_execute_affinity",
+            }),
             ProcessActionType::SetPriority => {
                 let prio = req.priority.unwrap_or(999);
                 if !(-20..=20).contains(&prio) {
@@ -228,6 +346,64 @@ impl ActionCoordinator {
                     }),
                 }
             }
+        }
+    }
+
+    /// Sets the CPU affinity of `target` to `cpus` after the same two live `ProcessKey` checks.
+    /// Linux only (`taskset`); other platforms return an unsupported error.
+    pub fn execute_affinity(
+        &self,
+        target: &ProcessKey,
+        cpus: &[usize],
+        dry_run: bool,
+    ) -> Result<(), ActionError> {
+        let resolved = Self::resolve_live(target)?;
+        let live = Self::resolve_live(&resolved)?;
+        if !target.matches_live(&live) {
+            return Err(ActionError::TargetChanged { pid: target.pid });
+        }
+        let Some(list) = affinity_cpu_list(cpus) else {
+            return Err(ActionError::ExecutionFailed {
+                code: 3,
+                errno: 22,
+                tag: "action.affinity.empty",
+            });
+        };
+        if !affinity_supported() {
+            return Err(ActionError::ExecutionFailed {
+                code: 3,
+                errno: 1,
+                tag: "action.affinity.unsupported",
+            });
+        }
+        if dry_run {
+            return Ok(());
+        }
+        let out = Command::new("taskset")
+            .args(["-a", "-p", "-c", &list, &live.pid.to_string()])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
+                let errno = if text.contains("no such process") {
+                    3
+                } else if text.contains("invalid argument") {
+                    22
+                } else {
+                    1
+                };
+                Err(ActionError::ExecutionFailed {
+                    code: 3,
+                    errno,
+                    tag: "action.affinity.failed",
+                })
+            }
+            Err(_) => Err(ActionError::ExecutionFailed {
+                code: 3,
+                errno: 1,
+                tag: "action.affinity.failed",
+            }),
         }
     }
 
@@ -2017,6 +2193,89 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn common_signals_use_macos_numbers() {
+        let n: Vec<(&str, i32)> = common_signals()
+            .iter()
+            .map(|s| (s.name, s.number))
+            .collect();
+        assert_eq!(
+            n,
+            vec![
+                ("TERM", 15),
+                ("KILL", 9),
+                ("STOP", 17),
+                ("CONT", 19),
+                ("HUP", 1),
+                ("INT", 2),
+                ("USR1", 30),
+                ("USR2", 31)
+            ]
+        );
+        assert!(common_signals().iter().all(|s| s.supported));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn common_signals_use_linux_numbers() {
+        let n: Vec<(&str, i32)> = common_signals()
+            .iter()
+            .map(|s| (s.name, s.number))
+            .collect();
+        assert_eq!(
+            n,
+            vec![
+                ("TERM", 15),
+                ("KILL", 9),
+                ("STOP", 19),
+                ("CONT", 18),
+                ("HUP", 1),
+                ("INT", 2),
+                ("USR1", 10),
+                ("USR2", 12)
+            ]
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn common_signals_on_windows_support_only_term_and_kill() {
+        for s in common_signals() {
+            assert_eq!(s.supported, matches!(s.name, "TERM" | "KILL"), "{}", s.name);
+        }
+    }
+
+    #[test]
+    fn common_signals_are_valid_for_the_signal_action() {
+        for s in common_signals() {
+            assert!((1..=31).contains(&s.number), "{}", s.name);
+        }
+        assert_eq!(common_signals().len(), 8);
+    }
+
+    #[test]
+    fn affinity_mask_builds_sorted_deduped_list() {
+        assert_eq!(affinity_cpu_list(&[3, 0, 2, 2]).as_deref(), Some("0,2,3"));
+        assert_eq!(affinity_cpu_list(&[7]).as_deref(), Some("7"));
+        assert_eq!(affinity_cpu_list(&[]), None);
+    }
+
+    #[test]
+    fn cpu_list_parser_handles_ranges_and_rejects_junk() {
+        assert_eq!(parse_cpu_list("0-3,6\n"), Some(vec![0, 1, 2, 3, 6]));
+        assert_eq!(parse_cpu_list("5"), Some(vec![5]));
+        assert_eq!(parse_cpu_list("3-1"), None);
+        assert_eq!(parse_cpu_list("a"), None);
+        assert_eq!(parse_cpu_list("1,,2"), None);
+    }
+
+    #[test]
+    fn affinity_support_matches_platform() {
+        assert_eq!(affinity_supported(), cfg!(target_os = "linux"));
+        assert!(!affinity_unsupported_reason().is_empty());
+    }
     use nexus_core::{MetricProvenance, MetricQuality, SourceId, UnavailableReason, UnitTag};
 
     fn test_prov() -> MetricProvenance {

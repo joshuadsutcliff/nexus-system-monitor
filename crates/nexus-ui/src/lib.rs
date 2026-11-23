@@ -7,8 +7,12 @@ pub mod desktop_views;
 pub mod faces;
 pub mod ipc;
 pub mod prefs;
+pub mod process_details;
+pub mod process_keys;
+pub mod process_tree;
 pub mod selection;
 pub mod shaders;
+pub mod table_header;
 pub mod theme;
 pub mod update_ui;
 pub mod views;
@@ -171,7 +175,7 @@ mod tests {
     fn theme_engine_loads_bundled_fonts_skins_and_crystal_glass_luminance() {
         let mut theme = ThemeEngine::new();
         assert_eq!(theme.skins.len(), 5);
-        assert_eq!(CrystalGlassPreset::ALL.len(), 20);
+        assert_eq!(CrystalGlassPreset::ALL.len(), 23);
 
         for preset in CrystalGlassPreset::ALL {
             let meta = preset.metadata();
@@ -761,6 +765,58 @@ mod tests {
         let partial = UserPreferences::load_from(&path).unwrap();
         assert!(partial.confirm_skips.quit && !partial.confirm_skips.force_quit);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kde_presets_map_scheme_roles_onto_theme_and_visuals() {
+        use crate::theme::kde::KdeScheme;
+        let dark = KdeScheme::breeze_dark();
+        let meta = CrystalGlassPreset::KdeBreezeDark.metadata();
+        assert!(meta.is_dark);
+        assert_eq!(meta.window_bg_hex.as_str(), "#202326");
+        assert_eq!(meta.surface_bg_hex.as_str(), "#141618");
+        assert_eq!(meta.accent_hex.as_str(), "#3DAEE9");
+        assert_eq!(meta.text_accent_hex.as_str(), "#1D99F3");
+        let light = CrystalGlassPreset::KdeBreezeLight.metadata();
+        assert!(!light.is_dark);
+        assert_eq!(light.window_bg_hex.as_str(), "#EFF0F1");
+        assert_eq!(light.surface_bg_hex.as_str(), "#FFFFFF");
+        for p in [
+            CrystalGlassPreset::KdeBreezeDark,
+            CrystalGlassPreset::KdeBreezeLight,
+            CrystalGlassPreset::KdeSystemScheme,
+        ] {
+            assert!(p.is_kde());
+        }
+        assert!(!CrystalGlassPreset::Nord.is_kde());
+
+        let mut v = egui::Visuals::dark();
+        crate::desktop_views::apply_kde_scheme_to_visuals(&mut v, Some(&dark));
+        assert_eq!(v.selection.bg_fill, egui::Color32::from_rgb(61, 174, 233));
+        assert_eq!(v.hyperlink_color, egui::Color32::from_rgb(29, 153, 243));
+        assert_eq!(v.error_fg_color, egui::Color32::from_rgb(218, 68, 83));
+        assert_eq!(v.warn_fg_color, egui::Color32::from_rgb(246, 116, 0));
+        assert_eq!(v.extreme_bg_color, egui::Color32::from_rgb(20, 22, 24));
+        assert_eq!(v.faint_bg_color, egui::Color32::from_rgb(29, 31, 34));
+        assert_eq!(
+            v.widgets.inactive.bg_fill,
+            egui::Color32::from_rgb(41, 44, 48)
+        );
+        assert_eq!(
+            v.widgets.hovered.bg_stroke.color,
+            egui::Color32::from_rgb(61, 174, 233)
+        );
+
+        // Engine: only KDE presets expose a scheme; `None` leaves visuals untouched.
+        let mut theme = ThemeEngine::new();
+        theme.glass_preset = CrystalGlassPreset::Nord;
+        assert!(theme.kde_scheme().is_none());
+        theme.glass_preset = CrystalGlassPreset::KdeBreezeLight;
+        assert_eq!(theme.kde_scheme(), Some(KdeScheme::breeze_light()));
+        let before = egui::Visuals::dark();
+        let mut same = before.clone();
+        crate::desktop_views::apply_kde_scheme_to_visuals(&mut same, None);
+        assert_eq!(before.selection.bg_fill, same.selection.bg_fill);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::table_header::ShowFilter;
 use compact_str::CompactString;
 use nexus_core::{
     HostPlatform, MetricReading, ProcessKey, ProcessSnapshot, SystemSnapshot, constants,
@@ -208,6 +209,10 @@ pub enum ProcessSortColumn {
     Group,
     Pid,
     Token,
+    Ppid,
+    Resident,
+    DiskRead,
+    DiskWrite,
 }
 
 impl ProcessSortColumn {
@@ -220,13 +225,25 @@ impl ProcessSortColumn {
             "group" => Some(Self::Group),
             "pid" => Some(Self::Pid),
             "token" => Some(Self::Token),
+            "ppid" => Some(Self::Ppid),
+            "resident" => Some(Self::Resident),
+            "disk_read" => Some(Self::DiskRead),
+            "disk_write" => Some(Self::DiskWrite),
             _ => None,
         }
     }
 
     pub const fn default_descending(self) -> bool {
         match self {
-            Self::Cpu | Self::Memory | Self::Impact | Self::Pid | Self::Token => true,
+            Self::Cpu
+            | Self::Memory
+            | Self::Impact
+            | Self::Pid
+            | Self::Token
+            | Self::Ppid
+            | Self::Resident
+            | Self::DiskRead
+            | Self::DiskWrite => true,
             Self::Name | Self::Group => false,
         }
     }
@@ -257,6 +274,18 @@ pub struct ProcessTableRowView {
     pub mem_heat_rgba: [f32; 4],
     pub rank_glow_rgba: Option<[f32; 4]>,
     pub exited_wash: Option<ExitedRowWashStyle>,
+    /// Direct children in Tree mode. 0 in List mode and for leaves.
+    #[serde(default)]
+    pub tree_child_count: u32,
+    /// True when this node has children and they are hidden.
+    #[serde(default)]
+    pub tree_collapsed: bool,
+    /// Own CPU plus all descendants, set only on a collapsed node.
+    #[serde(default)]
+    pub agg_cpu_percent: Option<f64>,
+    /// Own memory footprint plus all descendants in bytes, set only on a collapsed node.
+    #[serde(default)]
+    pub agg_mem_bytes: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,7 +299,9 @@ struct ProcessTableCacheKey {
     grouping_mode: Option<ProcessGroupingMode>,
     search_query: String,
     show_exited: bool,
+    show_filter: ShowFilter,
     highlight_updates: bool,
+    tree_epoch: u64,
 }
 
 /// Interactive state machine for `ProcessesView` (`0x1003706a0`), supporting flat, hierarchical (`ppid`),
@@ -284,14 +315,27 @@ pub struct ProcessTableState {
     pub sort_column: ProcessSortColumn,
     #[serde(default = "default_sort_descending")]
     pub sort_descending: bool,
+    /// Show filter (step 7a). Persisted in preferences, not in this struct's own save.
+    #[serde(default)]
+    pub show_filter: ShowFilter,
     pub selected_key: Option<ProcessKey>,
     /// Multi-row selection for the table toolbar and context menu (not persisted).
     #[serde(skip)]
     pub selection: crate::selection::SelectionSet<ProcessKey>,
     pub inspector_open: bool,
+    /// Bottom details pane (step 7c). Shows the primary selection.
+    #[serde(default)]
+    pub details_open: bool,
     pub highlight_updates: bool,
     pub show_exited: bool,
     pub collapsed_process_ids: HashSet<String>,
+    /// Tree mode: nodes the user opened. Roots start open once per session.
+    #[serde(skip)]
+    pub expanded_process_ids: HashSet<String>,
+    #[serde(skip)]
+    tree_seeded: bool,
+    #[serde(skip)]
+    tree_epoch: u64,
     pub rank_glows: HashMap<ProcessKey, RankGlowEntry>,
     pub prev_cpu_by_key: HashMap<ProcessKey, f64>,
     #[serde(skip)]
@@ -307,12 +351,17 @@ impl ProcessTableState {
             search_query: String::new(),
             sort_column: ProcessSortColumn::Memory,
             sort_descending: true,
+            show_filter: ShowFilter::All,
             selected_key: None,
             selection: crate::selection::SelectionSet::default(),
             inspector_open: false,
+            details_open: false,
             highlight_updates: true,
             show_exited: true,
             collapsed_process_ids: HashSet::new(),
+            expanded_process_ids: HashSet::new(),
+            tree_seeded: false,
+            tree_epoch: 0,
             rank_glows: HashMap::new(),
             prev_cpu_by_key: HashMap::new(),
             cached_key: None,
@@ -331,6 +380,38 @@ impl ProcessTableState {
         self.cached_key = None;
     }
 
+    /// Sets an explicit sort column and direction (header menu).
+    pub fn set_sort(&mut self, column: ProcessSortColumn, descending: bool) {
+        self.sort_column = column;
+        self.sort_descending = descending;
+        self.cached_key = None;
+    }
+
+    /// Opens or closes one node in Tree mode.
+    pub fn toggle_tree_node(&mut self, key: &ProcessKey) {
+        let id = key.to_collapsed_id_string();
+        if !self.expanded_process_ids.remove(&id) {
+            self.expanded_process_ids.insert(id);
+        }
+        self.tree_epoch += 1;
+        self.cached_key = None;
+    }
+
+    /// True in Tree mode.
+    pub fn is_tree(&self) -> bool {
+        self.grouping_mode == Some(ProcessGroupingMode::ParentChildHierarchy)
+    }
+
+    /// Sets List or Tree mode.
+    pub fn set_tree(&mut self, tree: bool) {
+        self.grouping_mode = Some(if tree {
+            ProcessGroupingMode::ParentChildHierarchy
+        } else {
+            ProcessGroupingMode::Flat
+        });
+        self.cached_key = None;
+    }
+
     /// Prunes dead `ProcessKey` strings from `self.collapsed_process_ids`.
     pub fn prune_dead_collapsed_ids(&mut self, live_processes: &[ProcessSnapshot]) {
         let live_ids: HashSet<String> = live_processes
@@ -339,6 +420,7 @@ impl ProcessTableState {
             .collect();
         self.collapsed_process_ids
             .retain(|id| live_ids.contains(id));
+        self.expanded_process_ids.retain(|id| live_ids.contains(id));
     }
 
     /// Updates the table from a `SystemSnapshot` and produces styled `ProcessTableRowView` rows.
@@ -353,7 +435,9 @@ impl ProcessTableState {
             grouping_mode: self.grouping_mode,
             search_query: self.search_query.clone(),
             show_exited: self.show_exited,
+            show_filter: self.show_filter,
             highlight_updates: self.highlight_updates,
+            tree_epoch: self.tree_epoch,
         };
         if self.cached_key.as_ref() == Some(&cache_key) {
             return self.cached_rows.clone();
@@ -374,6 +458,19 @@ impl ProcessTableState {
                 query_lower.is_empty()
                     || p.name.to_ascii_lowercase().contains(&query_lower)
                     || p.key.pid.to_string().contains(&query_lower)
+            })
+            .filter(|p| {
+                let mem_mib = match p.phys_footprint_bytes.reading {
+                    MetricReading::Measured { value, .. } if value.is_finite() => {
+                        value / (1024.0 * 1024.0)
+                    }
+                    _ => 0.0,
+                };
+                let cpu = match p.cpu_percent.reading {
+                    MetricReading::Measured { value, .. } if value.is_finite() => value,
+                    _ => 0.0,
+                };
+                self.show_filter.matches(cpu, mem_mib)
             })
             .cloned()
             .collect();
@@ -438,6 +535,16 @@ impl ProcessTableState {
                 }
                 ProcessSortColumn::Pid => a.key.pid.cmp(&b.key.pid),
                 ProcessSortColumn::Token => a.key.creation_token_us.cmp(&b.key.creation_token_us),
+                ProcessSortColumn::Ppid => a.ppid.cmp(&b.ppid),
+                ProcessSortColumn::Resident => metric_f64(&a.resident_bytes)
+                    .partial_cmp(&metric_f64(&b.resident_bytes))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                ProcessSortColumn::DiskRead => metric_f64(&a.disk_read_bytes)
+                    .partial_cmp(&metric_f64(&b.disk_read_bytes))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                ProcessSortColumn::DiskWrite => metric_f64(&a.disk_write_bytes)
+                    .partial_cmp(&metric_f64(&b.disk_write_bytes))
+                    .unwrap_or(std::cmp::Ordering::Equal),
             };
             let directed = if desc { ord.reverse() } else { ord };
             directed.then_with(|| a.key.pid.cmp(&b.key.pid))
@@ -474,20 +581,66 @@ impl ProcessTableState {
             }
         }
 
-        let pid_set: HashSet<i32> = filtered.iter().map(|p| p.key.pid).collect();
         let mut rows = Vec::with_capacity(filtered.len() + snap.exited_processes.len());
 
         let mode = self.grouping_mode.unwrap_or(ProcessGroupingMode::Flat);
-        for p in filtered {
-            let depth = match mode {
-                ProcessGroupingMode::Flat | ProcessGroupingMode::CoalitionAppGroup => 0,
-                ProcessGroupingMode::ParentChildHierarchy => {
-                    if p.ppid > 1 && pid_set.contains(&p.ppid) {
-                        1
-                    } else {
-                        0
-                    }
+        // Tree mode: order, depth and subtree sums come from the pure tree functions.
+        struct Placed {
+            idx: usize,
+            depth: u32,
+            child_count: usize,
+            collapsed: bool,
+        }
+        let mut agg: Vec<(f64, f64)> = Vec::new();
+        let placed: Vec<Placed> = if mode == ProcessGroupingMode::ParentChildHierarchy {
+            let entries: Vec<(i32, i32)> = filtered.iter().map(|p| (p.key.pid, p.ppid)).collect();
+            if !self.tree_seeded {
+                for r in crate::process_tree::flatten_tree(&entries, &|_| true) {
+                    self.expanded_process_ids
+                        .insert(filtered[r.index].key.to_collapsed_id_string());
                 }
+                self.tree_seeded = true;
+            }
+            let cpu_vals: Vec<f64> = filtered
+                .iter()
+                .map(|p| metric_f64(&p.cpu_percent).max(0.0))
+                .collect();
+            let mem_vals: Vec<f64> = filtered
+                .iter()
+                .map(|p| metric_f64(&p.phys_footprint_bytes).max(0.0))
+                .collect();
+            let cpu_sum = crate::process_tree::subtree_sums(&entries, &cpu_vals);
+            let mem_sum = crate::process_tree::subtree_sums(&entries, &mem_vals);
+            agg = cpu_sum.into_iter().zip(mem_sum).collect();
+            let expanded = &self.expanded_process_ids;
+            crate::process_tree::flatten_tree(&entries, &|i| {
+                !expanded.contains(&filtered[i].key.to_collapsed_id_string())
+            })
+            .into_iter()
+            .map(|r| Placed {
+                idx: r.index,
+                depth: r.depth,
+                child_count: r.child_count,
+                collapsed: r.collapsed,
+            })
+            .collect()
+        } else {
+            (0..filtered.len())
+                .map(|idx| Placed {
+                    idx,
+                    depth: 0,
+                    child_count: 0,
+                    collapsed: false,
+                })
+                .collect()
+        };
+        for pl in placed {
+            let p = filtered[pl.idx].clone();
+            let depth = pl.depth;
+            let (agg_cpu_percent, agg_mem_bytes) = if pl.collapsed {
+                (Some(agg[pl.idx].0), Some(agg[pl.idx].1))
+            } else {
+                (None, None)
             };
             let group_name = derive_coalition_group_name(&p.name);
             let cpu_norm = match p.cpu_percent.reading {
@@ -511,6 +664,10 @@ impl ProcessTableState {
                 mem_heat_rgba: heat_ramp_rgba(mem_norm),
                 rank_glow_rgba,
                 exited_wash: None,
+                tree_child_count: pl.child_count as u32,
+                tree_collapsed: pl.collapsed,
+                agg_cpu_percent,
+                agg_mem_bytes,
             });
         }
 
@@ -528,6 +685,10 @@ impl ProcessTableState {
                         mem_heat_rgba: [0.0; 4],
                         rank_glow_rgba: None,
                         exited_wash: Some(wash),
+                        tree_child_count: 0,
+                        tree_collapsed: false,
+                        agg_cpu_percent: None,
+                        agg_mem_bytes: None,
                     });
                 }
             }
