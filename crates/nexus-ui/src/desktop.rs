@@ -2135,7 +2135,7 @@ impl GuiApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // Overflow menu (rightmost). Gaming, Popout, F12 and text zoom live here;
                         // Display, VFD, Rate and popout skin live in Settings.
-                        ui.menu_button("⋯", |ui| {
+                        ui.menu_button("···", |ui| {
                             let gm_label = if self.gaming_mode.active {
                                 "Gaming Mode: ON"
                             } else {
@@ -2693,8 +2693,8 @@ impl GuiApp {
                             );
                             chrome_dirty |= dirty;
                             chrome_actions.extend(actions);
-                            self.update.settings_controls(ui);
                         },
+                        &mut |ui, _theme| self.update.settings_controls(ui),
                     );
                     if settings_dirty || chrome_dirty {
                         prefs_dirty = true;
