@@ -3,7 +3,7 @@ use crate::faces::{
     VfdSegmentedMeterState, default_app_columns, default_process_columns,
 };
 use crate::prefs::default_telemetry_db_path;
-use crate::theme::spacing::{SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_SECTION};
+use crate::theme::spacing::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_SECTION};
 use crate::theme::{
     CrystalGlassPreset, ThemeEngine, ThemePresetMetadata, VfdLitAppearance, hsv_to_rgb,
     parse_hex_rgba, rgb_to_hex, rgb_to_hsv, vfd_dark_unlit_segment_srgb, vfd_positional_lit_srgb,
@@ -19,11 +19,11 @@ use nexus_automation::{
     QuietHoursService, RuleTriggerEvent,
 };
 use nexus_collectors_macos::system_ops::{
-    ServiceAction, StorageInspectorEntry, collect_drivers, collect_installed_apps,
-    collect_mounted_volumes, collect_system_hardware, collect_users, control_service,
-    detect_local_subnet, driver_unload_refusal, list_network_connections, list_services,
-    list_startup_items, measure_path_size_bytes, resolve_related_files, scan_lan_radar, scan_wifi,
-    set_service_start_type, set_startup_item_enabled, uninstall_app_to_trash,
+    StorageInspectorEntry, collect_drivers, collect_installed_apps, collect_mounted_volumes,
+    collect_system_hardware, collect_users, detect_local_subnet, driver_unload_refusal,
+    list_network_connections, list_services, list_startup_items, measure_path_size_bytes,
+    resolve_related_files, scan_lan_radar, scan_wifi, set_startup_item_enabled,
+    uninstall_app_to_trash,
 };
 use nexus_core::{
     BONJOUR_SERVICE_TYPE, BottleneckSeverity, DEFAULT_REMOTE_PORT, DriverEntry, DriverKind,
@@ -224,11 +224,14 @@ pub fn hig_status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .font(FontId::proportional(12.0))
-                    .strong()
-                    .color(color),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text)
+                        .font(FontId::proportional(12.0))
+                        .strong()
+                        .color(color),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
             );
         });
 }
@@ -1224,6 +1227,7 @@ pub struct PlatformDataCache {
     pub services: Vec<ServiceEntry>,
     pub service_filter: String,
     pub service_state_filter: Option<ServiceState>,
+    pub service_selection: crate::selection::SelectionSet<String>,
     pub startup_items: Vec<StartupItem>,
     pub startup_filter: String,
     pub connections: Vec<NetworkConnectionEntry>,
@@ -1278,6 +1282,7 @@ impl PlatformDataCache {
             services: Vec::new(),
             service_filter: String::new(),
             service_state_filter: None,
+            service_selection: crate::selection::SelectionSet::default(),
             startup_items: Vec::new(),
             startup_filter: String::new(),
             connections: Vec::new(),
@@ -1636,13 +1641,13 @@ pub fn draw_services_view(
         },
         match plat {
             HostPlatform::MacOs => {
-                "Inspect active macOS launchd daemons and agents, filter by runtime state, and test lifecycle actions safely."
+                "Inspect active macOS launchd daemons and agents, and filter by runtime state. Read-only."
             }
             HostPlatform::Windows => {
-                "Inspect registered Windows Service Control Manager (SCM) services, filter by runtime state, and test lifecycle actions safely."
+                "Inspect registered Windows Service Control Manager (SCM) services, and filter by runtime state. Read-only."
             }
             HostPlatform::Linux => {
-                "Inspect registered Linux systemd service units, filter by runtime state, and test lifecycle actions safely."
+                "Inspect registered Linux systemd service units, and filter by runtime state. Read-only."
             }
         },
         accent,
@@ -1684,8 +1689,22 @@ pub fn draw_services_view(
     );
 
     let query = cache.service_filter.trim().to_ascii_lowercase();
-    let mut action_to_run: Option<(String, ServiceAction)> = None;
-    let mut unsupported_test: Option<String> = None;
+    let mut chosen: Option<ServiceRowAction> = None;
+
+    let visible: Vec<ServiceEntry> = cache
+        .services
+        .iter()
+        .filter(|s| {
+            (query.is_empty()
+                || s.name.to_ascii_lowercase().contains(&query)
+                || s.binary_path.to_ascii_lowercase().contains(&query))
+                && cache.service_state_filter.is_none_or(|st| s.state == st)
+        })
+        .take(80)
+        .cloned()
+        .collect();
+    let order: Vec<String> = visible.iter().map(|s| s.name.to_string()).collect();
+    cache.service_selection.prune(&order);
 
     hig_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -1696,9 +1715,6 @@ pub fn draw_services_view(
                     .hint_text("Filter by service label or binary path...")
                     .desired_width(220.0),
             );
-            if ui.button("Refresh").clicked() {
-                cache.services = list_services();
-            }
             ui.separator();
             for (filter_opt, label) in [
                 (None, "All"),
@@ -1712,15 +1728,19 @@ pub fn draw_services_view(
                     cache.service_state_filter = filter_opt;
                 }
             }
+            ui.separator();
+            if ui.button("Refresh").clicked() {
+                cache.services = list_services();
+            }
         });
         if plat.is_macos() {
-            ui.add_space(4.0);
+            ui.add_space(SPACE_XS);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(
-                        "macOS launchd StartType changes (enable/disable) report Unsupported unless edited via launchd plist or Login Items & Extensions.",
+                        "Services are read-only here. Change launch behavior in Login Items & Extensions.",
                     )
-                    .font(FontId::proportional(11.5))
+                    .font(FontId::proportional(TEXT_CAPTION))
                     .color(ui.visuals().weak_text_color()),
                 );
                 if ui
@@ -1734,40 +1754,95 @@ pub fn draw_services_view(
                 }
             });
         }
-        ui.add_space(6.0);
+        ui.add_space(SPACE_SM);
+
+        // Selection toolbar: read-only actions on the selected service.
+        let selected_name = cache.service_selection.primary().cloned();
+        let selected_svc = selected_name
+            .as_ref()
+            .and_then(|n| visible.iter().find(|s| s.name.as_str() == n.as_str()));
+        ui.horizontal_wrapped(|ui| {
+            let has_sel = selected_svc.is_some();
+            let has_path = selected_svc.is_some_and(|s| !s.binary_path.is_empty());
+            ui.label(
+                RichText::new(if has_sel {
+                    "1 selected"
+                } else {
+                    "No selection"
+                })
+                .font(FontId::proportional(TEXT_CAPTION))
+                .color(ui.visuals().weak_text_color()),
+            );
+            for act in ServiceRowAction::ALL {
+                let enabled = if act == ServiceRowAction::CopyName {
+                    has_sel
+                } else {
+                    has_path
+                };
+                if ui
+                    .add_enabled(enabled, egui::Button::new(act.label()))
+                    .clicked()
+                {
+                    chosen = Some(act);
+                }
+            }
+        });
+        ui.add_space(SPACE_SM);
 
         egui::ScrollArea::both()
             .id_salt("services_scroll")
-            .max_height((ui.available_height() - 12.0).max(200.0))
+            .max_height((ui.available_height() - SPACE_LG).max(200.0))
             .show(ui, |ui| {
                 egui::Grid::new("services_table")
-                    .num_columns(6)
+                    .num_columns(5)
                     .striped(true)
-                    .spacing([14.0, 6.0])
+                    .spacing([SPACE_MD, SPACE_XS])
                     .show(ui, |ui| {
                         ui.label(RichText::new("Service Label").strong());
                         ui.label(RichText::new("Status").strong());
                         ui.label(RichText::new("Startup").strong());
                         ui.label(RichText::new("PID").strong());
                         ui.label(RichText::new("Scope").strong());
-                        ui.label(RichText::new("Controls").strong());
                         ui.end_row();
 
-                        for svc in cache
-                            .services
-                            .iter()
-                            .filter(|s| {
-                                (query.is_empty()
-                                    || s.name.to_ascii_lowercase().contains(&query)
-                                    || s.binary_path.to_ascii_lowercase().contains(&query))
-                                    && cache.service_state_filter.is_none_or(|st| s.state == st)
-                            })
-                            .take(80)
-                        {
-                            let lbl_resp = ui.add(egui::Label::new(svc.name.as_str()).truncate());
-                            if !svc.binary_path.is_empty() {
-                                lbl_resp.on_hover_text(format!("Binary: {}", svc.binary_path));
+                        let mods = ui.input(|i| crate::selection::ClickMods {
+                            range: i.modifiers.shift,
+                            toggle: i.modifiers.command,
+                        });
+                        for svc in &visible {
+                            let is_sel = cache.service_selection.contains(&svc.name.to_string());
+                            let lbl_resp = ui.add(
+                                egui::Button::selectable(is_sel, svc.name.as_str())
+                                    .frame_when_inactive(false),
+                            );
+                            let lbl_resp = if svc.binary_path.is_empty() {
+                                lbl_resp
+                            } else {
+                                lbl_resp.on_hover_text(format!("Binary: {}", svc.binary_path))
+                            };
+                            if lbl_resp.clicked() {
+                                cache
+                                    .service_selection
+                                    .click(&svc.name.to_string(), mods, &order);
                             }
+                            if lbl_resp.secondary_clicked() {
+                                cache
+                                    .service_selection
+                                    .context_target(&svc.name.to_string(), &order);
+                            }
+                            lbl_resp.context_menu(|ui| {
+                                for act in ServiceRowAction::ALL {
+                                    let enabled = act == ServiceRowAction::CopyName
+                                        || !svc.binary_path.is_empty();
+                                    if ui
+                                        .add_enabled(enabled, egui::Button::new(act.label()))
+                                        .clicked()
+                                    {
+                                        chosen = Some(act);
+                                        ui.close();
+                                    }
+                                }
+                            });
                             let (badge_txt, badge_col) = match svc.state {
                                 ServiceState::Running => ("Running", hig_green(ui)),
                                 ServiceState::Stopped => match svc.start_type {
@@ -1788,52 +1863,74 @@ pub fn draw_services_view(
                                 RichText::new(service_scope_label(svc))
                                     .color(ui.visuals().weak_text_color()),
                             );
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button("Start (Dry)")
-                                    .on_hover_text("Simulate starting this launchd service without modifying system state.")
-                                    .clicked()
-                                {
-                                    action_to_run =
-                                        Some((svc.name.to_string(), ServiceAction::Start));
-                                }
-                                if ui
-                                    .small_button("Stop (Dry)")
-                                    .on_hover_text("Simulate stopping this launchd service without modifying system state.")
-                                    .clicked()
-                                {
-                                    action_to_run =
-                                        Some((svc.name.to_string(), ServiceAction::Stop));
-                                }
-                                if ui
-                                    .small_button("Restart (Dry)")
-                                    .on_hover_text("Simulate restarting this launchd service without modifying system state.")
-                                    .clicked()
-                                {
-                                    action_to_run =
-                                        Some((svc.name.to_string(), ServiceAction::Restart));
-                                }
-                                if ui
-                                    .small_button("StartType")
-                                    .on_hover_text("Test launchd StartType mutability (honestly reports Unsupported on macOS).")
-                                    .clicked()
-                                {
-                                    unsupported_test = Some(svc.name.to_string());
-                                }
-                            });
                             ui.end_row();
                         }
                     });
             });
     });
 
-    if let Some((name, act)) = action_to_run {
-        let res = control_service(&name, act, true);
-        *status_out = format!("Service {name} {act:?}: {res:?}");
+    if let Some(act) = chosen
+        && let Some(name) = cache.service_selection.primary().cloned()
+        && let Some(svc) = cache.services.iter().find(|s| s.name.as_str() == name)
+    {
+        match act {
+            ServiceRowAction::CopyName => {
+                ui.ctx().copy_text(svc.name.to_string());
+                *status_out = format!("Copied service name {}", svc.name);
+            }
+            ServiceRowAction::CopyPath => {
+                ui.ctx().copy_text(svc.binary_path.to_string());
+                *status_out = format!("Copied binary path of {}", svc.name);
+            }
+            ServiceRowAction::Reveal => {
+                reveal_path_in_file_manager(Path::new(svc.binary_path.as_str()));
+                *status_out = format!("Revealed binary of {}", svc.name);
+            }
+        }
     }
-    if let Some(name) = unsupported_test {
-        let res = set_service_start_type(&name, ServiceStartType::Manual);
-        *status_out = format!("SetStartType({name}): {res:?}");
+}
+
+/// Read-only actions for the Services selection toolbar and context menu.
+/// Services stay read-only (plan decision 8): no start, stop or restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceRowAction {
+    CopyName,
+    CopyPath,
+    Reveal,
+}
+
+impl ServiceRowAction {
+    pub const ALL: [Self; 3] = [Self::CopyName, Self::CopyPath, Self::Reveal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CopyName => "Copy Name",
+            Self::CopyPath => "Copy Binary Path",
+            Self::Reveal => "Reveal Binary",
+        }
+    }
+}
+
+/// Reveals a file in Finder / File Explorer / the file manager.
+pub fn reveal_path_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .args(["-R", &path.to_string_lossy()])
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = path.parent().unwrap_or(path);
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .creation_flags(0x0800_0000)
+            .spawn();
     }
 }
 

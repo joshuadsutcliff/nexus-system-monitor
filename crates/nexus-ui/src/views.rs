@@ -285,6 +285,9 @@ pub struct ProcessTableState {
     #[serde(default = "default_sort_descending")]
     pub sort_descending: bool,
     pub selected_key: Option<ProcessKey>,
+    /// Multi-row selection for the table toolbar and context menu (not persisted).
+    #[serde(skip)]
+    pub selection: crate::selection::SelectionSet<ProcessKey>,
     pub inspector_open: bool,
     pub highlight_updates: bool,
     pub show_exited: bool,
@@ -305,6 +308,7 @@ impl ProcessTableState {
             sort_column: ProcessSortColumn::Memory,
             sort_descending: true,
             selected_key: None,
+            selection: crate::selection::SelectionSet::default(),
             inspector_open: false,
             highlight_updates: true,
             show_exited: true,

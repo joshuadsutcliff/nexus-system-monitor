@@ -6027,18 +6027,16 @@ impl GuiApp {
                     self.app.process_table.grouping_mode =
                         Some(ProcessGroupingMode::CoalitionAppGroup);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .selectable_label(
-                            self.platform_cache.process_columns_open,
-                            "Configure Columns...",
-                        )
-                        .clicked()
-                    {
-                        self.platform_cache.process_columns_open =
-                            !self.platform_cache.process_columns_open;
-                    }
-                });
+                if ui
+                    .selectable_label(
+                        self.platform_cache.process_columns_open,
+                        "Configure Columns...",
+                    )
+                    .clicked()
+                {
+                    self.platform_cache.process_columns_open =
+                        !self.platform_cache.process_columns_open;
+                }
             });
 
             if self.platform_cache.process_columns_open {
@@ -6060,14 +6058,39 @@ impl GuiApp {
                 .platform_cache
                 .process_columns
                 .iter()
-                .filter(|c| c.style != ColumnDisplayStyle::Hidden)
+                // "actions" was the old per-row button column; saved prefs may still list it.
+                .filter(|c| c.style != ColumnDisplayStyle::Hidden && c.id.as_str() != "actions")
                 .cloned()
                 .collect();
+            let row_order: Vec<ProcessKey> = rows.iter().take(60).map(|r| r.snapshot.key).collect();
+            self.app.process_table.selection.prune(&row_order);
+            let mut chosen_action: Option<ProcessRowAction> = None;
+            {
+                let n_sel = self.app.process_table.selection.len();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(if n_sel == 0 {
+                            "No selection".to_string()
+                        } else {
+                            format!("{n_sel} selected")
+                        })
+                        .font(FontId::proportional(TEXT_CAPTION))
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                    if let Some(a) = process_action_buttons(ui, n_sel > 0) {
+                        chosen_action = Some(a);
+                    }
+                });
+                ui.add_space(SPACE_SM);
+            }
             let total_mem_mib = match self.snapshot.system.mem_total_bytes.reading {
                 MetricReading::Measured { value, .. } if value > 0.0 => value / (1024.0 * 1024.0),
                 _ => 16_384.0,
             };
-            let mut quit_target: Option<ProcessKey> = None;
+            let click_mods = ui.input(|i| crate::selection::ClickMods {
+                range: i.modifiers.shift,
+                toggle: i.modifiers.command,
+            });
 
             egui::ScrollArea::both()
                 .id_salt("processes_table_scroll")
@@ -6143,22 +6166,50 @@ impl GuiApp {
                                         }
                                         "name" => {
                                             let indent = if row.depth > 0 { "  └─ " } else { "" };
-                                            if ui
-                                                .selectable_label(
-                                                    is_sel,
-                                                    RichText::new(format!(
-                                                        "{indent}{}",
-                                                        row.snapshot.name
-                                                    ))
-                                                    .color(name_color),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.app.process_table.selected_key =
-                                                    Some(row.snapshot.key);
-                                                self.app.process_table.inspector_open = true;
+                                            let key = row.snapshot.key;
+                                            let resp = ui.selectable_label(
+                                                is_sel,
+                                                RichText::new(format!(
+                                                    "{indent}{}",
+                                                    row.snapshot.name
+                                                ))
+                                                .color(name_color),
+                                            );
+                                            if resp.clicked() {
+                                                self.app.process_table.selection.click(
+                                                    &key, click_mods, &row_order,
+                                                );
+                                                self.app.process_table.selected_key = self
+                                                    .app
+                                                    .process_table
+                                                    .selection
+                                                    .primary()
+                                                    .copied();
                                                 self.editing_tile_id = None;
                                             }
+                                            if resp.double_clicked() {
+                                                self.app.process_table.inspector_open = true;
+                                            }
+                                            if resp.secondary_clicked() {
+                                                self.app
+                                                    .process_table
+                                                    .selection
+                                                    .context_target(&key, &row_order);
+                                                self.app.process_table.selected_key = self
+                                                    .app
+                                                    .process_table
+                                                    .selection
+                                                    .primary()
+                                                    .copied();
+                                            }
+                                            resp.context_menu(|ui| {
+                                                if let Some(a) =
+                                                    process_action_buttons(ui, true)
+                                                {
+                                                    chosen_action = Some(a);
+                                                    ui.close();
+                                                }
+                                            });
                                         }
                                         "impact" => {
                                             if row.exited_wash.is_some() {
@@ -6249,43 +6300,6 @@ impl GuiApp {
                                                     }
                                                 });
                                         }
-                                        "actions" => {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .small_button("Inspect")
-                                                    .on_hover_text("Open Process Inspector dossier")
-                                                    .clicked()
-                                                {
-                                                    self.app.process_table.selected_key =
-                                                        Some(row.snapshot.key);
-                                                    self.app.process_table.inspector_open = true;
-                                                    self.editing_tile_id = None;
-                                                }
-                                                if ui
-                                                    .small_button("Quit (Dry)")
-                                                    .on_hover_text(
-                                                        "Verify PID + creation token and simulate SIGTERM without killing process",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    quit_target = Some(row.snapshot.key);
-                                                }
-                                                if ui
-                                                    .small_button("Pin")
-                                                    .on_hover_text("Pin process record to SQLite SnapshotDatabase")
-                                                    .clicked()
-                                                {
-                                                    let _ = self
-                                                        .snapshot_db
-                                                        .pin_exited_process(&row.snapshot);
-                                                    self.action_status = format!(
-                                                        "Pinned PID {} (token={}) to SQLite SnapshotDatabase",
-                                                        row.snapshot.key.pid,
-                                                        row.snapshot.key.creation_token_us
-                                                    );
-                                                }
-                                            });
-                                        }
                                         _ => {
                                             ui.label("-");
                                         }
@@ -6296,11 +6310,65 @@ impl GuiApp {
                         });
                 });
 
-            if let Some(key) = quit_target {
-                self.run_process_action(key, ProcessActionType::Terminate, None, None);
+            if let Some(action) = chosen_action {
+                let keys = self.app.process_table.selection.in_order(&row_order);
+                self.apply_process_row_action(action, &keys, &rows, ui.ctx());
             }
         });
         cols_dirty
+    }
+
+    /// Applies a toolbar or context-menu action to the selected processes.
+    /// Behaviour matches the old row buttons: Quit stays a dry run until step 4c.
+    fn apply_process_row_action(
+        &mut self,
+        action: ProcessRowAction,
+        keys: &[ProcessKey],
+        rows: &[crate::views::ProcessTableRowView],
+        ctx: &egui::Context,
+    ) {
+        match action {
+            ProcessRowAction::Inspect => {
+                if let Some(k) = keys.first().copied() {
+                    self.app.process_table.selected_key = Some(k);
+                    self.app.process_table.inspector_open = true;
+                    self.editing_tile_id = None;
+                }
+            }
+            ProcessRowAction::Quit => {
+                for k in keys {
+                    self.run_process_action(*k, ProcessActionType::Terminate, None, None);
+                }
+            }
+            ProcessRowAction::Pin => {
+                for r in rows.iter().filter(|r| keys.contains(&r.snapshot.key)) {
+                    let _ = self.snapshot_db.pin_exited_process(&r.snapshot);
+                    self.action_status = format!(
+                        "Pinned PID {} (token={}) to SQLite SnapshotDatabase",
+                        r.snapshot.key.pid, r.snapshot.key.creation_token_us
+                    );
+                }
+            }
+            ProcessRowAction::CopyPid => {
+                let text = keys
+                    .iter()
+                    .map(|k| k.pid.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ctx.copy_text(text);
+                self.action_status = format!("Copied {} PID(s)", keys.len());
+            }
+            ProcessRowAction::CopyName => {
+                let text = rows
+                    .iter()
+                    .filter(|r| keys.contains(&r.snapshot.key))
+                    .map(|r| r.snapshot.name.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ctx.copy_text(text);
+                self.action_status = format!("Copied {} process name(s)", keys.len());
+            }
+        }
     }
 
     fn draw_apple_silicon_view(&mut self, ui: &mut egui::Ui, accent: Color32) {
@@ -8138,6 +8206,64 @@ impl GuiApp {
             }
         }
     }
+}
+
+/// Actions offered by the Processes selection toolbar and context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessRowAction {
+    Inspect,
+    Quit,
+    Pin,
+    CopyPid,
+    CopyName,
+}
+
+impl ProcessRowAction {
+    const ALL: [Self; 5] = [
+        Self::Inspect,
+        Self::Quit,
+        Self::Pin,
+        Self::CopyPid,
+        Self::CopyName,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Inspect => "Inspect",
+            Self::Quit => "Quit (Dry)",
+            Self::Pin => "Pin",
+            Self::CopyPid => "Copy PID",
+            Self::CopyName => "Copy Name",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Inspect => "Open Process Inspector dossier",
+            Self::Quit => {
+                "Verify PID + creation token and simulate SIGTERM without killing process"
+            }
+            Self::Pin => "Pin process record to SQLite SnapshotDatabase",
+            Self::CopyPid => "Copy the selected PIDs",
+            Self::CopyName => "Copy the selected process names",
+        }
+    }
+}
+
+/// Draws the action set once; used by both the toolbar and the context menu.
+/// Returns the clicked action.
+fn process_action_buttons(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRowAction> {
+    let mut out = None;
+    for a in ProcessRowAction::ALL {
+        if ui
+            .add_enabled(enabled, egui::Button::new(a.label()))
+            .on_hover_text(a.hint())
+            .clicked()
+        {
+            out = Some(a);
+        }
+    }
+    out
 }
 
 impl ApplicationHandler<UserEvent> for GuiApp {

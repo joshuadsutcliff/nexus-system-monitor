@@ -6,6 +6,7 @@ pub mod desktop_views;
 pub mod faces;
 pub mod ipc;
 pub mod prefs;
+pub mod selection;
 pub mod shaders;
 pub mod theme;
 pub mod update_ui;
