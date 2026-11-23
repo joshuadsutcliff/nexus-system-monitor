@@ -5648,13 +5648,20 @@ impl GuiApp {
             self.page_edit_redo();
         }
         if reset {
-            // Staged like every edit: the Dashboard's default rows replace the rows, and Save
-            // or Discard decides. Undo brings the old rows back.
-            let (default_page, _) = crate::pages::store::migrated_dashboard(
-                &crate::faces::PageEngine::new_default_summary(),
-                &self.face_registry,
-            );
-            self.page_edit_mutate(|p| p.rows = default_page.rows);
+            // Staged like every edit: the template's rows (builtin.dashboard: the template
+            // rows, then the default Pro rows) replace the rows, and Save or Discard decides.
+            // Undo brings the old rows back.
+            let template = self
+                .page_editor
+                .session()
+                .and_then(|s| s.current().template.clone())
+                .and_then(|t| crate::pages::templates::template_page(&t));
+            if let Some(t) = template {
+                self.page_edit_mutate(|p| {
+                    p.rows = t.rows;
+                    p.template_revision = t.template_revision;
+                });
+            }
         }
         self.drop_stale_page_selection();
     }

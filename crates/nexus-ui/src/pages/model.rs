@@ -11,6 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const PAGE_FORMAT: &str = "nexus.page";
 pub const PAGE_SCHEMA_VERSION: u32 = 1;
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 /// 12 base32 characters from std's randomly seeded hasher. Never derived from a count.
@@ -112,6 +117,10 @@ pub struct Page {
     pub icon: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub template: Option<TemplateId>,
+    /// Revision of the template rows this page already holds. A one-time page upgrade adds
+    /// newer template rows and raises it (see `templates::upgrade_from_template`). 0 = none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub template_revision: u32,
     pub margin: PageMargin,
     pub load: LoadMode,
     pub rows: Vec<Row>,
@@ -529,6 +538,7 @@ mod tests {
             title: "T".into(),
             icon: None,
             template: Some(TemplateId("builtin.network".into())),
+            template_revision: 3,
             margin: PageMargin::None,
             load: LoadMode::OnStart,
             rows: vec![

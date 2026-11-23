@@ -118,6 +118,7 @@ pub fn migrate_legacy_page_with(
         title: "Dashboard".to_string(),
         icon: Some("gauge".to_string()),
         template: Some(TemplateId("builtin.dashboard".to_string())),
+        template_revision: 0,
         margin: PageMargin::Large,
         load: LoadMode::OnStart,
         rows,
