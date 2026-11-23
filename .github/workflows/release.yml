@@ -184,11 +184,15 @@ jobs:
         run: |
           $v = "${{ steps.ver.outputs.VERSION }}"
           New-Item -ItemType Directory -Force -Path dist/out | Out-Null
-          # Ownership marker: the in-app updater swaps a portable folder only if it has this.
-          New-Item -ItemType File -Force -Path dist/stage/win-x64-ui/.nexus-portable | Out-Null
-          New-Item -ItemType File -Force -Path dist/stage/win-arm64-ui/.nexus-portable | Out-Null
-          Compress-Archive -Path dist/stage/win-x64-ui/*   -DestinationPath "dist/out/NexusMonitor-Windows-Portable-$v.zip" -Force
-          Compress-Archive -Path dist/stage/win-arm64-ui/* -DestinationPath "dist/out/NexusMonitor-Windows-ARM-Portable-$v.zip" -Force
+          # Manifest: lists the top-level entries this package ships, one per line.
+          # The in-app updater touches only entries named here (never other files in the folder).
+          foreach ($d in "win-x64-ui", "win-arm64-ui") {
+            $p = "dist/stage/$d"
+            $names = Get-ChildItem -Force -Name $p | Where-Object { $_ -ne ".nexus-portable" }
+            [IO.File]::WriteAllText((Join-Path (Resolve-Path $p) ".nexus-portable"), (($names -join "`n") + "`n"))
+          }
+          Compress-Archive -LiteralPath (Get-ChildItem -Force dist/stage/win-x64-ui).FullName   -DestinationPath "dist/out/NexusMonitor-Windows-Portable-$v.zip" -Force
+          Compress-Archive -LiteralPath (Get-ChildItem -Force dist/stage/win-arm64-ui).FullName -DestinationPath "dist/out/NexusMonitor-Windows-ARM-Portable-$v.zip" -Force
           Compress-Archive -Path dist/stage/win-x64-cli/*  -DestinationPath "dist/out/NexusCLI-Windows-$v.zip" -Force
           Compress-Archive -Path dist/stage/win-arm64-cli/* -DestinationPath "dist/out/NexusCLI-Windows-ARM-$v.zip" -Force
 
@@ -527,8 +531,10 @@ jobs:
           chmod +x dist/stage/linux-x64-cli/nexus dist/stage/linux-x64-cli/nexus-cli
           cp README.md LICENSE dist/stage/linux-x64-cli/
 
-          # Ownership marker: the in-app updater swaps a portable folder only if it has this.
-          touch dist/stage/linux-x64-ui/.nexus-portable
+          # Manifest: lists the top-level entries this package ships, one per line.
+          # The in-app updater touches only entries named here (never other files in the folder).
+          ls -A dist/stage/linux-x64-ui > "$RUNNER_TEMP/portable-manifest"
+          cp "$RUNNER_TEMP/portable-manifest" dist/stage/linux-x64-ui/.nexus-portable
           tar -czf "dist/out/NexusMonitor-Linux-Portable-${V}.tar.gz" -C dist/stage/linux-x64-ui .
           rm -f dist/stage/linux-x64-ui/.nexus-portable
           tar -czf "dist/out/NexusCLI-Linux-${V}.tar.gz"              -C dist/stage/linux-x64-cli .
@@ -607,8 +613,10 @@ jobs:
           chmod +x dist/stage/linux-arm64-cli/nexus dist/stage/linux-arm64-cli/nexus-cli
           cp README.md LICENSE dist/stage/linux-arm64-cli/
 
-          # Ownership marker: the in-app updater swaps a portable folder only if it has this.
-          touch dist/stage/linux-arm64-ui/.nexus-portable
+          # Manifest: lists the top-level entries this package ships, one per line.
+          # The in-app updater touches only entries named here (never other files in the folder).
+          ls -A dist/stage/linux-arm64-ui > "$RUNNER_TEMP/portable-manifest"
+          cp "$RUNNER_TEMP/portable-manifest" dist/stage/linux-arm64-ui/.nexus-portable
           tar -czf "dist/out/NexusMonitor-Linux-ARM-Portable-${V}.tar.gz" -C dist/stage/linux-arm64-ui .
           rm -f dist/stage/linux-arm64-ui/.nexus-portable
           tar -czf "dist/out/NexusCLI-Linux-ARM-${V}.tar.gz"              -C dist/stage/linux-arm64-cli .

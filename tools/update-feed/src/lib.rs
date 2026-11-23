@@ -47,11 +47,11 @@ pub const ASSET_MAP: &[(&str, &str)] = &[
         "NexusMonitor-Windows-ARM-Installer-{v}.exe",
     ),
     (
-        "windows-x86_64-portable",
+        "windows-x86_64-portable2",
         "NexusMonitor-Windows-Portable-{v}.zip",
     ),
     (
-        "windows-aarch64-portable",
+        "windows-aarch64-portable2",
         "NexusMonitor-Windows-ARM-Portable-{v}.zip",
     ),
     (
@@ -64,11 +64,11 @@ pub const ASSET_MAP: &[(&str, &str)] = &[
     ),
     ("linux-x86_64-appimage", "NexusMonitor-Linux-{v}.AppImage"),
     (
-        "linux-x86_64-portable",
+        "linux-x86_64-portable2",
         "NexusMonitor-Linux-Portable-{v}.tar.gz",
     ),
     (
-        "linux-aarch64-portable",
+        "linux-aarch64-portable2",
         "NexusMonitor-Linux-ARM-Portable-{v}.tar.gz",
     ),
 ];

@@ -90,18 +90,18 @@ fn rfc3339_known_values() {
 fn excluded_keys_are_dropped_but_others_stay() {
     let (root, kp, mut cfg) = setup("excl");
     cfg.exclude_keys = parse_exclude_keys(
-        "# comment\nwindows-x86_64-portable  # trailing\n\nlinux-x86_64-portable\n",
+        "# comment\nwindows-x86_64-portable2  # trailing\n\nlinux-x86_64-portable2\n",
     );
     assert_eq!(
         cfg.exclude_keys,
-        ["windows-x86_64-portable", "linux-x86_64-portable"]
+        ["windows-x86_64-portable2", "linux-x86_64-portable2"]
     );
     let n = build_feed(&cfg).unwrap();
     assert_eq!(n, 1);
     let bytes = fs::read(cfg.out_dir.join("latest.json")).unwrap();
     let sig = fs::read_to_string(cfg.out_dir.join("latest.json.minisig")).unwrap();
     let feed = nexus_update::feed::parse_and_verify(&bytes, &sig, &kp.pk.to_base64()).unwrap();
-    assert!(!feed.assets.contains_key("windows-x86_64-portable"));
+    assert!(!feed.assets.contains_key("windows-x86_64-portable2"));
     assert!(feed.assets.contains_key("linux-x86_64-appimage"));
     // The excluded asset file itself is untouched in the assets dir.
     assert!(
@@ -110,4 +110,32 @@ fn excluded_keys_are_dropped_but_others_stay() {
             .is_file()
     );
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn no_published_key_is_a_v090_portable_key() {
+    // v0.9.0 portable clients run an unsafe swap and match these keys by exact
+    // name. The feed tool must never emit one, and the file must keep them.
+    let legacy = [
+        "linux-x86_64-portable",
+        "linux-aarch64-portable",
+        "windows-x86_64-portable",
+        "windows-aarch64-portable",
+    ];
+    let excluded = parse_exclude_keys(include_str!("../../../packaging/feed-exclude-keys.txt"));
+    for k in legacy {
+        assert!(excluded.iter().any(|e| e == k), "{k} must stay excluded");
+        assert!(
+            !update_feed::ASSET_MAP.iter().any(|(key, _)| *key == k),
+            "{k} must not be an ASSET_MAP key"
+        );
+    }
+    for (key, _) in update_feed::ASSET_MAP {
+        assert!(!excluded.iter().any(|e| e == key), "{key} is excluded");
+    }
+    assert!(
+        update_feed::ASSET_MAP
+            .iter()
+            .any(|(k, _)| *k == "linux-x86_64-portable2")
+    );
 }

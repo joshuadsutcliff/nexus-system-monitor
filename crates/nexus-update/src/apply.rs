@@ -6,25 +6,177 @@ use std::path::{Path, PathBuf};
 use crate::UpdateError;
 use crate::install::InstallKind;
 
-/// Marker file at the root of a Linux Portable folder. The release tarball ships
-/// it; the updater swaps a portable folder only when it is present, so a mixed
-/// folder (for example `~/Downloads`) is never moved or deleted.
+/// Manifest file at the root of a portable folder. The release package ships
+/// it, and it lists the top-level entries the package ships, one per line. The
+/// updater moves, replaces, restores and deletes only entries named in the
+/// manifests (the current install's and the new payload's), so a mixed folder
+/// (for example `~/Downloads`) is never touched beyond the files Nexus shipped.
+/// Rule: the updater never moves or deletes a filesystem entry it did not ship.
 pub const PORTABLE_SENTINEL: &str = ".nexus-portable";
 
-/// Refuse to swap a folder this app does not own: it must hold a regular
-/// (non-symlink) `.nexus-portable` file.
-pub fn check_portable_target(dir: &Path) -> Result<(), UpdateError> {
-    let ok = std::fs::symlink_metadata(dir.join(PORTABLE_SENTINEL))
+/// Parse the text of a `.nexus-portable` manifest (pure). One top-level entry
+/// name per line. Refuses an empty list and any name that is `.`, `..`,
+/// absolute, or holds `/`, `\`, `:` or NUL. The manifest's own name is skipped
+/// (it is always handled by the updater). Duplicates are removed.
+pub fn parse_portable_manifest(text: &str) -> Result<Vec<String>, UpdateError> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let name = raw.trim_end_matches('\r');
+        if name.is_empty() {
+            continue;
+        }
+        let bad = name == "."
+            || name == ".."
+            || name.starts_with('/')
+            || name.contains(['/', '\\', ':', '\0']);
+        if bad {
+            return Err(UpdateError::Unsupported(format!(
+                "the {PORTABLE_SENTINEL} manifest names an unsafe entry ({name:?}), so the in-app update is refused."
+            )));
+        }
+        if name == PORTABLE_SENTINEL || out.iter().any(|n| n == name) {
+            continue;
+        }
+        out.push(name.to_string());
+    }
+    if out.is_empty() {
+        return Err(UpdateError::Unsupported(format!(
+            "the {PORTABLE_SENTINEL} manifest lists no entries, so the in-app update is refused."
+        )));
+    }
+    Ok(out)
+}
+
+/// Read and validate the manifest in `dir`: it must be a regular
+/// (non-symlink) file.
+pub fn read_portable_manifest(dir: &Path) -> Result<Vec<String>, UpdateError> {
+    let path = dir.join(PORTABLE_SENTINEL);
+    let is_file = std::fs::symlink_metadata(&path)
         .map(|m| m.is_file())
         .unwrap_or(false);
-    if ok {
-        Ok(())
-    } else {
-        Err(UpdateError::Unsupported(format!(
-            "this folder ({}) is not a Nexus portable install (no {PORTABLE_SENTINEL} marker), so the in-app update would be unsafe. Download the new version and replace it by hand.",
+    if !is_file {
+        return Err(UpdateError::Unsupported(format!(
+            "this folder ({}) is not a Nexus portable install (no {PORTABLE_SENTINEL} manifest), so the in-app update would be unsafe. Download the new version and replace it by hand.",
             dir.display()
-        )))
+        )));
     }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| UpdateError::Unsupported(format!("cannot read {PORTABLE_SENTINEL}: {e}")))?;
+    parse_portable_manifest(&text)
+}
+
+/// Refuse to update a folder this app does not own: it must hold a valid
+/// `.nexus-portable` manifest.
+pub fn check_portable_target(dir: &Path) -> Result<(), UpdateError> {
+    read_portable_manifest(dir).map(|_| ())
+}
+
+fn entry_exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+fn remove_entry(p: &Path) {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        Ok(_) => {
+            if std::fs::remove_file(p).is_err() {
+                let _ = std::fs::remove_dir(p);
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Find the payload root inside an extracted `stage`: the stage itself when it
+/// holds the manifest, else its only child directory, else the stage.
+pub fn find_payload_root(stage: &Path) -> PathBuf {
+    if entry_exists(&stage.join(PORTABLE_SENTINEL)) {
+        return stage.to_path_buf();
+    }
+    let kids: Vec<PathBuf> = std::fs::read_dir(stage)
+        .map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    match kids.as_slice() {
+        [only] if only.is_dir() => only.clone(),
+        _ => stage.to_path_buf(),
+    }
+}
+
+/// Entry-by-entry swap of a portable folder. Only entries named in the old
+/// manifest (`dir`) or the new manifest (`new_root`) are backed up (into
+/// `backup`, an existing empty directory), replaced, restored or deleted. Every
+/// other entry in `dir` is never touched. On failure the new entries placed so
+/// far are removed and exactly the backed-up entries are moved back.
+pub fn swap_portable_entries(
+    dir: &Path,
+    new_root: &Path,
+    backup: &Path,
+) -> Result<(), UpdateError> {
+    swap_portable_entries_with(dir, new_root, backup, &|from, to| std::fs::rename(from, to))
+}
+
+type RenameFn<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
+
+/// [`swap_portable_entries`] with an injectable rename (tests force failures).
+pub fn swap_portable_entries_with(
+    dir: &Path,
+    new_root: &Path,
+    backup: &Path,
+    rename: RenameFn<'_>,
+) -> Result<(), UpdateError> {
+    let old = read_portable_manifest(dir)?;
+    let new = read_portable_manifest(new_root)?;
+    for n in &new {
+        if !entry_exists(&new_root.join(n)) {
+            return Err(UpdateError::Install(format!(
+                "the update package lacks {n:?}, which its manifest lists"
+            )));
+        }
+    }
+    let mut all: Vec<String> = old.iter().chain(new.iter()).cloned().collect();
+    all.push(PORTABLE_SENTINEL.to_string());
+    all.sort();
+    all.dedup();
+    let mut install: Vec<String> = new.clone();
+    install.push(PORTABLE_SENTINEL.to_string());
+
+    let mut backed_up: Vec<&String> = Vec::new();
+    let mut installed: Vec<&String> = Vec::new();
+    let rollback = |installed: &[&String], backed_up: &[&String]| -> Result<(), UpdateError> {
+        for n in installed {
+            remove_entry(&dir.join(n));
+        }
+        for n in backed_up {
+            rename(&backup.join(n), &dir.join(n)).map_err(|e| {
+                UpdateError::Install(format!(
+                    "restore of {n:?} failed ({e}); the previous files are kept in {}",
+                    backup.display()
+                ))
+            })?;
+        }
+        Ok(())
+    };
+    for n in &all {
+        if entry_exists(&dir.join(n)) {
+            if let Err(e) = rename(&dir.join(n), &backup.join(n)) {
+                rollback(&installed, &backed_up)?;
+                return Err(UpdateError::Install(format!(
+                    "install folder is in use: {e}"
+                )));
+            }
+            backed_up.push(n);
+        }
+    }
+    for n in &install {
+        if let Err(e) = rename(&new_root.join(n), &dir.join(n)) {
+            rollback(&installed, &backed_up)?;
+            return Err(UpdateError::Install(format!("swap failed, restored: {e}")));
+        }
+        installed.push(n);
+    }
+    Ok(())
 }
 
 /// What the hand-off must do.
@@ -63,7 +215,10 @@ impl HandOffPlan {
             }
             InstallKind::Unknown => return Err(UpdateError::Unsupported("unknown install".into())),
         };
-        if matches!(kind, InstallKind::LinuxPortable) {
+        if matches!(
+            kind,
+            InstallKind::LinuxPortable | InstallKind::WindowsPortable
+        ) {
             check_portable_target(&target)?;
         }
         let relaunch = match &kind {
@@ -107,6 +262,69 @@ case \"$(basename \"$SELF_DIR\")\" in\n\
 \x20     *) rm -rf -- \"$SELF_DIR\" ;;\n\
 \x20   esac ;;\n\
 esac\n";
+
+/// Entry-by-entry swap for a Linux portable folder (sh). Only entries named in
+/// the current and the new `.nexus-portable` manifests are touched; every other
+/// entry in `$TARGET` is never moved or deleted. `restore_portable` removes the
+/// new entries placed so far and moves back exactly the entries it backed up.
+const LINUX_PORTABLE_SWAP: &str = r#"M=.nexus-portable
+read_manifest() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%"$(printf '\r')"}"
+    [ -z "$line" ] && continue
+    case "$line" in
+      /*|.|..|*/*|*\\*|*:*) return 1 ;;
+    esac
+    [ "$line" = "$M" ] && continue
+    printf '%s\n' "$line"
+    n=$((n+1))
+  done < "$1"
+  [ "$n" -gt 0 ]
+}
+restore_portable() {
+  if [ -f "$BACKUP_DIR/inst.list" ]; then
+    while IFS= read -r e; do rm -rf -- "$TARGET/$e"; done < "$BACKUP_DIR/inst.list"
+  fi
+  if [ -f "$BACKUP_DIR/done.list" ]; then
+    while IFS= read -r e; do
+      mv "$BACKUP_DIR/old/$e" "$TARGET/$e" || { echo "nexus-update: restore failed, previous files kept in $BACKUP_DIR" >&2; if [ -n "$STAGE" ]; then rm -rf -- "$STAGE"; fi; exit 1; }
+    done < "$BACKUP_DIR/done.list"
+  fi
+  cleanup_own
+  echo 'nexus-update: swap failed, restored previous files' >&2
+  exit 1
+}
+OLD_LIST="$(read_manifest "$TARGET/$M")" || { echo 'nexus-update: missing or unsafe .nexus-portable manifest in the install folder, refusing to update' >&2; cleanup_own; exit 1; }
+STAGE="$(mktemp -d "$PARENT/.nexus-update-stage.XXXXXX")" || { cleanup_own; exit 1; }
+tar -xzf "$PAYLOAD" -C "$STAGE" || { cleanup_own; exit 1; }
+if [ -e "$STAGE/$M" ]; then NEW="$STAGE"; else
+  set -- "$STAGE"/*
+  if [ "$#" -eq 1 ] && [ -d "$1" ]; then NEW="$1"; else NEW="$STAGE"; fi
+fi
+NEW_LIST="$(read_manifest "$NEW/$M")" || { echo 'nexus-update: missing or unsafe .nexus-portable manifest in the update package, refusing to update' >&2; cleanup_own; exit 1; }
+printf '%s\n' "$NEW_LIST" > "$BACKUP_DIR/new.list" || { cleanup_own; exit 1; }
+while IFS= read -r e; do
+  if [ ! -e "$NEW/$e" ] && [ ! -L "$NEW/$e" ]; then echo "nexus-update: update package lacks $e" >&2; cleanup_own; exit 1; fi
+done < "$BACKUP_DIR/new.list"
+{ printf '%s\n' "$OLD_LIST"; printf '%s\n' "$NEW_LIST"; printf '%s\n' "$M"; } | LC_ALL=C sort -u > "$BACKUP_DIR/all.list" || { cleanup_own; exit 1; }
+{ cat "$BACKUP_DIR/new.list"; printf '%s\n' "$M"; } > "$BACKUP_DIR/inst.src" || { cleanup_own; exit 1; }
+mkdir "$BACKUP_DIR/old" || { cleanup_own; exit 1; }
+: > "$BACKUP_DIR/done.list"
+while IFS= read -r e; do
+  if [ -e "$TARGET/$e" ] || [ -L "$TARGET/$e" ]; then
+    mv "$TARGET/$e" "$BACKUP_DIR/old/$e" || restore_portable
+    printf '%s\n' "$e" >> "$BACKUP_DIR/done.list"
+  fi
+done < "$BACKUP_DIR/all.list"
+: > "$BACKUP_DIR/inst.list"
+while IFS= read -r e; do
+  mv "$NEW/$e" "$TARGET/$e" || restore_portable
+  printf '%s\n' "$e" >> "$BACKUP_DIR/inst.list"
+done < "$BACKUP_DIR/inst.src"
+cleanup_own
+"#;
 
 /// Render the POSIX sh hand-off script (pure).
 pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
@@ -152,15 +370,7 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
          BACKUP_DIR=\"$(mktemp -d \"$TARGET.bak.XXXXXX\")\" || exit 1\n",
     );
     match &plan.kind {
-        InstallKind::MacApp { .. } | InstallKind::LinuxPortable => {
-            if matches!(plan.kind, InstallKind::LinuxPortable) {
-                // Last line of defence: never swap a folder the app does not own.
-                s.push_str(&format!(
-                    "if [ ! -f \"$TARGET/{PORTABLE_SENTINEL}\" ] || [ -L \"$TARGET/{PORTABLE_SENTINEL}\" ]; then\n\
-                     \x20 echo 'nexus-update: not a Nexus portable folder, refusing to swap' >&2; cleanup_own; exit 1\n\
-                     fi\n"
-                ));
-            }
+        InstallKind::MacApp { .. } => {
             s.push_str(
                 "STAGE=\"$(mktemp -d \"$PARENT/.nexus-update-stage.XXXXXX\")\" || { cleanup_own; exit 1; }\n\
                  tar -xzf \"$PAYLOAD\" -C \"$STAGE\" || { cleanup_own; exit 1; }\n\
@@ -169,13 +379,13 @@ pub fn unix_handoff_script(plan: &HandOffPlan) -> Result<String, UpdateError> {
                  mv \"$TARGET\" \"$BACKUP_DIR/old\" || { cleanup_own; exit 1; }\n\
                  HAVE_BACKUP=1\n\
                  mv \"$NEW\" \"$TARGET\" || restore\n\
-                 cleanup_own\n",
+                 cleanup_own\n\
+                 open \"$TARGET\"\n",
             );
-            if matches!(plan.kind, InstallKind::MacApp { .. }) {
-                s.push_str("open \"$TARGET\"\n");
-            } else {
-                s.push_str("nohup \"$RELAUNCH\" >/dev/null 2>&1 &\n");
-            }
+        }
+        InstallKind::LinuxPortable => {
+            s.push_str(LINUX_PORTABLE_SWAP);
+            s.push_str("nohup \"$RELAUNCH\" >/dev/null 2>&1 &\n");
         }
         InstallKind::LinuxAppImage { .. } => {
             s.push_str(
@@ -389,7 +599,7 @@ mod windows_impl {
     use crate::install::InstallKind;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::{Command, Stdio};
 
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
@@ -495,7 +705,7 @@ mod windows_impl {
     }
 
     fn swap_portable(zip: &Path, dir: &Path, stamp: u64) -> Result<(), UpdateError> {
-        // Refuse before touching anything: the folder must be one this app owns.
+        // Refuse before touching anything: the folder must hold a valid manifest.
         super::check_portable_target(dir)?;
         let name = dir
             .file_name()
@@ -507,7 +717,12 @@ mod windows_impl {
             .ok_or_else(|| UpdateError::Install("bad install folder".into()))?;
         let stage = parent.join(format!("{name}.new-{stamp}"));
         let backup = parent.join(format!("{name}.bak-{stamp}"));
-        std::fs::create_dir_all(&stage)?;
+        // create_dir (not create_dir_all): fail if the name already exists.
+        std::fs::create_dir(&stage)?;
+        if let Err(e) = std::fs::create_dir(&backup) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e.into());
+        }
         let ok = Command::new("tar.exe")
             .arg("-xf")
             .arg(zip)
@@ -518,29 +733,19 @@ mod windows_impl {
             .is_ok_and(|s| s.success());
         if !ok {
             let _ = std::fs::remove_dir_all(&stage);
+            let _ = std::fs::remove_dir_all(&backup);
             return Err(UpdateError::Install("could not extract the update".into()));
         }
-        let entries: Vec<PathBuf> = std::fs::read_dir(&stage)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
-        let new_root = match entries.as_slice() {
-            [only] if only.is_dir() => only.clone(),
-            _ => stage.clone(),
-        };
-        if let Err(e) = std::fs::rename(dir, &backup) {
-            let _ = std::fs::remove_dir_all(&stage);
-            return Err(UpdateError::Install(format!(
-                "install folder is in use: {e}"
-            )));
-        }
-        if let Err(e) = std::fs::rename(&new_root, dir) {
-            let _ = std::fs::rename(&backup, dir);
-            let _ = std::fs::remove_dir_all(&stage);
-            return Err(UpdateError::Install(format!("swap failed, restored: {e}")));
-        }
-        let _ = std::fs::remove_dir_all(&backup);
+        let new_root = super::find_payload_root(&stage);
+        let r = super::swap_portable_entries(dir, &new_root, &backup);
         let _ = std::fs::remove_dir_all(&stage);
-        Ok(())
+        if r.is_ok() {
+            let _ = std::fs::remove_dir_all(&backup);
+        } else {
+            // Empty after a full rollback; kept (non-empty) if a restore failed.
+            let _ = std::fs::remove_dir(&backup);
+        }
+        r
     }
 
     fn show_error(msg: &str) {
@@ -828,35 +1033,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Run the rendered script under sh for a LinuxPortable swap; returns
-    /// (exit ok, target dir contents) with the payload built from `files`.
     #[cfg(unix)]
-    fn run_swap(break_mv: bool) -> (bool, std::path::PathBuf, std::path::PathBuf) {
-        let base = std::env::temp_dir().join(format!(
-            "nexus-swap-test-{}-{}",
-            std::process::id(),
-            if break_mv { "fail" } else { "ok" }
-        ));
+    struct Swap {
+        ok: bool,
+        install: std::path::PathBuf,
+        base: std::path::PathBuf,
+    }
+
+    /// Run the rendered script under sh for a LinuxPortable swap. The install
+    /// folder holds shipped entries, an old manifest (`old_manifest`), and
+    /// foreign files; the payload is a loose tarball (`./x`, like the release).
+    #[cfg(unix)]
+    fn run_portable(
+        tag: &str,
+        old_manifest: Option<&str>,
+        new_manifest: Option<&str>,
+        fail_on: Option<&str>,
+    ) -> Swap {
+        let base =
+            std::env::temp_dir().join(format!("nexus-swap-test-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let install = base.join("install");
-        let newsrc = base.join("src/Nexus");
-        std::fs::create_dir_all(&install).unwrap();
-        std::fs::create_dir_all(&newsrc).unwrap();
-        std::fs::write(install.join("old.txt"), "old").unwrap();
-        std::fs::write(install.join(PORTABLE_SENTINEL), "").unwrap();
-        std::fs::write(newsrc.join("new.txt"), "new").unwrap();
-        std::fs::write(newsrc.join(PORTABLE_SENTINEL), "").unwrap();
+        let install = base.join("Downloads");
+        let src = base.join("src");
+        std::fs::create_dir_all(install.join("Resources")).unwrap();
+        std::fs::create_dir_all(install.join("Photos/2026")).unwrap();
+        std::fs::create_dir_all(src.join("Resources")).unwrap();
+        std::fs::write(install.join("nexus-monitor"), "old-bin").unwrap();
+        std::fs::write(install.join("LICENSE"), "old-lic").unwrap();
+        std::fs::write(install.join("gone-in-new.txt"), "old-only").unwrap();
+        std::fs::write(install.join("Resources/old.txt"), "old").unwrap();
+        std::fs::write(install.join("tax.pdf"), "precious").unwrap();
+        std::fs::write(install.join("Photos/2026/a.jpg"), "photo").unwrap();
+        if let Some(m) = old_manifest {
+            std::fs::write(install.join(PORTABLE_SENTINEL), m).unwrap();
+        }
+        std::fs::write(src.join("nexus-monitor"), "new-bin").unwrap();
+        std::fs::write(src.join("LICENSE"), "new-lic").unwrap();
+        std::fs::write(src.join("README.md"), "new-readme").unwrap();
+        std::fs::write(src.join("Resources/new.txt"), "new").unwrap();
+        if let Some(m) = new_manifest {
+            std::fs::write(src.join(PORTABLE_SENTINEL), m).unwrap();
+        }
         // Bystanders that the old script's fixed names would have destroyed.
         let bystander = base.join(".nexus-update-7");
         std::fs::create_dir_all(&bystander).unwrap();
         std::fs::write(bystander.join("keep"), "x").unwrap();
         let payload = base.join("p.tar.gz");
         let ok = std::process::Command::new("tar")
-            .args(["-czf"])
+            .arg("-czf")
             .arg(&payload)
-            .args(["-C"])
-            .arg(base.join("src"))
-            .arg("Nexus")
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
             .status();
         assert!(ok.unwrap().success());
         let mut p = plan(InstallKind::LinuxPortable, "/opt/nexus");
@@ -865,9 +1093,14 @@ mod tests {
         p.relaunch = "/bin/true".into();
         p.wait_pid = 999_999_999;
         let mut text = unix_handoff_script(&p).unwrap();
-        if break_mv {
-            // Simulate the final rename failing after the backup exists.
-            text = text.replace("mv \"$NEW\" \"$TARGET\" ||", "false ||");
+        if let Some(entry) = fail_on {
+            // Simulate the move of one new entry failing after others landed.
+            let from = "mv \"$NEW/$e\" \"$TARGET/$e\" ||";
+            assert!(text.contains(from));
+            text = text.replace(
+                from,
+                &format!("{{ [ \"$e\" != '{entry}' ] && mv \"$NEW/$e\" \"$TARGET/$e\"; }} ||"),
+            );
         }
         let sp = base.join("h.sh");
         std::fs::write(&sp, text).unwrap();
@@ -875,36 +1108,181 @@ mod tests {
             .arg(&sp)
             .status()
             .unwrap();
-        (st.success(), install, base)
+        Swap {
+            ok: st.success(),
+            install,
+            base,
+        }
     }
 
     #[cfg(unix)]
-    #[test]
-    fn script_swaps_and_keeps_bystanders() {
-        let (ok, install, base) = run_swap(false);
-        assert!(ok);
-        assert!(install.join("new.txt").exists() && !install.join("old.txt").exists());
-        assert!(base.join(".nexus-update-7/keep").exists());
-        // Own temp dirs are gone.
-        let leftovers: Vec<_> = std::fs::read_dir(&base)
+    fn assert_foreign_intact(sw: &Swap) {
+        let i = &sw.install;
+        assert_eq!(
+            std::fs::read_to_string(i.join("tax.pdf")).unwrap(),
+            "precious"
+        );
+        assert_eq!(
+            std::fs::read_to_string(i.join("Photos/2026/a.jpg")).unwrap(),
+            "photo"
+        );
+        assert!(sw.base.join(".nexus-update-7/keep").exists());
+    }
+
+    #[cfg(unix)]
+    fn assert_no_leftovers(sw: &Swap) {
+        let leftovers: Vec<_> = std::fs::read_dir(&sw.base)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(".bak.") || n.contains("stage"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
-        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    const OLD_MANIFEST: &str = "nexus-monitor\nLICENSE\nResources\ngone-in-new.txt\n";
+    #[cfg(unix)]
+    const NEW_MANIFEST: &str = "nexus-monitor\nLICENSE\nREADME.md\nResources\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn script_swaps_only_shipped_entries() {
+        let sw = run_portable("ok", Some(OLD_MANIFEST), Some(NEW_MANIFEST), None);
+        assert!(sw.ok);
+        let i = &sw.install;
+        assert_eq!(
+            std::fs::read_to_string(i.join("nexus-monitor")).unwrap(),
+            "new-bin"
+        );
+        assert_eq!(
+            std::fs::read_to_string(i.join("README.md")).unwrap(),
+            "new-readme"
+        );
+        assert!(i.join("Resources/new.txt").exists() && !i.join("Resources/old.txt").exists());
+        // Entry the old version shipped and the new one does not: removed.
+        assert!(!i.join("gone-in-new.txt").exists());
+        // The new manifest replaced the old one.
+        assert_eq!(
+            std::fs::read_to_string(i.join(PORTABLE_SENTINEL)).unwrap(),
+            NEW_MANIFEST
+        );
+        assert_foreign_intact(&sw);
+        assert_no_leftovers(&sw);
+        let _ = std::fs::remove_dir_all(&sw.base);
     }
 
     #[cfg(unix)]
     #[test]
-    fn script_restores_old_version_when_swap_fails() {
-        let (ok, install, base) = run_swap(true);
-        assert!(!ok);
-        assert!(install.join("old.txt").exists(), "old version restored");
-        assert!(!install.join("new.txt").exists());
-        assert!(base.join(".nexus-update-7/keep").exists());
-        let _ = std::fs::remove_dir_all(&base);
+    fn script_restores_shipped_entries_when_swap_fails_midway() {
+        let sw = run_portable(
+            "fail",
+            Some(OLD_MANIFEST),
+            Some(NEW_MANIFEST),
+            Some("Resources"),
+        );
+        assert!(!sw.ok);
+        let i = &sw.install;
+        assert_eq!(
+            std::fs::read_to_string(i.join("nexus-monitor")).unwrap(),
+            "old-bin"
+        );
+        assert_eq!(
+            std::fs::read_to_string(i.join("LICENSE")).unwrap(),
+            "old-lic"
+        );
+        assert!(i.join("Resources/old.txt").exists() && !i.join("Resources/new.txt").exists());
+        assert!(i.join("gone-in-new.txt").exists());
+        assert!(
+            !i.join("README.md").exists(),
+            "new entry placed earlier was removed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(i.join(PORTABLE_SENTINEL)).unwrap(),
+            OLD_MANIFEST
+        );
+        assert_foreign_intact(&sw);
+        assert_no_leftovers(&sw);
+        let _ = std::fs::remove_dir_all(&sw.base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_refuses_missing_manifest() {
+        // Install folder without a manifest (a Downloads-like folder).
+        let sw = run_portable("noold", None, Some(NEW_MANIFEST), None);
+        assert!(!sw.ok);
+        assert_eq!(
+            std::fs::read_to_string(sw.install.join("nexus-monitor")).unwrap(),
+            "old-bin"
+        );
+        assert_foreign_intact(&sw);
+        assert_no_leftovers(&sw);
+        let _ = std::fs::remove_dir_all(&sw.base);
+        // Payload without a manifest.
+        let sw = run_portable("nonew", Some(OLD_MANIFEST), None, None);
+        assert!(!sw.ok);
+        assert_eq!(
+            std::fs::read_to_string(sw.install.join("nexus-monitor")).unwrap(),
+            "old-bin"
+        );
+        assert!(!sw.install.join("README.md").exists());
+        assert_foreign_intact(&sw);
+        assert_no_leftovers(&sw);
+        let _ = std::fs::remove_dir_all(&sw.base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_refuses_unsafe_manifest_entries() {
+        for (tag, bad) in [
+            ("dots", "../x"),
+            ("abs", "/etc"),
+            ("sub", "a/b"),
+            ("dot", ".."),
+            ("bs", "a\\b"),
+        ] {
+            let both = format!("nexus-monitor\n{bad}\n");
+            // Bad entry in the install manifest.
+            let sw = run_portable(&format!("o-{tag}"), Some(&both), Some(NEW_MANIFEST), None);
+            assert!(!sw.ok, "{bad}");
+            assert_eq!(
+                std::fs::read_to_string(sw.install.join("nexus-monitor")).unwrap(),
+                "old-bin"
+            );
+            assert_foreign_intact(&sw);
+            assert_no_leftovers(&sw);
+            let _ = std::fs::remove_dir_all(&sw.base);
+            // Bad entry in the payload manifest.
+            let sw = run_portable(&format!("n-{tag}"), Some(OLD_MANIFEST), Some(&both), None);
+            assert!(!sw.ok, "{bad}");
+            assert_eq!(
+                std::fs::read_to_string(sw.install.join("nexus-monitor")).unwrap(),
+                "old-bin"
+            );
+            assert_foreign_intact(&sw);
+            assert_no_leftovers(&sw);
+            let _ = std::fs::remove_dir_all(&sw.base);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_refuses_payload_missing_a_listed_entry() {
+        let sw = run_portable(
+            "lacks",
+            Some(OLD_MANIFEST),
+            Some("nexus-monitor\nnot-in-tar\n"),
+            None,
+        );
+        assert!(!sw.ok);
+        assert_eq!(
+            std::fs::read_to_string(sw.install.join("nexus-monitor")).unwrap(),
+            "old-bin"
+        );
+        assert_foreign_intact(&sw);
+        assert_no_leftovers(&sw);
+        let _ = std::fs::remove_dir_all(&sw.base);
     }
 
     #[cfg(unix)]
@@ -939,6 +1317,10 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         assert!(check_portable_target(&base).is_err());
         std::fs::write(base.join(PORTABLE_SENTINEL), "").unwrap();
+        assert!(check_portable_target(&base).is_err(), "empty manifest");
+        std::fs::write(base.join(PORTABLE_SENTINEL), "../x\n").unwrap();
+        assert!(check_portable_target(&base).is_err(), "unsafe manifest");
+        std::fs::write(base.join(PORTABLE_SENTINEL), "nexus-monitor\n").unwrap();
         assert!(check_portable_target(&base).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1064,5 +1446,165 @@ mod tests {
         assert!(!a.portable);
         assert!(parse_helper_args(&v[2..]).is_none());
         assert!(parse_helper_args(&v[..4]).is_none());
+    }
+
+    #[test]
+    fn manifest_parse_rules() {
+        assert_eq!(
+            parse_portable_manifest("a\r\nb b\n\n.nexus-portable\na\n").unwrap(),
+            ["a", "b b"]
+        );
+        for bad in [
+            "",
+            "\n",
+            ".nexus-portable\n",
+            "../x\n",
+            "/etc\n",
+            "a/b\n",
+            "..\n",
+            ".\n",
+            "a\\b\n",
+            "C:x\n",
+            "ok\n/abs\n",
+        ] {
+            assert!(parse_portable_manifest(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    struct Fx {
+        base: PathBuf,
+        dir: PathBuf,
+        new_root: PathBuf,
+        backup: PathBuf,
+    }
+
+    /// Install folder with shipped entries, a manifest, and foreign files,
+    /// plus a payload root and an empty backup dir.
+    fn fx(tag: &str, old_manifest: Option<&str>, new_manifest: Option<&str>) -> Fx {
+        let base = std::env::temp_dir().join(format!("nexus-entries-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("Downloads");
+        let new_root = base.join("stage");
+        let backup = base.join("bak");
+        for d in [
+            dir.join("Resources"),
+            dir.join("Photos"),
+            new_root.join("Resources"),
+            backup.clone(),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let w = |p: PathBuf, t: &str| std::fs::write(p, t).unwrap();
+        w(dir.join("nexus-monitor.exe"), "old");
+        w(dir.join("old-only.dll"), "old");
+        w(dir.join("Resources/o.txt"), "old");
+        w(dir.join("tax.pdf"), "precious");
+        w(dir.join("Photos/a.jpg"), "photo");
+        w(new_root.join("nexus-monitor.exe"), "new");
+        w(new_root.join("README.md"), "new");
+        w(new_root.join("Resources/n.txt"), "new");
+        if let Some(m) = old_manifest {
+            w(dir.join(PORTABLE_SENTINEL), m);
+        }
+        if let Some(m) = new_manifest {
+            w(new_root.join(PORTABLE_SENTINEL), m);
+        }
+        Fx {
+            base,
+            dir,
+            new_root,
+            backup,
+        }
+    }
+
+    const WOLD: &str = "nexus-monitor.exe\nold-only.dll\nResources\n";
+    const WNEW: &str = "nexus-monitor.exe\nREADME.md\nResources\n";
+
+    fn foreign_ok(f: &Fx) -> bool {
+        std::fs::read_to_string(f.dir.join("tax.pdf"))
+            .ok()
+            .as_deref()
+            == Some("precious")
+            && std::fs::read_to_string(f.dir.join("Photos/a.jpg"))
+                .ok()
+                .as_deref()
+                == Some("photo")
+    }
+
+    #[test]
+    fn entries_swap_only_shipped() {
+        let f = fx("ok", Some(WOLD), Some(WNEW));
+        swap_portable_entries(&f.dir, &f.new_root, &f.backup).unwrap();
+        let rd = |n: &str| std::fs::read_to_string(f.dir.join(n)).unwrap();
+        assert_eq!(rd("nexus-monitor.exe"), "new");
+        assert_eq!(rd("README.md"), "new");
+        assert!(f.dir.join("Resources/n.txt").exists() && !f.dir.join("Resources/o.txt").exists());
+        assert!(!f.dir.join("old-only.dll").exists());
+        assert_eq!(rd(PORTABLE_SENTINEL), WNEW);
+        assert!(foreign_ok(&f));
+        let _ = std::fs::remove_dir_all(&f.base);
+    }
+
+    #[test]
+    fn entries_roll_back_on_midway_failure() {
+        let f = fx("fail", Some(WOLD), Some(WNEW));
+        let nr = f.new_root.clone();
+        // Fail when moving the new Resources folder in (after README.md landed).
+        let rename = move |from: &Path, to: &Path| {
+            if from == nr.join("Resources") {
+                Err(std::io::Error::other("boom"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        assert!(swap_portable_entries_with(&f.dir, &f.new_root, &f.backup, &rename).is_err());
+        let rd = |n: &str| std::fs::read_to_string(f.dir.join(n)).unwrap();
+        assert_eq!(rd("nexus-monitor.exe"), "old");
+        assert_eq!(rd("old-only.dll"), "old");
+        assert!(f.dir.join("Resources/o.txt").exists() && !f.dir.join("Resources/n.txt").exists());
+        assert!(!f.dir.join("README.md").exists());
+        assert_eq!(rd(PORTABLE_SENTINEL), WOLD);
+        assert!(foreign_ok(&f));
+        assert_eq!(
+            std::fs::read_dir(&f.backup).unwrap().count(),
+            0,
+            "backup drained"
+        );
+        let _ = std::fs::remove_dir_all(&f.base);
+    }
+
+    #[test]
+    fn entries_refuse_missing_or_unsafe_manifest() {
+        let cases = [
+            (None, Some(WNEW)),
+            (Some(WOLD), None),
+            (Some("a\n../x\n"), Some(WNEW)),
+            (Some(WOLD), Some("a\n/etc\n")),
+            (Some(WOLD), Some("nexus-monitor.exe\nnot-in-payload\n")),
+        ];
+        for (i, (o, n)) in cases.iter().enumerate() {
+            let f = fx(&format!("ref{i}"), *o, *n);
+            assert!(
+                swap_portable_entries(&f.dir, &f.new_root, &f.backup).is_err(),
+                "{i}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(f.dir.join("nexus-monitor.exe")).unwrap(),
+                "old"
+            );
+            assert!(f.dir.join("old-only.dll").exists() && foreign_ok(&f));
+            assert!(!f.dir.join("README.md").exists());
+            let _ = std::fs::remove_dir_all(&f.base);
+        }
+    }
+
+    #[test]
+    fn payload_root_detection() {
+        let f = fx("root", Some(WOLD), Some(WNEW));
+        assert_eq!(find_payload_root(&f.new_root), f.new_root);
+        let wrapped = f.base.join("wrapped");
+        std::fs::create_dir_all(wrapped.join("Nexus")).unwrap();
+        assert_eq!(find_payload_root(&wrapped), wrapped.join("Nexus"));
+        let _ = std::fs::remove_dir_all(&f.base);
     }
 }
