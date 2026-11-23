@@ -6,9 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. 0.8.3)'
+        description: 'Release version (e.g. 0.9.0)'
         required: false
-        default: '0.8.3'
+        default: '0.9.0'
+      prerelease:
+        description: 'Rehearsal: publish as a GitHub prerelease (never served by releases/latest)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -17,8 +22,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: Preflight (version and prerelease flag)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject prerelease flag on a full version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="${INPUT_VERSION:-0.9.0}"
+          fi
+          if [[ "${INPUT_PRERELEASE}" == "true" && "${V}" != *-* ]]; then
+            echo "::error::prerelease=true needs a version with a hyphen (for example 0.9.0-rc.1). Version '${V}' is a full release and must not be a prerelease."
+            exit 1
+          fi
+
   build-test:
     name: Test Suite (${{ matrix.os }})
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -82,7 +107,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.8.3' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Rust toolchain (x64 + ARM64)
@@ -168,6 +193,7 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.VERSION }}"
+          $numeric = ($v -replace '-.*$', '') + ".0"
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $iscc = Get-Item "C:\Program Files (x86)\Inno Setup*\iscc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -178,17 +204,19 @@ jobs:
           }
           $isccPath = if ($iscc -is [System.IO.FileInfo]) { $iscc.FullName } else { $iscc.Source }
           & $isccPath installer\windows\NexusMonitor.iss `
-            /DAppVersion=$v /DAppArch=x64 `
+            /DAppVersion=$v "/DAppVersionNumeric=$numeric" /DAppArch=x64 `
             "/DPublishDir=..\..\dist\stage\win-x64-ui" `
             "/DCliPublishDir=..\..\dist\stage\win-x64-cli" `
             /DOutputDir=..\..\dist\out `
             "/DOutputFilename=NexusMonitor-Windows-Installer-$v"
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed (x64) with exit code $LASTEXITCODE" }
           & $isccPath installer\windows\NexusMonitor.iss `
-            /DAppVersion=$v /DAppArch=arm64 `
+            /DAppVersion=$v "/DAppVersionNumeric=$numeric" /DAppArch=arm64 `
             "/DPublishDir=..\..\dist\stage\win-arm64-ui" `
             "/DCliPublishDir=..\..\dist\stage\win-arm64-cli" `
             /DOutputDir=..\..\dist\out `
             "/DOutputFilename=NexusMonitor-Windows-ARM-Installer-$v"
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed (arm64) with exit code $LASTEXITCODE" }
 
       - name: Sign Windows installers (Authenticode)
         if: env.WINDOWS_CERT_PFX_BASE64 != ''
@@ -226,6 +254,7 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       APPLE_ID: ${{ secrets.APPLE_ID }}
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+      UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -235,7 +264,7 @@ jobs:
       - name: Preflight - require Developer ID and notarization secrets
         run: |
           missing=()
-          for v in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID; do
+          for v in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID UPDATE_SIGNING_KEY; do
             if [[ -z "${!v:-}" ]]; then missing+=("$v"); fi
           done
           if (( ${#missing[@]} > 0 )); then
@@ -251,7 +280,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.8.3' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Rust toolchain (arm64 + x86_64)
@@ -441,7 +470,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.8.3' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Linux system dependencies
@@ -520,7 +549,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=${{ github.event.inputs.version || '0.8.3' }}" >> "$GITHUB_OUTPUT"
+            echo "VERSION=${{ github.event.inputs.version || '0.9.0' }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Install Linux system dependencies
@@ -610,13 +639,20 @@ jobs:
             exit 1
           fi
 
+      - name: Preflight - require update feed signing key
+        run: |
+          if [[ -z "${UPDATE_SIGNING_KEY:-}" ]]; then
+            echo "::error::Release run (event=${GITHUB_EVENT_NAME}) refuses to publish without a signed update feed. Empty secrets: UPDATE_SIGNING_KEY"
+            exit 1
+          fi
+          echo "UPDATE_SIGNING_KEY is set."
+
       - name: Build and sign update feed
-        if: env.UPDATE_SIGNING_KEY != ''
         run: |
           set -euo pipefail
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${TAG_NAME}" != v* ]]; then
-            TAG_NAME="v${{ github.event.inputs.version || '0.8.3' }}"
+            TAG_NAME="v${{ github.event.inputs.version || '0.9.0' }}"
           fi
           VERSION="${TAG_NAME#v}"
           if [[ -f "CHANGELOG.md" ]] && awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md | grep -q '[^[:space:]]'; then
@@ -646,7 +682,15 @@ jobs:
         run: |
           TAG_NAME="${GITHUB_REF_NAME}"
           if [[ "${TAG_NAME}" != v* ]]; then
-            TAG_NAME="v${{ github.event.inputs.version || '0.8.3' }}"
+            TAG_NAME="v${{ github.event.inputs.version || '0.9.0' }}"
+          fi
+          # A release is a prerelease if and only if the version has a hyphen
+          # (v0.9.0-rc.1). releases/latest never serves prereleases, so
+          # installed apps do not see rehearsals. The preflight job rejects
+          # prerelease=true on a hyphen-less version before any build runs.
+          PRE_ARGS=()
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            PRE_ARGS=(--prerelease)
           fi
           if [[ -f "CHANGELOG.md" ]] && awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md | grep -q '[^[:space:]]'; then
             awk "/^## \\[${TAG_NAME}\\]/{flag=1; next} /^## \\[v/{flag=0} flag" CHANGELOG.md > /tmp/release-notes.md
@@ -656,12 +700,19 @@ jobs:
           fi
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --clobber
+            if (( ${#PRE_ARGS[@]} > 0 )); then
+              gh release edit "$TAG_NAME" --prerelease
+            else
+              gh release edit "$TAG_NAME" --prerelease=false
+            fi
             if [[ -f /tmp/release-notes.md ]]; then
               gh release edit "$TAG_NAME" --title "Nexus System Monitor $TAG_NAME" --notes-file /tmp/release-notes.md
             fi
           else
             gh release create "$TAG_NAME" \
               --title "Nexus System Monitor $TAG_NAME" \
+              --target "${GITHUB_SHA}" \
+              "${PRE_ARGS[@]}" \
               "${NOTES_ARGS[@]}" \
               $(find release-assets -maxdepth 1 -type f | sort | tr '\n' ' ')
           fi

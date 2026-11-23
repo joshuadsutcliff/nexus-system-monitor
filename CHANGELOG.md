@@ -2,6 +2,17 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.9.0] - 2026-11-22
+
+### Highlights
+- **In-app updater:** Nexus can check for, download and install updates from inside the app.
+- **Signed update feed:** The update feed is signed and the app checks the signature before it installs anything.
+- **macOS signing hardening:** The macOS release build uses stricter signing.
+- **Fail-closed release preflight:** The release workflow stops when a signing or feed check fails.
+- **Helper logging:** The Windows update helper writes a log of every run, shows errors, and deletes its temp copy. It no longer shows a console window.
+
+**Full Changelog**: https://github.com/joshuadsutcliff/nexus-system-monitor/compare/v0.8.3...v0.9.0
+
 ## [v0.8.3] - 2026-11-21
 
 ### Highlights
