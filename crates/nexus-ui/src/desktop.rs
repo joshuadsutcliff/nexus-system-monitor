@@ -2307,6 +2307,19 @@ impl GuiApp {
                 false
             }
             Ok(page) => {
+                if self.page_editor.is_confirming() {
+                    // The open prompt keeps its own intent and would drop this one silently.
+                    eprintln!(
+                        "nexus: pages: import {} refused: a Save or Discard prompt is open",
+                        path.display()
+                    );
+                    self.show_page_notice(
+                        "Import not started",
+                        "Finish the Save or Discard prompt, then import the page again."
+                            .to_string(),
+                    );
+                    return false;
+                }
                 if self.page_editor.is_editing() {
                     self.leave_page_edit(EditIntent::ImportPage(Box::new(page)));
                 } else {
