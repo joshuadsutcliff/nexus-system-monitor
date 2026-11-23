@@ -130,13 +130,13 @@ pub fn asset_key(kind: &InstallKind, arch: &str) -> Option<&'static str> {
     let key = match (kind, arch) {
         (InstallKind::WindowsInno, "x86_64") => "windows-x86_64-installer",
         (InstallKind::WindowsInno, "aarch64") => "windows-aarch64-installer",
-        (InstallKind::WindowsPortable, "x86_64") => "windows-x86_64-portable",
-        (InstallKind::WindowsPortable, "aarch64") => "windows-aarch64-portable",
+        (InstallKind::WindowsPortable, "x86_64") => "windows-x86_64-portable2",
+        (InstallKind::WindowsPortable, "aarch64") => "windows-aarch64-portable2",
         (InstallKind::MacApp { .. }, "aarch64") => "macos-aarch64-app",
         (InstallKind::MacApp { .. }, "x86_64") => "macos-x86_64-app",
         (InstallKind::LinuxAppImage { .. }, "x86_64") => "linux-x86_64-appimage",
-        (InstallKind::LinuxPortable, "x86_64") => "linux-x86_64-portable",
-        (InstallKind::LinuxPortable, "aarch64") => "linux-aarch64-portable",
+        (InstallKind::LinuxPortable, "x86_64") => "linux-x86_64-portable2",
+        (InstallKind::LinuxPortable, "aarch64") => "linux-aarch64-portable2",
         _ => return None,
     };
     Some(key)
@@ -230,6 +230,42 @@ mod tests {
             asset_key(&InstallKind::WindowsInno, "x86_64"),
             Some("windows-x86_64-installer")
         );
+        for (kind, arch, want) in [
+            (
+                InstallKind::LinuxPortable,
+                "x86_64",
+                "linux-x86_64-portable2",
+            ),
+            (
+                InstallKind::LinuxPortable,
+                "aarch64",
+                "linux-aarch64-portable2",
+            ),
+            (
+                InstallKind::WindowsPortable,
+                "x86_64",
+                "windows-x86_64-portable2",
+            ),
+            (
+                InstallKind::WindowsPortable,
+                "aarch64",
+                "windows-aarch64-portable2",
+            ),
+        ] {
+            assert_eq!(asset_key(&kind, arch), Some(want));
+        }
+        // v0.9.0 portable keys are fenced off: never an asset key again.
+        let fenced = include_str!("../../../packaging/feed-exclude-keys.txt");
+        for line in fenced
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            for kind in [InstallKind::LinuxPortable, InstallKind::WindowsPortable] {
+                for arch in ["x86_64", "aarch64"] {
+                    assert_ne!(asset_key(&kind, arch), Some(line.trim()));
+                }
+            }
+        }
         assert_eq!(asset_key(&InstallKind::LinuxManaged, "x86_64"), None);
         assert_eq!(asset_key(&InstallKind::Unknown, "x86_64"), None);
         let ai = InstallKind::LinuxAppImage { path: "/a".into() };

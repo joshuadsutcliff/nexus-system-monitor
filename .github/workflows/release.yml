@@ -184,8 +184,15 @@ jobs:
         run: |
           $v = "${{ steps.ver.outputs.VERSION }}"
           New-Item -ItemType Directory -Force -Path dist/out | Out-Null
-          Compress-Archive -Path dist/stage/win-x64-ui/*   -DestinationPath "dist/out/NexusMonitor-Windows-Portable-$v.zip" -Force
-          Compress-Archive -Path dist/stage/win-arm64-ui/* -DestinationPath "dist/out/NexusMonitor-Windows-ARM-Portable-$v.zip" -Force
+          # Manifest: lists the top-level entries this package ships, one per line.
+          # The in-app updater touches only entries named here (never other files in the folder).
+          foreach ($d in "win-x64-ui", "win-arm64-ui") {
+            $p = "dist/stage/$d"
+            $names = Get-ChildItem -Force -Name $p | Where-Object { $_ -ne ".nexus-portable" }
+            [IO.File]::WriteAllText((Join-Path (Resolve-Path $p) ".nexus-portable"), (($names -join "`n") + "`n"))
+          }
+          Compress-Archive -LiteralPath (Get-ChildItem -Force dist/stage/win-x64-ui).FullName   -DestinationPath "dist/out/NexusMonitor-Windows-Portable-$v.zip" -Force
+          Compress-Archive -LiteralPath (Get-ChildItem -Force dist/stage/win-arm64-ui).FullName -DestinationPath "dist/out/NexusMonitor-Windows-ARM-Portable-$v.zip" -Force
           Compress-Archive -Path dist/stage/win-x64-cli/*  -DestinationPath "dist/out/NexusCLI-Windows-$v.zip" -Force
           Compress-Archive -Path dist/stage/win-arm64-cli/* -DestinationPath "dist/out/NexusCLI-Windows-ARM-$v.zip" -Force
 
@@ -524,7 +531,12 @@ jobs:
           chmod +x dist/stage/linux-x64-cli/nexus dist/stage/linux-x64-cli/nexus-cli
           cp README.md LICENSE dist/stage/linux-x64-cli/
 
+          # Manifest: lists the top-level entries this package ships, one per line.
+          # The in-app updater touches only entries named here (never other files in the folder).
+          ls -A dist/stage/linux-x64-ui > "$RUNNER_TEMP/portable-manifest"
+          cp "$RUNNER_TEMP/portable-manifest" dist/stage/linux-x64-ui/.nexus-portable
           tar -czf "dist/out/NexusMonitor-Linux-Portable-${V}.tar.gz" -C dist/stage/linux-x64-ui .
+          rm -f dist/stage/linux-x64-ui/.nexus-portable
           tar -czf "dist/out/NexusCLI-Linux-${V}.tar.gz"              -C dist/stage/linux-x64-cli .
 
           bash installer/linux/create-appimage.sh "$V" dist/out dist/stage/linux-x64-ui
@@ -601,7 +613,12 @@ jobs:
           chmod +x dist/stage/linux-arm64-cli/nexus dist/stage/linux-arm64-cli/nexus-cli
           cp README.md LICENSE dist/stage/linux-arm64-cli/
 
+          # Manifest: lists the top-level entries this package ships, one per line.
+          # The in-app updater touches only entries named here (never other files in the folder).
+          ls -A dist/stage/linux-arm64-ui > "$RUNNER_TEMP/portable-manifest"
+          cp "$RUNNER_TEMP/portable-manifest" dist/stage/linux-arm64-ui/.nexus-portable
           tar -czf "dist/out/NexusMonitor-Linux-ARM-Portable-${V}.tar.gz" -C dist/stage/linux-arm64-ui .
+          rm -f dist/stage/linux-arm64-ui/.nexus-portable
           tar -czf "dist/out/NexusCLI-Linux-ARM-${V}.tar.gz"              -C dist/stage/linux-arm64-cli .
 
       - name: Upload Linux ARM64 artifacts
@@ -669,7 +686,24 @@ jobs:
             --notes-file "${RUNNER_TEMP}/feed-notes.md" \
             --base-url "https://github.com/joshuadsutcliff/nexus-system-monitor/releases/download/${TAG_NAME}" \
             --secret-key-file "${KEY_FILE}" \
-            --out-dir feed-out
+            --out-dir feed-out \
+            --exclude-keys-file packaging/feed-exclude-keys.txt
+          # Guard: the feed must still offer the macOS, AppImage and Windows installer updates.
+          for k in macos-aarch64-app macos-x86_64-app linux-x86_64-appimage windows-x86_64-installer windows-aarch64-installer; do
+            if ! grep -q "\"$k\"" feed-out/latest.json; then
+              echo "::error::latest.json is missing required key $k"
+              exit 1
+            fi
+          done
+          # Guard: excluded keys must be absent from the feed.
+          while IFS= read -r line; do
+            k="${line%%#*}"; k="${k//[[:space:]]/}"
+            [[ -z "$k" ]] && continue
+            if grep -q "\"$k\"" feed-out/latest.json; then
+              echo "::error::latest.json still contains excluded key $k"
+              exit 1
+            fi
+          done < packaging/feed-exclude-keys.txt
           cp feed-out/* release-assets/
 
       - name: Remove update signing key

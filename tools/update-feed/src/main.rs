@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use update_feed::{Config, build_feed, read_notes};
+use update_feed::{ASSET_MAP, Config, build_feed, parse_exclude_keys, read_notes};
 
 #[derive(Parser)]
 #[command(about = "Build and sign the Nexus update feed")]
@@ -18,6 +18,9 @@ struct Args {
     secret_key_file: PathBuf,
     #[arg(long)]
     out_dir: PathBuf,
+    /// File of feed keys (one per line, `#` comments) to omit from latest.json.
+    #[arg(long)]
+    exclude_keys_file: Option<PathBuf>,
 }
 
 fn main() {
@@ -29,6 +32,21 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let exclude_keys = match &a.exclude_keys_file {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(t) => parse_exclude_keys(&t),
+            Err(e) => {
+                eprintln!("error: cannot read exclude-keys file: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => Vec::new(),
+    };
+    for k in &exclude_keys {
+        if !ASSET_MAP.iter().any(|(key, _)| key == k) {
+            eprintln!("note: exclude-keys entry {k} is not a current feed key; ignored");
+        }
+    }
     let cfg = Config {
         assets_dir: a.assets_dir,
         version: a.version,
@@ -36,6 +54,7 @@ fn main() {
         base_url: a.base_url,
         secret_key_file: a.secret_key_file,
         out_dir: a.out_dir,
+        exclude_keys,
     };
     match build_feed(&cfg) {
         Ok(n) => println!("signed {n} assets, wrote latest.json"),
