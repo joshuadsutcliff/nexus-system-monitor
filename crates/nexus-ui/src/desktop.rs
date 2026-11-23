@@ -643,6 +643,8 @@ struct GuiApp {
     action_status: String,
     confirm_skips: crate::confirm::ConfirmSkips,
     pending_confirm: Option<PendingConfirm>,
+    priority_dialog: Option<PriorityDialog>,
+    affinity_dialog: Option<AffinityDialog>,
     sleep_preventing: bool,
     alerts_cpu_thresh: f64,
     alerts_mem_thresh: f64,
@@ -1151,6 +1153,8 @@ impl GuiApp {
             action_status: initial_status,
             confirm_skips: saved_prefs.confirm_skips,
             pending_confirm: None,
+            priority_dialog: None,
+            affinity_dialog: None,
             sleep_preventing: saved_prefs.sleep_prevention_enabled,
             alerts_cpu_thresh: saved_prefs.alerts_cpu_threshold,
             alerts_mem_thresh: saved_prefs.alerts_mem_threshold,
@@ -2775,6 +2779,7 @@ impl GuiApp {
 
         let update_ctx = ui.ctx().clone();
         self.update.show(&update_ctx);
+        self.draw_process_dialogs(&update_ctx);
         self.draw_process_confirm(&update_ctx);
 
         if prefs_dirty {
@@ -6414,12 +6419,241 @@ impl GuiApp {
                         });
                 });
 
+            if chosen_action.is_none() {
+                chosen_action = self.handle_process_keys(ui.ctx(), &row_order);
+            }
             if let Some(action) = chosen_action {
                 let keys = self.app.process_table.selection.in_order(&row_order);
                 self.apply_process_row_action(action, &keys, &rows, ui.ctx());
             }
         });
         cols_dirty
+    }
+
+    /// Keyboard for the Processes table. Quit and Force Quit only return an action, so the
+    /// refusal rules and the confirm dialog always run. Ignored while any dialog or text
+    /// field has the keyboard.
+    fn handle_process_keys(
+        &mut self,
+        ctx: &egui::Context,
+        row_order: &[ProcessKey],
+    ) -> Option<ProcessRowAction> {
+        use crate::process_keys::{KeyId, KeyMods, ProcKeyCmd, map_key, step_index};
+        if self.pending_confirm.is_some()
+            || self.priority_dialog.is_some()
+            || self.affinity_dialog.is_some()
+            || self.command_palette_open
+            || ctx.egui_wants_keyboard_input()
+        {
+            return None;
+        }
+        let mut cmds = Vec::new();
+        ctx.input(|i| {
+            let mods = KeyMods {
+                shift: i.modifiers.shift,
+                command: i.modifiers.command,
+            };
+            for (k, id) in [
+                (Key::Delete, KeyId::Delete),
+                (Key::Backspace, KeyId::Backspace),
+                (Key::Enter, KeyId::Enter),
+                (Key::ArrowUp, KeyId::Up),
+                (Key::ArrowDown, KeyId::Down),
+                (Key::A, KeyId::A),
+                (Key::Escape, KeyId::Escape),
+            ] {
+                if i.key_pressed(k)
+                    && let Some(c) = map_key(id, mods, cfg!(target_os = "macos"))
+                {
+                    cmds.push(c);
+                }
+            }
+        });
+        let mut out = None;
+        for cmd in cmds {
+            let sel = &mut self.app.process_table.selection;
+            match cmd {
+                ProcKeyCmd::Quit if !sel.is_empty() => out = Some(ProcessRowAction::Quit),
+                ProcKeyCmd::ForceQuit if !sel.is_empty() => {
+                    out = Some(ProcessRowAction::ForceQuit);
+                }
+                ProcKeyCmd::Inspect if !sel.is_empty() => out = Some(ProcessRowAction::Inspect),
+                ProcKeyCmd::MoveUp | ProcKeyCmd::MoveDown => {
+                    let cur = sel
+                        .primary()
+                        .and_then(|p| row_order.iter().position(|k| k == p));
+                    let delta = if cmd == ProcKeyCmd::MoveUp { -1 } else { 1 };
+                    if let Some(idx) = step_index(row_order.len(), cur, delta) {
+                        let key = row_order[idx];
+                        sel.click(&key, crate::selection::ClickMods::default(), row_order);
+                    }
+                }
+                ProcKeyCmd::SelectAll => sel.select_all(row_order),
+                ProcKeyCmd::ClearSelection => sel.clear(),
+                _ => {}
+            }
+            self.app.process_table.selected_key =
+                self.app.process_table.selection.primary().copied();
+        }
+        out
+    }
+
+    fn targets_for(
+        keys: &[ProcessKey],
+        rows: &[crate::views::ProcessTableRowView],
+    ) -> Vec<(ProcessKey, String)> {
+        keys.iter()
+            .map(|k| {
+                let name = rows
+                    .iter()
+                    .find(|r| r.snapshot.key == *k)
+                    .map_or_else(|| "process".to_string(), |r| r.snapshot.name.to_string());
+                (*k, name)
+            })
+            .collect()
+    }
+
+    /// Send Signal menu pick: always goes through the refusal rules and the confirm dialog.
+    fn request_signal(&mut self, targets: Vec<(ProcessKey, String)>, index: usize) {
+        let sigs = nexus_automation::common_signals();
+        let Some(sig) = sigs.get(index).filter(|s| s.supported) else {
+            self.action_status = "That signal is not supported on this platform.".to_string();
+            return;
+        };
+        if cfg!(windows) {
+            // Windows maps only TERM and KILL, through taskkill.
+            let action = if sig.name == "KILL" {
+                ProcAction::ForceQuit
+            } else {
+                ProcAction::Quit
+            };
+            self.request_process_action(targets, action, None);
+            return;
+        }
+        let args = ActionArgs {
+            signal: Some((sig.number, sig.name)),
+            ..ActionArgs::default()
+        };
+        self.request_process_action_with(targets, ProcAction::Signal, args);
+    }
+
+    /// Draws the Set Priority and Set Affinity dialogs. OK hands over to the confirm dialog.
+    fn draw_process_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mut d) = self.priority_dialog.take() {
+            let mut ok = false;
+            let mut cancel = false;
+            let modal =
+                egui::Modal::new(egui::Id::unique("priority_dialog_modal")).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.heading("Set Priority");
+                    ui.add_space(SPACE_SM);
+                    ui.label(match d.targets.as_slice() {
+                        [(k, n)] => format!("{n}  (PID {})", k.pid),
+                        t => format!("{} processes", t.len()),
+                    });
+                    ui.add_space(SPACE_SM);
+                    ui.add(
+                        egui::Slider::new(
+                            &mut d.nice,
+                            crate::confirm::NICE_MIN..=crate::confirm::NICE_MAX,
+                        )
+                        .text("Nice value"),
+                    );
+                    ui.label("Lower runs first. 0 is normal. 19 runs only when the CPU is idle.");
+                    if crate::confirm::nice_needs_privileges(d.nice) {
+                        ui.label("A value below 0 needs administrator rights.");
+                    }
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("Continue").clicked() {
+                            ok = true;
+                        }
+                    });
+                });
+            if modal.should_close() {
+                cancel = true;
+            }
+            if ok {
+                match crate::confirm::validate_nice(d.nice) {
+                    Ok(n) => {
+                        self.request_process_action(d.targets, ProcAction::SetPriority, Some(n))
+                    }
+                    Err(msg) => self.action_status = msg,
+                }
+            } else if !cancel {
+                self.priority_dialog = Some(d);
+            }
+        }
+        if let Some(mut d) = self.affinity_dialog.take() {
+            let mut ok = false;
+            let mut cancel = false;
+            let modal =
+                egui::Modal::new(egui::Id::unique("affinity_dialog_modal")).show(ctx, |ui| {
+                    ui.set_width(380.0);
+                    ui.heading("Set Affinity");
+                    ui.add_space(SPACE_SM);
+                    ui.label(match d.targets.as_slice() {
+                        [(k, n)] => format!("{n}  (PID {})", k.pid),
+                        t => format!("{} processes", t.len()),
+                    });
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal(|ui| {
+                        if ui.button("All").clicked() {
+                            d.cpus.iter_mut().for_each(|c| *c = true);
+                        }
+                        if ui.button("None").clicked() {
+                            d.cpus.iter_mut().for_each(|c| *c = false);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, on) in d.cpus.iter_mut().enumerate() {
+                            ui.checkbox(on, format!("CPU {i}"));
+                        }
+                    });
+                    let picked: Vec<usize> = d
+                        .cpus
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, on)| on.then_some(i))
+                        .collect();
+                    if picked.is_empty() {
+                        ui.label("Choose at least one CPU.");
+                    }
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                        if ui
+                            .add_enabled(!picked.is_empty(), egui::Button::new("Continue"))
+                            .clicked()
+                        {
+                            ok = true;
+                        }
+                    });
+                });
+            if modal.should_close() {
+                cancel = true;
+            }
+            if ok {
+                let cpus: Vec<usize> = d
+                    .cpus
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, on)| on.then_some(i))
+                    .collect();
+                let args = ActionArgs {
+                    cpus: Some(cpus),
+                    ..ActionArgs::default()
+                };
+                self.request_process_action_with(d.targets, ProcAction::SetAffinity, args);
+            } else if !cancel {
+                self.affinity_dialog = Some(d);
+            }
+        }
     }
 
     /// Applies a toolbar or context-menu action to the selected processes.
@@ -6449,17 +6683,30 @@ impl GuiApp {
                     ProcessRowAction::Suspend => ProcAction::Suspend,
                     _ => ProcAction::Resume,
                 };
-                let targets: Vec<(ProcessKey, String)> = keys
-                    .iter()
-                    .map(|k| {
-                        let name = rows
-                            .iter()
-                            .find(|r| r.snapshot.key == *k)
-                            .map_or_else(|| "process".to_string(), |r| r.snapshot.name.to_string());
-                        (*k, name)
-                    })
-                    .collect();
+                let targets = Self::targets_for(keys, rows);
                 self.request_process_action(targets, proc_action, None);
+            }
+            ProcessRowAction::Priority
+            | ProcessRowAction::Affinity
+            | ProcessRowAction::Signal(_) => {
+                let targets = Self::targets_for(keys, rows);
+                match action {
+                    ProcessRowAction::Priority => {
+                        self.priority_dialog = Some(PriorityDialog { targets, nice: 0 });
+                    }
+                    ProcessRowAction::Affinity => {
+                        let total = std::thread::available_parallelism().map_or(1, usize::from);
+                        let current = targets
+                            .first()
+                            .and_then(|(k, _)| nexus_automation::read_affinity(k.pid));
+                        let cpus = (0..total)
+                            .map(|i| current.as_ref().is_none_or(|c| c.contains(&i)))
+                            .collect();
+                        self.affinity_dialog = Some(AffinityDialog { targets, cpus });
+                    }
+                    ProcessRowAction::Signal(i) => self.request_signal(targets, i),
+                    _ => {}
+                }
             }
             ProcessRowAction::Pin => {
                 for r in rows.iter().filter(|r| keys.contains(&r.snapshot.key)) {
@@ -8308,6 +8555,20 @@ impl GuiApp {
         action: ProcAction,
         priority: Option<i32>,
     ) {
+        let args = ActionArgs {
+            priority,
+            ..ActionArgs::default()
+        };
+        self.request_process_action_with(targets, action, args);
+    }
+
+    /// Like `request_process_action`, with the signal or CPU list for the new 7b actions.
+    fn request_process_action_with(
+        &mut self,
+        targets: Vec<(ProcessKey, String)>,
+        action: ProcAction,
+        args: ActionArgs,
+    ) {
         let self_pid = std::process::id();
         let my_uid = crate::confirm::os_uid_of(self_pid);
         let mut allowed = Vec::new();
@@ -8332,12 +8593,12 @@ impl GuiApp {
             self.pending_confirm = Some(PendingConfirm {
                 action,
                 targets: allowed,
-                priority,
+                args,
                 dont_ask: false,
                 focus_pending: true,
             });
         } else {
-            self.execute_process_action(&allowed, action, priority, &refused);
+            self.execute_process_action(&allowed, action, &args, &refused);
         }
     }
 
@@ -8346,25 +8607,32 @@ impl GuiApp {
         &mut self,
         targets: &[(ProcessKey, String)],
         action: ProcAction,
-        priority: Option<i32>,
+        args: &ActionArgs,
         refused: &[String],
     ) {
         let mut done = 0usize;
         let mut failures = Vec::new();
+        let label = args.label(action);
         for (key, name) in targets {
-            match self.action_coord.execute(
-                key,
-                ActionRequest {
-                    action_type: action.action_type(),
-                    signal: None,
-                    priority,
-                },
-                false,
-            ) {
+            let result = if action == ProcAction::SetAffinity {
+                self.action_coord
+                    .execute_affinity(key, args.cpus.as_deref().unwrap_or(&[]), false)
+            } else {
+                self.action_coord.execute(
+                    key,
+                    ActionRequest {
+                        action_type: action.action_type(),
+                        signal: args.signal.map(|(n, _)| n),
+                        priority: args.priority,
+                    },
+                    false,
+                )
+            };
+            match result {
                 Ok(()) => done += 1,
                 Err(e) => failures.push(format!(
                     "{} failed for {} (PID {}): {}.",
-                    action.label(),
+                    label,
                     name,
                     key.pid,
                     crate::confirm::describe_error(&e)
@@ -8377,7 +8645,7 @@ impl GuiApp {
                 [(k, n)] => format!("{n} (PID {})", k.pid),
                 _ => format!("{done} processes"),
             };
-            parts.push(format!("{} sent to {who}.", action.label()));
+            parts.push(format!("{label} sent to {who}."));
         }
         parts.extend(failures);
         parts.extend(refused.iter().cloned());
@@ -8393,9 +8661,9 @@ impl GuiApp {
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("process_confirm_modal")).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading(format!("{}?", p.action.label()));
+            ui.heading(format!("{}?", p.args.label(p.action)));
             ui.add_space(SPACE_SM);
-            ui.label(p.action.effect());
+            ui.label(p.args.effect(p.action));
             ui.add_space(SPACE_SM);
             egui::ScrollArea::vertical()
                 .id_salt("process_confirm_targets")
@@ -8405,12 +8673,25 @@ impl GuiApp {
                         ui.label(format!("{name}  (PID {})", key.pid));
                     }
                 });
-            if let Some(n) = p.priority {
+            if let Some(n) = p.args.priority {
                 ui.label(format!("Nice value: {n:+}"));
+                if crate::confirm::nice_needs_privileges(n) {
+                    ui.label("A value below 0 needs administrator rights. The OS error is shown if it is refused.");
+                }
+            }
+            if let Some(list) = p
+                .args
+                .cpus
+                .as_deref()
+                .and_then(nexus_automation::affinity_cpu_list)
+            {
+                ui.label(format!("Allowed CPUs: {list}"));
             }
             ui.add_space(SPACE_SM);
-            ui.checkbox(&mut p.dont_ask, "Do not ask again for this action");
-            ui.add_space(SPACE_SM);
+            if crate::confirm::can_skip(p.action) {
+                ui.checkbox(&mut p.dont_ask, "Do not ask again for this action");
+                ui.add_space(SPACE_SM);
+            }
             ui.horizontal(|ui| {
                 let cancel_btn = ui.button("Cancel");
                 if p.focus_pending {
@@ -8420,7 +8701,7 @@ impl GuiApp {
                 if cancel_btn.clicked() {
                     cancel = true;
                 }
-                if ui.button(p.action.label()).clicked() {
+                if ui.button(p.args.label(p.action)).clicked() {
                     run = true;
                 }
             });
@@ -8429,12 +8710,12 @@ impl GuiApp {
             cancel = true;
         }
         if run {
-            if p.dont_ask {
+            if p.dont_ask && crate::confirm::can_skip(p.action) {
                 self.confirm_skips.set(p.action, true);
                 self.save_preferences();
             }
             let refused: Vec<String> = Vec::new();
-            self.execute_process_action(&p.targets, p.action, p.priority, &refused);
+            self.execute_process_action(&p.targets, p.action, &p.args, &refused);
         } else if !cancel {
             self.pending_confirm = Some(p);
         }
@@ -8445,9 +8726,50 @@ impl GuiApp {
 struct PendingConfirm {
     action: ProcAction,
     targets: Vec<(ProcessKey, String)>,
-    priority: Option<i32>,
+    args: ActionArgs,
     dont_ask: bool,
     focus_pending: bool,
+}
+
+/// Extra input for a process action: nice value, signal, or allowed CPUs.
+#[derive(Debug, Clone, Default)]
+struct ActionArgs {
+    priority: Option<i32>,
+    /// Signal number and short name, for `ProcAction::Signal`.
+    signal: Option<(i32, &'static str)>,
+    cpus: Option<Vec<usize>>,
+}
+
+impl ActionArgs {
+    fn label(&self, action: ProcAction) -> String {
+        match (action, self.signal) {
+            (ProcAction::Signal, Some((_, name))) => format!("Send SIG{name}"),
+            _ => action.label().to_string(),
+        }
+    }
+
+    fn effect(&self, action: ProcAction) -> String {
+        match (action, self.signal) {
+            (ProcAction::Signal, Some((n, name))) => {
+                format!(
+                    "Sends SIG{name} (signal {n}) to the process. What happens depends on the program."
+                )
+            }
+            _ => action.effect().to_string(),
+        }
+    }
+}
+
+/// Set Priority dialog: pick a nice value, then the confirm dialog follows.
+struct PriorityDialog {
+    targets: Vec<(ProcessKey, String)>,
+    nice: i32,
+}
+
+/// Set Affinity dialog (Linux): one checkbox per CPU, then the confirm dialog follows.
+struct AffinityDialog {
+    targets: Vec<(ProcessKey, String)>,
+    cpus: Vec<bool>,
 }
 
 /// Keeps a "name (value)" leader chip short so it never wraps inside a narrow card.
@@ -8470,18 +8792,24 @@ enum ProcessRowAction {
     ForceQuit,
     Suspend,
     Resume,
+    Priority,
+    Affinity,
+    /// Index into `nexus_automation::common_signals()`.
+    Signal(usize),
     Pin,
     CopyPid,
     CopyName,
 }
 
 impl ProcessRowAction {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Inspect,
         Self::Quit,
         Self::ForceQuit,
         Self::Suspend,
         Self::Resume,
+        Self::Priority,
+        Self::Affinity,
         Self::Pin,
         Self::CopyPid,
         Self::CopyName,
@@ -8494,6 +8822,9 @@ impl ProcessRowAction {
             Self::ForceQuit => "Force Quit",
             Self::Suspend => "Suspend",
             Self::Resume => "Resume",
+            Self::Priority => "Priority...",
+            Self::Affinity => "Affinity...",
+            Self::Signal(_) => "Send Signal",
             Self::Pin => "Pin",
             Self::CopyPid => "Copy PID",
             Self::CopyName => "Copy Name",
@@ -8507,6 +8838,9 @@ impl ProcessRowAction {
             Self::ForceQuit => "End the selected processes at once (asks first)",
             Self::Suspend => "Freeze the selected processes (asks first)",
             Self::Resume => "Continue the selected suspended processes (asks first)",
+            Self::Priority => "Set the nice value of the selected processes (asks first)",
+            Self::Affinity => "Choose which CPUs the selected processes may use (asks first)",
+            Self::Signal(_) => "Send a signal to the selected processes (asks first)",
             Self::Pin => "Pin process record to SQLite SnapshotDatabase",
             Self::CopyPid => "Copy the selected PIDs",
             Self::CopyName => "Copy the selected process names",
@@ -8514,18 +8848,62 @@ impl ProcessRowAction {
     }
 }
 
+impl ProcessRowAction {
+    /// Why this action is off on this platform, or `None` when it is available.
+    fn platform_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Affinity if !nexus_automation::affinity_supported() => {
+                Some(nexus_automation::affinity_unsupported_reason())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Draws the Send Signal submenu. Signals this platform cannot send are disabled with a reason.
+fn signal_menu(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRowAction> {
+    let mut out = None;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button("Send Signal", |ui| {
+            for (i, sig) in nexus_automation::common_signals().iter().enumerate() {
+                let text = format!("SIG{}  ({})", sig.name, sig.number);
+                let r = ui.add_enabled(sig.supported, egui::Button::new(text));
+                let r = if sig.supported {
+                    r.on_hover_text("Asks first")
+                } else {
+                    r.on_disabled_hover_text(
+                        "Windows cannot send this signal. Only Quit and Force Quit work there.",
+                    )
+                };
+                if r.clicked() {
+                    out = Some(ProcessRowAction::Signal(i));
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(ProcessRowAction::Signal(0).hint());
+    });
+    out
+}
+
 /// Draws the action set once; used by both the toolbar and the context menu.
 /// Returns the clicked action.
 fn process_action_buttons(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRowAction> {
     let mut out = None;
     for a in ProcessRowAction::ALL {
-        if ui
-            .add_enabled(enabled, egui::Button::new(a.label()))
-            .on_hover_text(a.hint())
-            .clicked()
-        {
+        let reason = a.platform_reason();
+        let r = ui.add_enabled(enabled && reason.is_none(), egui::Button::new(a.label()));
+        let r = match reason {
+            Some(why) => r.on_disabled_hover_text(why),
+            None => r.on_hover_text(a.hint()),
+        };
+        if r.clicked() {
             out = Some(a);
         }
+    }
+    if let Some(a) = signal_menu(ui, enabled) {
+        out = Some(a);
     }
     out
 }

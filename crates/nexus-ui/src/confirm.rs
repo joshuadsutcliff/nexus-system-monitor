@@ -12,6 +12,9 @@ pub enum ProcAction {
     Suspend,
     Resume,
     SetPriority,
+    /// Any other signal from the Send Signal menu. The signal comes with the request.
+    Signal,
+    SetAffinity,
 }
 
 impl ProcAction {
@@ -22,6 +25,8 @@ impl ProcAction {
             Self::Suspend => ProcessActionType::Suspend,
             Self::Resume => ProcessActionType::Resume,
             Self::SetPriority => ProcessActionType::SetPriority,
+            Self::Signal => ProcessActionType::Signal,
+            Self::SetAffinity => ProcessActionType::SetAffinity,
         }
     }
 
@@ -33,6 +38,8 @@ impl ProcAction {
             Self::Suspend => "Suspend",
             Self::Resume => "Resume",
             Self::SetPriority => "Set Priority",
+            Self::Signal => "Send Signal",
+            Self::SetAffinity => "Set Affinity",
         }
     }
 
@@ -44,6 +51,8 @@ impl ProcAction {
             Self::Suspend => "Freezes the process (SIGSTOP) until you resume it.",
             Self::Resume => "Continues a suspended process (SIGCONT).",
             Self::SetPriority => "Changes the scheduling priority (nice value).",
+            Self::Signal => "Sends the chosen signal to the process.",
+            Self::SetAffinity => "Limits which CPUs the process may run on.",
         }
     }
 }
@@ -67,6 +76,8 @@ impl ConfirmSkips {
             ProcAction::Suspend => self.suspend,
             ProcAction::Resume => self.resume,
             ProcAction::SetPriority => self.set_priority,
+            // Signal and affinity always ask: there is no skip flag for them.
+            ProcAction::Signal | ProcAction::SetAffinity => false,
         }
     }
 
@@ -77,6 +88,7 @@ impl ConfirmSkips {
             ProcAction::Suspend => self.suspend = value,
             ProcAction::Resume => self.resume = value,
             ProcAction::SetPriority => self.set_priority = value,
+            ProcAction::Signal | ProcAction::SetAffinity => {}
         }
     }
 
@@ -87,6 +99,29 @@ impl ConfirmSkips {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+/// True when the confirm dialog offers "Do not ask again" for this action.
+pub const fn can_skip(a: ProcAction) -> bool {
+    !matches!(a, ProcAction::Signal | ProcAction::SetAffinity)
+}
+
+/// Lowest and highest nice value the priority dialog accepts.
+pub const NICE_MIN: i32 = -20;
+pub const NICE_MAX: i32 = 19;
+
+/// Checks a nice value. Returns the value or a plain-language reason.
+pub fn validate_nice(n: i32) -> Result<i32, String> {
+    if (NICE_MIN..=NICE_MAX).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!("Nice value must be from {NICE_MIN} to {NICE_MAX}."))
+    }
+}
+
+/// True when setting this nice value usually needs administrator rights.
+pub const fn nice_needs_privileges(n: i32) -> bool {
+    n < 0
 }
 
 /// True when the action must show the confirm dialog. Each action has its own flag:
@@ -159,12 +194,14 @@ pub fn os_uid_of(_pid: u32) -> Option<u32> {
 mod tests {
     use super::*;
 
-    const ALL: [ProcAction; 5] = [
+    const ALL: [ProcAction; 7] = [
         ProcAction::Quit,
         ProcAction::ForceQuit,
         ProcAction::Suspend,
         ProcAction::Resume,
         ProcAction::SetPriority,
+        ProcAction::Signal,
+        ProcAction::SetAffinity,
     ];
 
     #[test]
@@ -208,6 +245,28 @@ mod tests {
         assert!(refusal(700, "x", 500, Some(0), None).is_none());
         assert!(refusal(700, "x", 500, None, Some(501)).is_none());
         assert!(refusal(700, "x", 500, Some(501), Some(501)).is_none());
+    }
+
+    #[test]
+    fn signal_and_affinity_can_never_be_skipped() {
+        let mut s = ConfirmSkips::default();
+        s.set(ProcAction::Signal, true);
+        s.set(ProcAction::SetAffinity, true);
+        assert!(needs_confirm(&s, ProcAction::Signal));
+        assert!(needs_confirm(&s, ProcAction::SetAffinity));
+        assert!(!can_skip(ProcAction::Signal) && !can_skip(ProcAction::SetAffinity));
+        assert!(can_skip(ProcAction::Quit));
+    }
+
+    #[test]
+    fn nice_range_is_minus_20_to_19() {
+        assert_eq!(validate_nice(-20), Ok(-20));
+        assert_eq!(validate_nice(19), Ok(19));
+        assert_eq!(validate_nice(0), Ok(0));
+        assert!(validate_nice(-21).is_err());
+        assert!(validate_nice(20).is_err());
+        assert!(nice_needs_privileges(-1));
+        assert!(!nice_needs_privileges(0));
     }
 
     #[test]

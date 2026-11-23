@@ -7,6 +7,7 @@ pub mod desktop_views;
 pub mod faces;
 pub mod ipc;
 pub mod prefs;
+pub mod process_keys;
 pub mod selection;
 pub mod shaders;
 pub mod table_header;
