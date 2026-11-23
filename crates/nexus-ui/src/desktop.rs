@@ -594,6 +594,12 @@ struct GuiApp {
 
     // Composable Dashboard Edit Mode & Tile Histories
     page_edit: PageEditSession,
+    /// Page store folder, derived from the resolved preferences path (Edit Page spec, PR 5).
+    pages_dir: PathBuf,
+    /// The Dashboard page. After the first start of this build it is the source of truth for
+    /// the Pro tiles; the legacy `page_engine` is kept only for the interim legacy editor.
+    dashboard_page: crate::pages::model::Page,
+    face_registry: crate::pages::registry::FaceRegistry,
     tile_histories: HashMap<CompactString, CompressedHistoryGraph>,
     sensor_histories: HashMap<CompactString, CompressedHistoryGraph>,
     add_tile_title: String,
@@ -1043,6 +1049,21 @@ impl GuiApp {
             editing_tile_id = page_edit.current.tiles.first().map(|t| t.id.clone());
         }
         let skip_save_prefs = screenshot_out.is_some() || harness.is_test_mode();
+
+        // Page store cutover (Edit Page spec, PR 5). Test and screenshot runs never write, so a
+        // harness run cannot freeze a real data folder's legacy layout into `pages/`.
+        let pages_dir = crate::pages::store::pages_dir_for(&prefs_path);
+        let face_registry = crate::pages::registry::FaceRegistry::builtin();
+        let page_startup = crate::pages::store::startup(
+            &pages_dir,
+            &app.page_engine,
+            &face_registry,
+            !skip_save_prefs,
+        );
+        for note in &page_startup.notes {
+            eprintln!("nexus: pages: {note}");
+        }
+        let dashboard_page = page_startup.page;
         let screensaver_active = harness.screensaver;
 
         let mut idle_throttle = IdleThrottleService::default();
@@ -1109,6 +1130,9 @@ impl GuiApp {
             perf_core_sparklines: Vec::new(),
             dashboard_mode,
             page_edit,
+            pages_dir,
+            dashboard_page,
+            face_registry,
             tile_histories: HashMap::new(),
             sensor_histories: HashMap::new(),
             add_tile_title: "Custom Sensor".to_string(),
@@ -1664,12 +1688,44 @@ impl GuiApp {
         }
     }
 
+    /// Interim bridge (PR 5 parts 1 and 2 only): the legacy "Edit Pro Tiles" session still edits
+    /// `PageEngine`, so a commit re-migrates it into the Dashboard page and saves the page file.
+    /// Delete this when the page editor (PR 5 parts 3 and 4) replaces the legacy editor.
+    fn bridge_legacy_commit_to_page(&mut self) {
+        if self.skip_save_prefs {
+            let (page, _notes) =
+                crate::pages::store::migrated_dashboard(&self.app.page_engine, &self.face_registry);
+            self.set_dashboard_page(page);
+            return;
+        }
+        match crate::pages::store::save_legacy_commit(
+            &self.pages_dir,
+            &self.app.page_engine,
+            &self.face_registry,
+        ) {
+            Ok(page) => self.set_dashboard_page(page),
+            Err(e) => {
+                eprintln!("nexus: pages: could not save the Dashboard page: {e}");
+                let (page, _notes) = crate::pages::store::migrated_dashboard(
+                    &self.app.page_engine,
+                    &self.face_registry,
+                );
+                self.set_dashboard_page(page);
+            }
+        }
+    }
+
+    fn set_dashboard_page(&mut self, page: crate::pages::model::Page) {
+        self.dashboard_page = page;
+    }
+
     /// Flip the Dashboard Edit toggle. Returns true when an edit session was committed
     /// (so the caller can persist the layout).
     fn toggle_dashboard_edit(&mut self) -> bool {
         if self.dashboard_mode == 2 || self.page_edit.active {
             if self.page_edit.active {
                 self.app.page_engine = self.page_edit.commit();
+                self.bridge_legacy_commit_to_page();
             }
             self.editing_tile_id = None;
             self.dashboard_mode = 1;
@@ -4633,6 +4689,7 @@ impl GuiApp {
                                     } else {
                                         if ui.button("Done & Save Layout").clicked() {
                                             self.app.page_engine = self.page_edit.commit();
+                                            self.bridge_legacy_commit_to_page();
                                             self.editing_tile_id = None;
                                             self.dashboard_mode = 1;
                                             dirty = true;

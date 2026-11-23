@@ -1,9 +1,10 @@
 //! Page model for the Edit Page design (page, rows, columns, sections, tiles).
 //!
-//! UI-free on purpose: nothing here touches egui, files or the registry.
+//! UI-free on purpose: nothing here touches egui. Only `store` touches files.
 
 pub mod editor_api;
 pub mod migrate;
 pub mod model;
 pub mod patterns;
 pub mod registry;
+pub mod store;
