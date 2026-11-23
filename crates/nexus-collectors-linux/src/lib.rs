@@ -1415,9 +1415,12 @@ pub fn parse_thermal_millidegrees(content: &str) -> Option<f64> {
 
 /// Reads the CPU package temperature from an hwmon root (normally `/sys/class/hwmon`).
 ///
-/// Preference order: AMD `k10temp` `Tctl` (then `Tdie`, then `temp1`), Intel `coretemp`
+/// Preference order: AMD `k10temp` `Tdie` (then `Tctl`, then `temp1`), Intel `coretemp`
 /// `Package id 0` (then any `Package id N`). Returns `None` when no such chip exists so callers can
-/// fall back to a generic maximum. Other chips (wifi, nvme, GPU) are never considered.
+/// fall back to a generic maximum. `Tdie` ranks above `Tctl` because the kernel docs
+/// (<https://docs.kernel.org/hwmon/k10temp.html>) state that on some AMD CPUs Tctl differs from
+/// Tdie: "Tdie is the real measured temperature, and Tctl is used for fan control", and the driver
+/// exports Tdie as `temp2_input` where supported (Zen1/Zen+ Tctl carries a 10 to 27 C offset). Other chips (wifi, nvme, GPU) are never considered.
 pub fn read_cpu_package_temp(hwmon_root: &std::path::Path) -> Option<f64> {
     let mut best: Option<(u8, f64)> = None;
     let mut consider = |rank: u8, celsius: f64| {
@@ -1458,8 +1461,8 @@ pub fn read_cpu_package_temp(hwmon_root: &std::path::Path) -> Option<f64> {
                 .map(|l| l.trim().to_string())
                 .unwrap_or_default();
             let rank = match (chip, label.as_str(), prefix) {
-                ("k10temp", "Tctl", _) => 0,
-                ("k10temp", "Tdie", _) => 1,
+                ("k10temp", "Tdie", _) => 0,
+                ("k10temp", "Tctl", _) => 1,
                 ("k10temp", "", "1") => 2,
                 ("coretemp", "Package id 0", _) => 0,
                 ("coretemp", l, _) if l.starts_with("Package id") => 1,
@@ -1786,7 +1789,22 @@ fn collect_linux_thermals(snap: &mut SystemSnapshot, sampled_at_ns: u64, src_the
     // The CPU value must come from the CPU package sensor; a wifi or nvme chip can be hotter than
     // the die and must not drive it. Fall back to the generic maximum only when no CPU chip exists.
     let cpu_temp = read_cpu_package_temp(std::path::Path::new("/sys/class/hwmon"));
-    if let Some(t) = cpu_temp {
+    // Skip the synthetic row when the same chip sensor (same value) is already listed.
+    let already_listed = |t: f64, sensors: &[ThermalSensorReading]| {
+        sensors.iter().any(|s| {
+            let n = s.name.as_str();
+            let chip_sensor = n == "Tdie"
+                || n == "Tctl"
+                || n.starts_with("Package id")
+                || n.starts_with("k10temp/")
+                || n.starts_with("coretemp/");
+            chip_sensor
+                && matches!(s.celsius.reading, MetricReading::Measured { value, .. } if (value - t).abs() < 1e-9)
+        })
+    };
+    if let Some(t) = cpu_temp
+        && !already_listed(t, &sensors)
+    {
         sensors.push(ThermalSensorReading {
             name: CompactString::const_new("CPU Package"),
             celsius: Metric::measured(t, prov),
@@ -2269,6 +2287,19 @@ mod tests {
             read_cpu_package_temp(std::path::Path::new("/nonexistent-nexus-hwmon")),
             None
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cpu_temp_prefers_tdie_over_tctl_when_both_present() {
+        let root = fake_root("tdie-tctl");
+        fake_hwmon(
+            &root,
+            0,
+            "k10temp",
+            &[("1", "Tctl", "72000"), ("2", "Tdie", "45000")],
+        );
+        assert_eq!(read_cpu_package_temp(&root), Some(45.0));
         let _ = std::fs::remove_dir_all(&root);
     }
 
