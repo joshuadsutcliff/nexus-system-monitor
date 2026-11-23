@@ -6538,12 +6538,19 @@ impl GuiApp {
             if let Some(k) = toggle_node {
                 self.app.process_table.toggle_tree_node(&k);
             }
+            let mut from_keys = false;
             if chosen_action.is_none() {
                 chosen_action = self.handle_process_keys(ui.ctx(), &row_order);
+                from_keys = chosen_action.is_some();
             }
             if let Some(action) = chosen_action {
                 let keys = self.app.process_table.selection.in_order(&row_order);
-                self.apply_process_row_action(action, &keys, &rows, ui.ctx());
+                let origin = if from_keys {
+                    crate::confirm::ActionOrigin::Keyboard
+                } else {
+                    crate::confirm::ActionOrigin::Pointer
+                };
+                self.apply_process_row_action(action, &keys, &rows, ui.ctx(), origin);
             }
         });
         cols_dirty
@@ -6583,12 +6590,19 @@ impl GuiApp {
                     ui.label(RichText::new("Select a process to see its details.").color(weak));
                     return;
                 };
-                self.proc_details.request(key, ui.ctx());
+                let is_live = self.snapshot.processes.iter().any(|q| q.key == key);
+                if is_live {
+                    self.proc_details.request(key, ui.ctx());
+                }
                 let det = self.proc_details.get(&key).cloned();
                 let spark = self.platform_cache.process_sparklines.get(&key).cloned();
-                let pending = det.is_none();
+                let pending = det.is_none() && is_live;
                 let det = det.unwrap_or_default();
-                let na = if pending {
+                let na = if det.ended {
+                    "Process ended"
+                } else if !is_live {
+                    "Exited"
+                } else if pending {
                     "Loading..."
                 } else {
                     "Not available"
@@ -6750,14 +6764,24 @@ impl GuiApp {
             } else {
                 ProcAction::Quit
             };
-            self.request_process_action(targets, action, None);
+            self.request_process_action_origin(
+                targets,
+                action,
+                ActionArgs::default(),
+                crate::confirm::ActionOrigin::SendSignal,
+            );
             return;
         }
         let args = ActionArgs {
             signal: Some((sig.number, sig.name)),
             ..ActionArgs::default()
         };
-        self.request_process_action_with(targets, ProcAction::Signal, args);
+        self.request_process_action_origin(
+            targets,
+            ProcAction::Signal,
+            args,
+            crate::confirm::ActionOrigin::SendSignal,
+        );
     }
 
     /// Draws the Set Priority and Set Affinity dialogs. OK hands over to the confirm dialog.
@@ -6811,6 +6835,18 @@ impl GuiApp {
             }
         }
         if let Some(mut d) = self.affinity_dialog.take() {
+            if let Some(slot) = &d.loading {
+                let done = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(current) = done {
+                    if let Some(c) = current {
+                        for (i, on) in d.cpus.iter_mut().enumerate() {
+                            *on = c.contains(&i);
+                        }
+                    }
+                    d.loading = None;
+                }
+            }
+            let reading = d.loading.is_some();
             let mut ok = false;
             let mut cancel = false;
             let modal =
@@ -6823,6 +6859,9 @@ impl GuiApp {
                         t => format!("{} processes", t.len()),
                     });
                     ui.add_space(SPACE_SM);
+                    if reading {
+                        ui.label("Reading\u{2026}");
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("All").clicked() {
                             d.cpus.iter_mut().for_each(|c| *c = true);
@@ -6851,7 +6890,10 @@ impl GuiApp {
                             cancel = true;
                         }
                         if ui
-                            .add_enabled(!picked.is_empty(), egui::Button::new("Continue"))
+                            .add_enabled(
+                                !picked.is_empty() && !reading,
+                                egui::Button::new("Continue"),
+                            )
                             .clicked()
                         {
                             ok = true;
@@ -6887,6 +6929,7 @@ impl GuiApp {
         keys: &[ProcessKey],
         rows: &[crate::views::ProcessTableRowView],
         ctx: &egui::Context,
+        origin: crate::confirm::ActionOrigin,
     ) {
         match action {
             ProcessRowAction::Inspect => {
@@ -6908,7 +6951,8 @@ impl GuiApp {
                     _ => ProcAction::Resume,
                 };
                 let targets = Self::targets_for(keys, rows);
-                self.request_process_action(targets, proc_action, None);
+                let args = ActionArgs::default();
+                self.request_process_action_origin(targets, proc_action, args, origin);
             }
             ProcessRowAction::Priority
             | ProcessRowAction::Affinity
@@ -6920,13 +6964,22 @@ impl GuiApp {
                     }
                     ProcessRowAction::Affinity => {
                         let total = std::thread::available_parallelism().map_or(1, usize::from);
-                        let current = targets
-                            .first()
-                            .and_then(|(k, _)| nexus_automation::read_affinity(k.pid));
-                        let cpus = (0..total)
-                            .map(|i| current.as_ref().is_none_or(|c| c.contains(&i)))
-                            .collect();
-                        self.affinity_dialog = Some(AffinityDialog { targets, cpus });
+                        let slot: AffinitySlot = Arc::new(Mutex::new(None));
+                        if let Some((k, _)) = targets.first() {
+                            let pid = k.pid;
+                            let slot = Arc::clone(&slot);
+                            let ctx = ctx.clone();
+                            std::thread::spawn(move || {
+                                let cur = nexus_automation::read_affinity(pid);
+                                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cur);
+                                ctx.request_repaint();
+                            });
+                        }
+                        self.affinity_dialog = Some(AffinityDialog {
+                            targets,
+                            cpus: vec![true; total],
+                            loading: Some(slot),
+                        });
                     }
                     ProcessRowAction::Signal(i) => self.request_signal(targets, i),
                     _ => {}
@@ -8793,6 +8846,22 @@ impl GuiApp {
         action: ProcAction,
         args: ActionArgs,
     ) {
+        self.request_process_action_origin(
+            targets,
+            action,
+            args,
+            crate::confirm::ActionOrigin::Pointer,
+        );
+    }
+
+    /// The core entry point. `origin` decides whether skip flags may bypass the dialog.
+    fn request_process_action_origin(
+        &mut self,
+        targets: Vec<(ProcessKey, String)>,
+        action: ProcAction,
+        args: ActionArgs,
+        origin: crate::confirm::ActionOrigin,
+    ) {
         let self_pid = std::process::id();
         let my_uid = crate::confirm::os_uid_of(self_pid);
         let mut allowed = Vec::new();
@@ -8810,7 +8879,7 @@ impl GuiApp {
             }
             return;
         }
-        if crate::confirm::needs_confirm(&self.confirm_skips, action) {
+        if crate::confirm::must_confirm(&self.confirm_skips, action, origin) {
             if !refused.is_empty() {
                 self.action_status = refused.join(" ");
             }
@@ -8994,7 +9063,12 @@ struct PriorityDialog {
 struct AffinityDialog {
     targets: Vec<(ProcessKey, String)>,
     cpus: Vec<bool>,
+    /// Filled by the worker thread that runs `taskset`. `None` once applied.
+    loading: Option<AffinitySlot>,
 }
+
+/// Result of the background affinity read: `Some(Some(list))`, `Some(None)` when unknown.
+type AffinitySlot = Arc<Mutex<Option<Option<Vec<usize>>>>>;
 
 /// Keeps a "name (value)" leader chip short so it never wraps inside a narrow card.
 fn shorten_leader(text: &str) -> String {

@@ -130,6 +130,26 @@ pub const fn needs_confirm(skips: &ConfirmSkips, a: ProcAction) -> bool {
     !skips.skips(a)
 }
 
+/// Where a process action request came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionOrigin {
+    /// A toolbar button, a context-menu pick, or a dialog OK.
+    Pointer,
+    /// A key press (Delete, Backspace). A stray key must never end a process.
+    Keyboard,
+    /// The Send Signal menu. It always asks, on every platform.
+    SendSignal,
+}
+
+/// True when the confirm dialog must show for this request. Keyboard and Send Signal
+/// requests ignore every "Do not ask again" flag; pointer requests honor them.
+pub const fn must_confirm(skips: &ConfirmSkips, a: ProcAction, origin: ActionOrigin) -> bool {
+    match origin {
+        ActionOrigin::Keyboard | ActionOrigin::SendSignal => true,
+        ActionOrigin::Pointer => needs_confirm(skips, a),
+    }
+}
+
 /// Returns the refusal message for a target, or `None` when the action may go ahead.
 /// `owner_uid` and `my_uid` are `None` when unknown; an unknown owner is not refused
 /// (the OS error is shown if the action then fails).
@@ -203,6 +223,31 @@ mod tests {
         ProcAction::Signal,
         ProcAction::SetAffinity,
     ];
+
+    #[test]
+    fn keyboard_and_send_signal_ignore_skip_flags() {
+        let all_skipped = ConfirmSkips {
+            quit: true,
+            force_quit: true,
+            suspend: true,
+            resume: true,
+            set_priority: true,
+        };
+        for a in ALL {
+            assert!(must_confirm(&all_skipped, a, ActionOrigin::Keyboard));
+            assert!(must_confirm(&all_skipped, a, ActionOrigin::SendSignal));
+        }
+        assert!(!must_confirm(
+            &all_skipped,
+            ProcAction::Quit,
+            ActionOrigin::Pointer
+        ));
+        assert!(must_confirm(
+            &ConfirmSkips::default(),
+            ProcAction::Quit,
+            ActionOrigin::Pointer
+        ));
+    }
 
     #[test]
     fn every_action_asks_by_default() {
