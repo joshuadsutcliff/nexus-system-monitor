@@ -1508,12 +1508,6 @@ pub fn default_process_columns() -> Vec<TableColumnConfig> {
             is_percentage: false,
             style: ColumnDisplayStyle::Hidden,
         },
-        TableColumnConfig {
-            id: CompactString::const_new("actions"),
-            label: CompactString::const_new("Actions"),
-            is_percentage: false,
-            style: ColumnDisplayStyle::TextOnly,
-        },
     ]
 }
 
