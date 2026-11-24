@@ -524,6 +524,10 @@ struct LaunchHarnessOptions {
     test_edit_drawer: bool,
     test_configure_columns: bool,
     test_column_catalog: bool,
+    /// `--test-add-page <template>`: adds a page from the template in memory and opens it.
+    test_add_page: Option<String>,
+    /// `--test-confirm-switch`: dirty edit, then open the Dashboard page (ConfirmLeave check).
+    test_confirm_switch: bool,
 }
 
 impl LaunchHarnessOptions {
@@ -535,6 +539,8 @@ impl LaunchHarnessOptions {
             || self.test_edit_drawer
             || self.test_configure_columns
             || self.test_column_catalog
+            || self.test_add_page.is_some()
+            || self.test_confirm_switch
     }
 }
 
@@ -550,6 +556,33 @@ enum EditIntent {
     PaletteAction(u8),
     /// Quit the app (window close, tray or IPC quit, updater relaunch).
     Quit,
+    /// Open another page (sidebar PAGES section).
+    OpenPage(crate::pages::model::PageId),
+    /// Add a page from a template; the new page opens in Editing.
+    AddPage(crate::pages::model::TemplateId),
+}
+
+/// A page action dialog (Edit Page spec, "Pages and templates").
+#[derive(Debug, Clone, PartialEq)]
+enum PageDialog {
+    AddPage,
+    Rename {
+        id: crate::pages::model::PageId,
+        text: String,
+    },
+    ConfirmReset(crate::pages::model::PageId),
+    ConfirmDelete(crate::pages::model::PageId),
+}
+
+/// Work a page dialog button schedules; it runs after the modal closes.
+type PageDialogRun = Box<dyn FnOnce(&mut GuiApp)>;
+
+/// A page action picked in a menu; applied after the menu closes.
+#[derive(Debug, Clone, PartialEq)]
+enum PageMenuAction {
+    Dialog(PageDialog),
+    Move(crate::pages::model::PageId, isize),
+    SetHidden(crate::pages::model::PageId, bool),
 }
 
 /// What the edit drawer shows (one drawer pattern for the page and for tiles).
@@ -614,6 +647,60 @@ fn release_payload<T: std::any::Any + Send + Sync>(resp: &egui::Response) -> Opt
     }
 }
 
+/// A sidebar section caption (OVERVIEW, PAGES, ...).
+fn sidebar_section_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .font(FontId::proportional(TEXT_CAPTION))
+            .strong()
+            .color(ui.visuals().weak_text_color()),
+    );
+    ui.add_space(SPACE_XS);
+}
+
+/// One sidebar row: accent fill and stroke when selected. Returns the click response.
+fn sidebar_nav_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    selected: bool,
+    accent: Color32,
+) -> egui::Response {
+    let row_fill = if selected {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let row_stroke = if selected {
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
+        )
+    } else {
+        Stroke::NONE
+    };
+    let text = if selected {
+        RichText::new(title)
+            .font(FontId::proportional(TEXT_BODY))
+            .strong()
+            .color(accent)
+    } else {
+        RichText::new(title)
+            .font(FontId::proportional(TEXT_BODY))
+            .color(ui.visuals().text_color())
+    };
+    egui::Frame::new()
+        .fill(row_fill)
+        .stroke(row_stroke)
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(egui::Label::new(text).selectable(false));
+        })
+        .response
+        .interact(egui::Sense::click())
+}
+
 struct GuiApp {
     window: Option<Arc<Window>>,
     window_visible: bool,
@@ -675,12 +762,16 @@ struct GuiApp {
     selected_row: Option<crate::pages::model::NodeId>,
     /// Set when a Quit intent completes after a Save or Discard prompt.
     pending_quit: bool,
-    /// Page store folder, derived from the resolved preferences path (Edit Page spec, PR 5).
-    pages_dir: PathBuf,
-    /// The saved Dashboard page, the source of truth for the Pro tiles. Edits stage in
-    /// `page_editor` and reach this field and `pages/dashboard.json` only through Save. The
-    /// legacy `page_engine` is frozen and still written to preferences for downgrade safety.
-    dashboard_page: crate::pages::model::Page,
+    /// Every listed page and `index.json` (PR 7). Edits stage in `page_editor` and reach the
+    /// library and `pages/<id>.json` only through Save. The legacy `page_engine` is frozen
+    /// and still written to preferences for downgrade safety.
+    page_library: crate::pages::library::PageLibrary,
+    /// The page the Dashboard view (`Destination::Summary`) shows, and the one an open edit
+    /// session belongs to.
+    active_page: crate::pages::model::PageId,
+    page_dialog: Option<PageDialog>,
+    /// Error from the last page action (add, rename, move, hide, reset, delete).
+    page_action_error: Option<String>,
     face_registry: crate::pages::registry::FaceRegistry,
     /// Render view-model of the staged page while editing, else of `dashboard_page`. Rebuilt
     /// on page change and on discovery change
@@ -693,8 +784,6 @@ struct GuiApp {
     /// Discovered sensors, kinds and lowercased search keys for the tile drawer picker. Built
     /// once per discovery change or tile, never per frame.
     picker_cache: Option<Arc<PickerCache>>,
-    /// Set when the Dashboard file came from a newer Nexus: Save is blocked, with this message.
-    page_save_blocked: Option<String>,
     /// Shown after a Save that wrote the page but not the index.
     page_save_warning: Option<String>,
     picker_pattern: String,
@@ -1146,8 +1235,16 @@ impl GuiApp {
         for note in &page_startup.notes {
             eprintln!("nexus: pages: {note}");
         }
-        let page_save_blocked = page_startup.save_blocked;
-        let dashboard_page = page_startup.page;
+        let (page_library, library_notes) = crate::pages::library::PageLibrary::open(
+            &pages_dir,
+            !skip_save_prefs,
+            &page_startup,
+            &face_registry,
+        );
+        for note in &library_notes {
+            eprintln!("nexus: pages: {note}");
+        }
+        let active_page = page_library.start_page();
         let screensaver_active = harness.screensaver;
 
         let mut idle_throttle = IdleThrottleService::default();
@@ -1215,8 +1312,10 @@ impl GuiApp {
             page_drawer: None,
             selected_row: None,
             pending_quit: false,
-            pages_dir,
-            dashboard_page,
+            page_library,
+            active_page,
+            page_dialog: None,
+            page_action_error: None,
             face_registry,
             page_view: Arc::default(),
             page_view_sig: None,
@@ -1224,7 +1323,6 @@ impl GuiApp {
             sensor_histories: HashMap::new(),
             picker_search: String::new(),
             picker_cache: None,
-            page_save_blocked,
             page_save_warning: None,
             picker_pattern: String::new(),
             picker_bind_target: crate::pages::model::BindingRole::Primary,
@@ -1322,11 +1420,30 @@ impl GuiApp {
             auto_exit_ms,
             skip_save_prefs,
         };
-        if harness.test_edit_drawer {
-            // Harness: open the page editor with the tile drawer on the first tile.
-            app_obj.begin_page_edit();
-            app_obj.page_drawer =
-                crate::pages::edit::first_tile_id(&app_obj.dashboard_page).map(PageDrawer::Tile);
+        if let Some(t) = harness.test_add_page.as_deref() {
+            // Harness: add a page from the template (in memory, harness runs never write)
+            // and open it in Viewing.
+            let tid = crate::pages::model::TemplateId(t.to_string());
+            match app_obj.page_library.add_page(&tid, &app_obj.face_registry) {
+                Ok(id) => app_obj.open_page(id),
+                Err(e) => eprintln!("nexus: pages: --test-add-page {t}: {e}"),
+            }
+            if harness.test_edit_drawer {
+                // Harness: open the page editor with the tile drawer on the first tile.
+                app_obj.begin_page_edit();
+                app_obj.page_drawer =
+                    crate::pages::edit::first_tile_id(app_obj.active_saved_page())
+                        .map(PageDrawer::Tile);
+            }
+            if harness.test_confirm_switch {
+                // Harness: a dirty edit (one Add Row) on the shown page, then a sidebar click on the
+                // Dashboard. The ConfirmLeave prompt must open and the edited page stay shown.
+                app_obj.begin_page_edit();
+                app_obj.page_edit_mutate(|p| crate::pages::edit::add_row(p, None));
+                app_obj.request_open_page(crate::pages::model::PageId(
+                    crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
+                ));
+            }
         }
         app_obj.refresh_page_view(true);
         app_obj.record_all_histories_from_snapshot(&Arc::clone(&app_obj.snapshot), true);
@@ -1785,7 +1902,8 @@ impl GuiApp {
     /// Viewing to Editing: stages a copy of the saved Dashboard page.
     fn begin_page_edit(&mut self) {
         self.page_save_warning = None;
-        self.page_editor.begin(&self.dashboard_page);
+        self.page_editor
+            .begin(self.page_library.page_or_dashboard(&self.active_page));
         self.page_drawer = None;
         self.selected_row = None;
         self.refresh_page_view(true);
@@ -1839,40 +1957,154 @@ impl GuiApp {
             EditIntent::OpenView(v) => self.active_view = v,
             EditIntent::PaletteAction(code) => self.run_palette_action(code),
             EditIntent::Quit => self.pending_quit = true,
+            EditIntent::OpenPage(id) => self.open_page(id),
+            EditIntent::AddPage(t) => self.run_add_page(&t),
+        }
+    }
+
+    /// The saved copy of the page the Dashboard view shows.
+    fn active_saved_page(&self) -> &crate::pages::model::Page {
+        self.page_library.page_or_dashboard(&self.active_page)
+    }
+
+    fn active_page_is_dashboard(&self) -> bool {
+        self.active_page.as_str() == crate::pages::store::DASHBOARD_PAGE_ID
+    }
+
+    /// Shows page `id`. Callers make sure no edit session is open (they go through
+    /// `request_open_page`, which uses ConfirmLeave). Resolves the page once here, never per
+    /// frame.
+    fn open_page(&mut self, id: crate::pages::model::PageId) {
+        let id = if self.page_library.contains(&id) {
+            id
+        } else {
+            self.page_library.start_page()
+        };
+        self.active_view = GuiView::Dest(Destination::Summary);
+        if self.active_page != id {
+            self.active_page = id;
+            self.page_drawer = None;
+            self.selected_row = None;
+            self.picker_cache = None;
+            self.refresh_page_view(true);
+        }
+    }
+
+    /// Sidebar click on a page. While a page is in Editing this goes through ConfirmLeave.
+    fn request_open_page(&mut self, id: crate::pages::model::PageId) {
+        if self.active_view == GuiView::Dest(Destination::Summary) && self.active_page == id {
+            return;
+        }
+        if self.page_editor.is_editing() {
+            self.leave_page_edit(EditIntent::OpenPage(id));
+        } else {
+            self.open_page(id);
+        }
+    }
+
+    /// Add Page (from the dialog). While a page is in Editing this goes through ConfirmLeave.
+    fn request_add_page(&mut self, template: crate::pages::model::TemplateId) {
+        if self.page_editor.is_editing() {
+            self.leave_page_edit(EditIntent::AddPage(template));
+        } else {
+            self.run_add_page(&template);
+        }
+    }
+
+    fn run_add_page(&mut self, template: &crate::pages::model::TemplateId) {
+        match self.page_library.add_page(template, &self.face_registry) {
+            Ok(id) => {
+                self.page_action_error = None;
+                self.open_page(id);
+                self.begin_page_edit();
+            }
+            Err(e) => self.report_page_action_error(e),
+        }
+    }
+
+    fn report_page_action_error(&mut self, e: crate::pages::library::PageOpError) {
+        eprintln!("nexus: pages: {e}");
+        self.page_action_error = Some(e.to_string());
+    }
+
+    /// True when `id` is the page with an open edit session. Rename, Hide, Reset and Delete
+    /// are disabled for it (spec, "Edit mode state machine").
+    fn page_is_being_edited(&self, id: &crate::pages::model::PageId) -> bool {
+        self.page_editor.is_editing() && *id == self.active_page
+    }
+
+    /// After an action that may hide or delete the shown page: show the start page instead.
+    fn ensure_active_page_visible(&mut self) {
+        let visible = self
+            .page_library
+            .entries()
+            .iter()
+            .any(|e| e.id == self.active_page && !e.hidden);
+        if !visible && !self.page_is_being_edited(&self.active_page.clone()) {
+            let start = self.page_library.start_page();
+            if self.active_view == GuiView::Dest(Destination::Summary) {
+                self.open_page(start);
+            } else {
+                self.active_page = start;
+                self.refresh_page_view(true);
+            }
+        }
+    }
+
+    fn apply_page_menu_action(&mut self, action: PageMenuAction) {
+        match action {
+            PageMenuAction::Dialog(d) => {
+                self.page_action_error = None;
+                self.page_dialog = Some(d);
+            }
+            PageMenuAction::Move(id, delta) => match self.page_library.move_page(&id, delta) {
+                Ok(_) => self.page_action_error = None,
+                Err(e) => self.report_page_action_error(e),
+            },
+            PageMenuAction::SetHidden(id, hidden) => {
+                if hidden && self.page_is_being_edited(&id) {
+                    return;
+                }
+                match self.page_library.set_hidden(&id, hidden) {
+                    Ok(()) => {
+                        self.page_action_error = None;
+                        self.ensure_active_page_visible();
+                    }
+                    Err(e) => self.report_page_action_error(e),
+                }
+            }
         }
     }
 
     /// Save: the only path that writes `pages/dashboard.json`. Harness runs keep the saved page
     /// in memory only. A failed write stays in Editing (dirty) with the error banner.
     fn save_page_edit(&mut self) {
-        if let Some(msg) = self.page_save_blocked.clone() {
-            self.page_editor.error = Some(msg);
+        if let Some(msg) = self.page_library.save_blocked(&self.active_page) {
+            self.page_editor.error = Some(msg.to_string());
             return;
         }
-        let write = !self.skip_save_prefs;
-        let dir = self.pages_dir.clone();
+        // The library writes `pages/<id>.json` (memory only in harness runs, where it was
+        // opened with writes off) and keeps the index whole.
+        let library = &mut self.page_library;
         let registry = &self.face_registry;
         let mut warning: Option<String> = None;
-        let outcome = self.page_editor.save(|page| {
-            if !write {
-                return Ok(());
-            }
-            crate::pages::store::save_edited_page(&dir, page, registry).map(|w| warning = w)
-        });
+        let outcome = self
+            .page_editor
+            .save(|page| library.save_page(page, registry).map(|w| warning = w));
         match outcome {
             crate::pages::edit::SaveOutcome::Saved { page, intent } => {
                 if let Some(w) = &warning {
                     eprintln!("nexus: pages: {w}");
                 }
                 self.page_save_warning = warning;
-                self.dashboard_page = page;
+                debug_assert_eq!(page.id, self.active_page);
                 self.after_page_edit_closed();
                 if let Some(intent) = intent {
                     self.run_edit_intent(intent);
                 }
             }
             crate::pages::edit::SaveOutcome::Failed { error } => {
-                eprintln!("nexus: pages: could not save the Dashboard page: {error}");
+                eprintln!("nexus: pages: could not save the page: {error}");
             }
             crate::pages::edit::SaveOutcome::NotEditing => {}
         }
@@ -1956,10 +2188,10 @@ impl GuiApp {
             label: &label,
         };
         // While editing, the staged page draws (by reference, no clone).
-        let page = self
-            .page_editor
-            .session()
-            .map_or(&self.dashboard_page, |s| s.current());
+        let page = self.page_editor.session().map_or(
+            self.page_library.page_or_dashboard(&self.active_page),
+            |s| s.current(),
+        );
         let mut view = resolve_page(page, &disc);
         for row in &mut view.rows {
             let ResolvedRow::Tiles(cols) = row else {
@@ -2715,6 +2947,8 @@ impl GuiApp {
         } else {
             win_bg
         };
+        let mut page_click: Option<crate::pages::model::PageId> = None;
+        let mut sidebar_action: Option<PageMenuAction> = None;
         egui::Panel::left("nexus_sidebar")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
@@ -2729,68 +2963,60 @@ impl GuiApp {
                     .id_salt("nav_scroll")
                     .max_height(nav_height)
                     .show(ui, |ui| {
+                        // PAGES section (PR 7): shown once the user has a page other than the
+                        // Dashboard, or the Dashboard is hidden. With the Dashboard alone the
+                        // sidebar is unchanged.
+                        let entries = self.page_library.entries();
+                        let visible: Vec<_> = entries.iter().filter(|e| !e.hidden).collect();
+                        let show_pages = !(visible.len() == 1 && visible[0].is_dashboard());
+                        let dashboard_id = crate::pages::model::PageId(
+                            crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
+                        );
+                        if show_pages {
+                            sidebar_section_title(ui, "PAGES");
+                            for entry in &visible {
+                                let selected = self.active_view
+                                    == GuiView::Dest(Destination::Summary)
+                                    && self.active_page == entry.id;
+                                let resp = sidebar_nav_row(ui, &entry.title, selected, accent);
+                                if resp.clicked() {
+                                    page_click = Some(entry.id.clone());
+                                }
+                                resp.context_menu(|ui| {
+                                    if let Some(a) = self.page_actions_menu(ui, &entry.id, true) {
+                                        sidebar_action = Some(a);
+                                    }
+                                });
+                            }
+                            ui.add_space(SPACE_SM);
+                        }
                         for (sec_idx, (section_title, views)) in
                             GuiView::SIDEBAR_SECTIONS.iter().enumerate()
                         {
                             if sec_idx > 0 {
                                 ui.add_space(SPACE_SM);
                             }
-                            ui.label(
-                                RichText::new(*section_title)
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .strong()
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                            ui.add_space(SPACE_XS);
+                            sidebar_section_title(ui, section_title);
                             for &nav in *views {
+                                let is_page_host = nav == GuiView::Dest(Destination::Summary);
+                                if is_page_host && show_pages {
+                                    continue;
+                                }
                                 let selected = self.active_view == nav;
-                                let row_fill = if selected {
-                                    Color32::from_rgba_unmultiplied(
-                                        accent.r(),
-                                        accent.g(),
-                                        accent.b(),
-                                        44,
-                                    )
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                let row_stroke = if selected {
-                                    Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(
-                                            accent.r(),
-                                            accent.g(),
-                                            accent.b(),
-                                            110,
-                                        ),
-                                    )
-                                } else {
-                                    Stroke::NONE
-                                };
-                                let text = if selected {
-                                    RichText::new(nav.title())
-                                        .font(FontId::proportional(TEXT_BODY))
-                                        .strong()
-                                        .color(accent)
-                                } else {
-                                    RichText::new(nav.title())
-                                        .font(FontId::proportional(TEXT_BODY))
-                                        .color(ui.visuals().text_color())
-                                };
-                                let resp = egui::Frame::new()
-                                    .fill(row_fill)
-                                    .stroke(row_stroke)
-                                    .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(egui::Margin::symmetric(
-                                        SPACE_SM as i8,
-                                        SPACE_XS as i8,
-                                    ))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.add(egui::Label::new(text).selectable(false));
-                                    })
-                                    .response
-                                    .interact(egui::Sense::click());
+                                let resp = sidebar_nav_row(ui, nav.title(), selected, accent);
+                                if is_page_host {
+                                    resp.context_menu(|ui| {
+                                        if let Some(a) =
+                                            self.page_actions_menu(ui, &dashboard_id, true)
+                                        {
+                                            sidebar_action = Some(a);
+                                        }
+                                    });
+                                    if resp.clicked() {
+                                        page_click = Some(dashboard_id.clone());
+                                    }
+                                    continue;
+                                }
                                 if resp.clicked() {
                                     self.active_view = nav;
                                     self.platform_cache.ensure_loaded_sync_for_view(nav);
@@ -2799,6 +3025,16 @@ impl GuiApp {
                         }
                     });
             });
+        if let Some(id) = page_click {
+            self.request_open_page(id);
+            if self.active_view == GuiView::Dest(Destination::Summary) {
+                self.platform_cache
+                    .ensure_loaded_sync_for_view(GuiView::Dest(Destination::Summary));
+            }
+        }
+        if let Some(action) = sidebar_action {
+            self.apply_page_menu_action(action);
+        }
 
         // Right Inspector Drawer
         if self.app.process_table.inspector_open
@@ -3118,6 +3354,7 @@ impl GuiApp {
             && !self.page_editor.is_confirming()
             && esc_was_free
             && !self.command_palette_open
+            && self.page_dialog.is_none()
             && self.active_view == GuiView::Dest(Destination::Summary)
             && !ui.ctx().egui_wants_keyboard_input()
             && !ui.ctx().any_popup_open()
@@ -3157,6 +3394,9 @@ impl GuiApp {
             self.leave_page_edit(EditIntent::OpenView(target));
         }
         self.draw_page_confirm_leave(&update_ctx);
+        if !self.page_editor.is_confirming() {
+            self.draw_page_dialog(&update_ctx);
+        }
 
         // Close the open edit gesture once its pointer is up and its widget lost focus.
         if let Some(session) = self.page_editor.session_mut()
@@ -3688,9 +3928,17 @@ impl GuiApp {
                                     .selectable_label(false, RichText::new(label).color(accent))
                                     .clicked()
                             {
-                                self.active_view = nav;
-                                self.platform_cache.ensure_loaded_sync_for_view(nav);
                                 self.command_palette_open = false;
+                                if nav == GuiView::Dest(Destination::Summary) {
+                                    // "Go to: Dashboard" opens the Dashboard page, through
+                                    // ConfirmLeave when another page is in Edit.
+                                    self.request_open_page(crate::pages::model::PageId(
+                                        crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
+                                    ));
+                                } else {
+                                    self.active_view = nav;
+                                }
+                                self.platform_cache.ensure_loaded_sync_for_view(nav);
                             }
                         }
                         let sleep_lbl = match HostPlatform::current() {
@@ -4342,18 +4590,34 @@ impl GuiApp {
         }
 
         // View Header + Right-Aligned Mode Switcher Pill Bar
+        let is_dashboard = self.active_page_is_dashboard();
+        let page_title = self
+            .page_library
+            .entries()
+            .into_iter()
+            .find(|e| e.id == self.active_page)
+            .map_or_else(|| "Dashboard".to_string(), |e| e.title);
+        let mut menu_action: Option<PageMenuAction> = None;
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
-                let dash_sub = if cfg!(target_os = "macos") {
+                let dash_sub = if !is_dashboard {
+                    "Your page. Use Edit to add rows and tiles."
+                } else if cfg!(target_os = "macos") {
                     "Real-time overview of your Mac's health, processor load, memory pressure, and active applications."
                 } else if cfg!(target_os = "linux") {
                     "Real-time overview of your Linux host's health, processor load, memory pressure, and active processes."
                 } else {
                     "Real-time overview of your Windows system's health, processor load, memory pressure, and active processes."
                 };
-                hig_view_header(ui, "Dashboard", dash_sub, accent);
+                hig_view_header(ui, &page_title, dash_sub, accent);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                ui.menu_button("...", |ui| {
+                    let id = self.active_page.clone();
+                    menu_action = self.page_actions_menu(ui, &id, true);
+                })
+                .response
+                .on_hover_text("Page actions");
                 let editing = self.page_editor.is_editing();
                 if ui
                     .selectable_label(editing, "Edit")
@@ -4364,6 +4628,17 @@ impl GuiApp {
                 }
             });
         });
+        if let Some(action) = menu_action {
+            self.apply_page_menu_action(action);
+        }
+        if let Some(err) = self.page_action_error.clone() {
+            ui.horizontal(|ui| {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+                if ui.small_button("Dismiss").clicked() {
+                    self.page_action_error = None;
+                }
+            });
+        }
         if self.page_editor.is_editing() {
             self.draw_page_edit_toolbar(ui, accent);
         }
@@ -5454,7 +5729,10 @@ impl GuiApp {
                         .strong(),
                     );
                     save = ui
-                        .add_enabled(self.page_save_blocked.is_none(), egui::Button::new("Save"))
+                        .add_enabled(
+                            self.page_library.save_blocked(&self.active_page).is_none(),
+                            egui::Button::new("Save"),
+                        )
                         .on_hover_text("Save the page and leave Edit")
                         .clicked();
                     discard = ui
@@ -5502,8 +5780,8 @@ impl GuiApp {
                         }
                     });
                 });
-                if let Some(msg) = &self.page_save_blocked {
-                    ui.colored_label(ui.visuals().error_fg_color, msg.as_str());
+                if let Some(msg) = self.page_library.save_blocked(&self.active_page) {
+                    ui.colored_label(ui.visuals().error_fg_color, msg);
                 }
                 if let Some(err) = &self.page_editor.error {
                     ui.colored_label(
@@ -5574,6 +5852,250 @@ impl GuiApp {
             }
         }
         self.drop_stale_page_selection();
+    }
+
+    /// The page actions for `id`, shared by the top-bar menu and the sidebar context menu.
+    /// Returns the picked action; the caller applies it after the menu closes. Rename, Hide,
+    /// Reset and Delete are disabled for the page in Editing (spec, "Edit mode state machine").
+    fn page_actions_menu(
+        &self,
+        ui: &mut egui::Ui,
+        id: &crate::pages::model::PageId,
+        with_hidden_list: bool,
+    ) -> Option<PageMenuAction> {
+        let entries = self.page_library.entries();
+        let entry = entries.iter().find(|e| e.id == *id)?;
+        let pos = entries.iter().position(|e| e.id == *id).unwrap_or(0);
+        let editing_this = self.page_is_being_edited(id);
+        let blocked = self.page_library.save_blocked(id).is_some();
+        let mut action = None;
+        let mut pick = |ui: &mut egui::Ui, a: PageMenuAction| {
+            action = Some(a);
+            ui.close();
+        };
+        if ui.button("Add Page\u{2026}").clicked() {
+            pick(ui, PageMenuAction::Dialog(PageDialog::AddPage));
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                !editing_this && !blocked,
+                egui::Button::new("Rename\u{2026}"),
+            )
+            .clicked()
+        {
+            pick(
+                ui,
+                PageMenuAction::Dialog(PageDialog::Rename {
+                    id: id.clone(),
+                    text: entry.title.clone(),
+                }),
+            );
+        }
+        if ui
+            .add_enabled(pos > 0, egui::Button::new("Move Up"))
+            .clicked()
+        {
+            pick(ui, PageMenuAction::Move(id.clone(), -1));
+        }
+        if ui
+            .add_enabled(pos + 1 < entries.len(), egui::Button::new("Move Down"))
+            .clicked()
+        {
+            pick(ui, PageMenuAction::Move(id.clone(), 1));
+        }
+        let can_hide = !editing_this && self.page_library.visible_count() > 1;
+        if ui
+            .add_enabled(can_hide, egui::Button::new("Hide"))
+            .on_disabled_hover_text("The last visible page and the page in Edit cannot be hidden")
+            .clicked()
+        {
+            pick(ui, PageMenuAction::SetHidden(id.clone(), true));
+        }
+        if entry.template.is_some()
+            && ui
+                .add_enabled(
+                    !editing_this && !blocked,
+                    egui::Button::new("Reset to template\u{2026}"),
+                )
+                .clicked()
+        {
+            pick(
+                ui,
+                PageMenuAction::Dialog(PageDialog::ConfirmReset(id.clone())),
+            );
+        }
+        if !entry.is_dashboard()
+            && ui
+                .add_enabled(
+                    !editing_this && !blocked,
+                    egui::Button::new("Delete\u{2026}"),
+                )
+                .clicked()
+        {
+            pick(
+                ui,
+                PageMenuAction::Dialog(PageDialog::ConfirmDelete(id.clone())),
+            );
+        }
+        let hidden: Vec<_> = entries.iter().filter(|e| e.hidden).collect();
+        if with_hidden_list && !hidden.is_empty() {
+            ui.separator();
+            ui.menu_button("Show hidden pages", |ui| {
+                for e in hidden {
+                    if ui.button(format!("Show {}", e.title)).clicked() {
+                        pick(ui, PageMenuAction::SetHidden(e.id.clone(), false));
+                    }
+                }
+            });
+        }
+        action
+    }
+
+    /// Add Page, Rename, Reset and Delete dialogs. Each action persists through the page
+    /// library at once (atomic file writes and the index) and never touches the page in Edit.
+    fn draw_page_dialog(&mut self, ctx: &egui::Context) {
+        use crate::pages::model::TemplateId;
+        let Some(dialog) = self.page_dialog.clone() else {
+            return;
+        };
+        let title_of = |lib: &crate::pages::library::PageLibrary,
+                        id: &crate::pages::model::PageId| {
+            lib.entries()
+                .into_iter()
+                .find(|e| e.id == *id)
+                .map_or_else(String::new, |e| e.title)
+        };
+        let mut close = false;
+        let mut next = dialog.clone();
+        let mut run: Option<PageDialogRun> = None;
+        let modal = egui::Modal::new(egui::Id::unique("nexus_page_dialog")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            match &mut next {
+                PageDialog::AddPage => {
+                    ui.heading("Add Page");
+                    ui.add_space(SPACE_SM);
+                    ui.label("Start from a template or a blank page. The new page opens in Edit.");
+                    ui.add_space(SPACE_SM);
+                    for (tid, label) in crate::pages::templates::ADD_PAGE_TEMPLATES {
+                        if ui
+                            .add_sized([ui.available_width(), 24.0], egui::Button::new(*label))
+                            .clicked()
+                        {
+                            let t = TemplateId((*tid).to_string());
+                            run = Some(Box::new(move |app: &mut Self| app.request_add_page(t)));
+                            close = true;
+                        }
+                    }
+                    ui.add_space(SPACE_SM);
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                }
+                PageDialog::Rename { id, text } => {
+                    ui.heading("Rename page");
+                    ui.add_space(SPACE_SM);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .char_limit(crate::pages::store::MAX_TEXT_CHARS)
+                            .desired_width(f32::INFINITY),
+                    );
+                    resp.request_focus();
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal(|ui| {
+                        let ok = !text.trim().is_empty();
+                        if ui.add_enabled(ok, egui::Button::new("Rename")).clicked()
+                            || (enter && ok)
+                        {
+                            let (id, t) = (id.clone(), text.clone());
+                            run = Some(Box::new(move |app: &mut Self| {
+                                if app.page_is_being_edited(&id) {
+                                    return;
+                                }
+                                match app.page_library.rename(&id, &t, &app.face_registry) {
+                                    Ok(()) => app.page_action_error = None,
+                                    Err(e) => app.report_page_action_error(e),
+                                }
+                            }));
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                PageDialog::ConfirmReset(id) => {
+                    let name = title_of(&self.page_library, id);
+                    ui.heading(format!("Reset \"{name}\" to its template?"));
+                    ui.add_space(SPACE_SM);
+                    ui.label("Its rows and tiles are replaced with the template rows. This cannot be undone.");
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal(|ui| {
+                        if ui.button("Reset").clicked() {
+                            let id = id.clone();
+                            run = Some(Box::new(move |app: &mut Self| {
+                                if app.page_is_being_edited(&id) {
+                                    return;
+                                }
+                                match app.page_library.reset_to_template(&id, &app.face_registry) {
+                                    Ok(()) => {
+                                        app.page_action_error = None;
+                                        if id == app.active_page {
+                                            app.refresh_page_view(true);
+                                        }
+                                    }
+                                    Err(e) => app.report_page_action_error(e),
+                                }
+                            }));
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                PageDialog::ConfirmDelete(id) => {
+                    let name = title_of(&self.page_library, id);
+                    ui.heading(format!("Delete \"{name}\"?"));
+                    ui.add_space(SPACE_SM);
+                    ui.label("The page and its file are removed. This cannot be undone.");
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            let id = id.clone();
+                            run = Some(Box::new(move |app: &mut Self| {
+                                if app.page_is_being_edited(&id) {
+                                    return;
+                                }
+                                match app.page_library.delete(&id) {
+                                    Ok(notes) => {
+                                        for n in notes {
+                                            eprintln!("nexus: pages: {n}");
+                                        }
+                                        app.page_action_error = None;
+                                        app.ensure_active_page_visible();
+                                    }
+                                    Err(e) => app.report_page_action_error(e),
+                                }
+                            }));
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+            }
+        });
+        if close || modal.should_close() {
+            self.page_dialog = None;
+        } else {
+            self.page_dialog = Some(next);
+        }
+        if let Some(f) = run {
+            f(self);
+        }
     }
 
     /// The ConfirmLeave prompt: Save, Discard or Keep editing. Save and Discard then run the
@@ -11001,6 +11523,16 @@ pub fn run_desktop_app() {
             }
             "--test-column-catalog" => {
                 harness.test_column_catalog = true;
+            }
+            "--test-confirm-switch" => {
+                initial_view = GuiView::Dest(Destination::Summary);
+                harness.test_confirm_switch = true;
+            }
+            "--test-add-page" => {
+                if let Some(t) = args.next() {
+                    initial_view = GuiView::Dest(Destination::Summary);
+                    harness.test_add_page = Some(t);
+                }
             }
             _ => {}
         }
