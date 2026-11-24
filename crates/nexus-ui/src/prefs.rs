@@ -42,6 +42,25 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+/// Parses `workspaceProfile` through a `serde_json::Value`. Any error logs and yields `None`
+/// instead of failing the whole preferences file.
+fn lenient_workspace_profile<'de, D>(d: D) -> Result<Option<WorkspaceProfile>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => match serde_json::from_value::<WorkspaceProfile>(v) {
+            Ok(wp) => Ok(Some(wp)),
+            Err(e) => {
+                eprintln!("nexus: ignoring unreadable legacy workspaceProfile: {e}");
+                Ok(None)
+            }
+        },
+    }
+}
+
 /// Persistent user configuration storing active `DisplayMode`, `VfdTextColor`, `CrystalGlassPreset`,
 /// custom preset JSON, workspace profile, `.nexusskin` selection, update cadence, text scale,
 /// Quiet Hours, Alert thresholds, and `RulesEngine` rules across application restarts.
@@ -64,7 +83,10 @@ pub struct UserPreferences {
     pub rules: Vec<ProcessRule>,
     #[serde(default)]
     pub custom_preset: Option<ThemePresetMetadata>,
-    #[serde(default)]
+    /// Legacy page layout. Read leniently: a bad legacy page costs the page, never the rest of
+    /// the preferences (Edit Page spec, Migration step 1). The page store reads it once at the
+    /// first start of the page build and it stays as written for one release.
+    #[serde(default, deserialize_with = "lenient_workspace_profile")]
     pub workspace_profile: Option<WorkspaceProfile>,
     #[serde(default)]
     pub quiet_hours_enabled: bool,
@@ -375,5 +397,62 @@ impl UserPreferences {
             display_saturation: theme.display_saturation.clamp(0.0, 1.5),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_file(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "nexus_prefs_{name}_{}_{nanos}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn corrupt_legacy_workspace_keeps_other_preferences() {
+        let mut prefs = UserPreferences {
+            update_interval_ms: 1500,
+            quiet_hours_enabled: true,
+            text_size_percent: 125,
+            ..UserPreferences::default()
+        };
+        prefs.workspace_profile = None;
+        let mut v = serde_json::to_value(&prefs).expect("to value");
+        // An unknown face name inside the legacy page used to fail the whole file.
+        v["workspaceProfile"] = serde_json::json!({
+            "id": "default", "name": "Default Workspace",
+            "page": { "tiles": [ { "id": "t", "title": "T", "face": "NoSuchFace", "sensors": [] } ] }
+        });
+        let path = tmp_file("corrupt_legacy");
+        std::fs::write(&path, v.to_string()).expect("write");
+        let loaded = UserPreferences::load_from(&path).expect("other fields still parse");
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.workspace_profile.is_none());
+        assert_eq!(loaded.update_interval_ms, 1500);
+        assert!(loaded.quiet_hours_enabled);
+        assert_eq!(loaded.text_size_percent, 125);
+    }
+
+    #[test]
+    fn good_legacy_workspace_still_loads() {
+        let prefs = UserPreferences {
+            workspace_profile: Some(WorkspaceProfile {
+                id: CompactString::const_new("default"),
+                name: CompactString::const_new("Default Workspace"),
+                page: crate::faces::PageEngine::new_default_summary(),
+            }),
+            ..UserPreferences::default()
+        };
+        let path = tmp_file("good_legacy");
+        prefs.save_to(&path).expect("save");
+        let loaded = UserPreferences::load_from(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.workspace_profile, prefs.workspace_profile);
     }
 }

@@ -13,8 +13,8 @@ use crate::desktop_views::{
     srgb_rgba_to_color32, srgb_to_color32, trigger_wireless_scans,
 };
 use crate::faces::{
-    ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind, PageEditSession,
-    SensorPath, SensorRegistry, TableColumnConfig, WorkspaceProfile, build_disk_shader_blobs,
+    ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind, SensorPath,
+    SensorRegistry, TableColumnConfig, WorkspaceProfile, build_disk_shader_blobs,
     build_vector_tunnel_segments, default_process_columns,
 };
 use crate::ipc::{
@@ -538,6 +538,82 @@ impl LaunchHarnessOptions {
     }
 }
 
+/// The action that met a dirty page edit (Edit Page spec, `ConfirmLeave { intent }`). It runs
+/// after Save or Discard and is dropped by Keep editing.
+#[derive(Debug, Clone, PartialEq)]
+enum EditIntent {
+    /// The Edit toggle or Esc.
+    CloseEditor,
+    /// Navigate to another view.
+    OpenView(GuiView),
+    /// A command palette action that leaves the page.
+    PaletteAction(u8),
+    /// Quit the app (window close, tray or IPC quit, updater relaunch).
+    Quit,
+}
+
+/// What the edit drawer shows (one drawer pattern for the page and for tiles).
+#[derive(Debug, Clone, PartialEq)]
+enum PageDrawer {
+    Page,
+    Tile(crate::pages::model::NodeId),
+}
+
+/// One picker row: path, label and the lowercased text the search matches.
+struct PickerEntry {
+    path: String,
+    label: CompactString,
+    kind: crate::faces::ValueKind,
+    key: String,
+}
+
+/// Tile drawer picker data, valid for one discovery signature and one tile.
+struct PickerCache {
+    sig: u64,
+    tile: crate::pages::model::NodeId,
+    entries: Vec<PickerEntry>,
+    kinds: HashMap<String, crate::faces::ValueKind>,
+}
+
+/// An edit action collected while the page draws; applied after the loop.
+#[derive(Debug, Clone)]
+enum PageEditOp {
+    SelectRow(crate::pages::model::NodeId),
+    SelectTile(crate::pages::model::NodeId),
+    RemoveRow(crate::pages::model::NodeId),
+    MoveRow {
+        id: crate::pages::model::NodeId,
+        target: crate::pages::model::NodeId,
+    },
+    AddColumn(crate::pages::model::NodeId),
+    RemoveColumn(crate::pages::model::NodeId),
+    AddSection(crate::pages::model::NodeId),
+    RemoveSection(crate::pages::model::NodeId),
+    AddTile(crate::pages::model::NodeId),
+    MoveTile {
+        id: crate::pages::model::NodeId,
+        section: crate::pages::model::NodeId,
+        before: Option<crate::pages::model::NodeId>,
+    },
+}
+
+/// Drag payloads of the page editor. The mutation runs on release only.
+#[derive(Debug, Clone)]
+struct RowDrag(crate::pages::model::NodeId);
+#[derive(Debug, Clone)]
+struct TileDrag(crate::pages::model::NodeId);
+
+/// The payload released over `resp`, taken only when it has type `T`. egui's take removes
+/// the payload before the type check, so an unguarded call for the wrong type would destroy
+/// a row drag released over a section or a tile.
+fn release_payload<T: std::any::Any + Send + Sync>(resp: &egui::Response) -> Option<Arc<T>> {
+    if egui::DragAndDrop::has_payload_of_type::<T>(&resp.ctx) {
+        resp.dnd_release_payload::<T>()
+    } else {
+        None
+    }
+}
+
 struct GuiApp {
     window: Option<Arc<Window>>,
     window_visible: bool,
@@ -590,20 +666,39 @@ struct GuiApp {
     perf_net_down_history: CompressedHistoryGraph,
     perf_net_up_history: CompressedHistoryGraph,
     perf_core_sparklines: Vec<std::collections::VecDeque<f64>>,
-    dashboard_mode: u8,
 
-    // Composable Dashboard Edit Mode & Tile Histories
-    page_edit: PageEditSession,
+    // Dashboard page edit mode (Edit Page spec, "Edit mode state machine") & tile histories
+    page_editor: crate::pages::edit::PageEditor<EditIntent>,
+    /// What the right drawer shows while editing: the page settings or one tile.
+    page_drawer: Option<PageDrawer>,
+    /// The row Add Row and Add Title insert below. `None` appends at the end.
+    selected_row: Option<crate::pages::model::NodeId>,
+    /// Set when a Quit intent completes after a Save or Discard prompt.
+    pending_quit: bool,
+    /// Page store folder, derived from the resolved preferences path (Edit Page spec, PR 5).
+    pages_dir: PathBuf,
+    /// The saved Dashboard page, the source of truth for the Pro tiles. Edits stage in
+    /// `page_editor` and reach this field and `pages/dashboard.json` only through Save. The
+    /// legacy `page_engine` is frozen and still written to preferences for downgrade safety.
+    dashboard_page: crate::pages::model::Page,
+    face_registry: crate::pages::registry::FaceRegistry,
+    /// Render view-model of the staged page while editing, else of `dashboard_page`. Rebuilt
+    /// on page change and on discovery change
+    /// (`page_view_sig`), never per frame (Edit Page spec, risk 8).
+    page_view: Arc<crate::pages::view::ResolvedPage>,
+    page_view_sig: Option<u64>,
     tile_histories: HashMap<CompactString, CompressedHistoryGraph>,
     sensor_histories: HashMap<CompactString, CompressedHistoryGraph>,
-    add_tile_title: String,
-    add_tile_face_idx: usize,
-    add_tile_sensor_idx: usize,
-    editing_tile_id: Option<CompactString>,
-    picker_category: String,
-    picker_instance: String,
     picker_search: String,
-    picker_bind_target: usize,
+    /// Discovered sensors, kinds and lowercased search keys for the tile drawer picker. Built
+    /// once per discovery change or tile, never per frame.
+    picker_cache: Option<Arc<PickerCache>>,
+    /// Set when the Dashboard file came from a newer Nexus: Save is blocked, with this message.
+    page_save_blocked: Option<String>,
+    /// Shown after a Save that wrote the page but not the index.
+    page_save_warning: Option<String>,
+    picker_pattern: String,
+    picker_bind_target: crate::pages::model::BindingRole,
     color_wheel: ColorWheelState,
     saved_custom_presets: Vec<ThemePresetMetadata>,
 
@@ -1036,13 +1131,23 @@ impl GuiApp {
         let mut color_wheel = ColorWheelState::new();
         color_wheel.sync_from_meta(&active_meta);
         let saved_custom_presets = saved_prefs.saved_custom_presets.clone();
-        let mut page_edit = PageEditSession::new(app.page_engine.clone());
-        let mut editing_tile_id = None;
-        if harness.test_edit_drawer {
-            page_edit.begin(app.page_engine.clone());
-            editing_tile_id = page_edit.current.tiles.first().map(|t| t.id.clone());
-        }
         let skip_save_prefs = screenshot_out.is_some() || harness.is_test_mode();
+
+        // Page store cutover (Edit Page spec, PR 5). Test and screenshot runs never write, so a
+        // harness run cannot freeze a real data folder's legacy layout into `pages/`.
+        let pages_dir = crate::pages::store::pages_dir_for(&prefs_path);
+        let face_registry = crate::pages::registry::FaceRegistry::builtin();
+        let page_startup = crate::pages::store::startup(
+            &pages_dir,
+            &app.page_engine,
+            &face_registry,
+            !skip_save_prefs,
+        );
+        for note in &page_startup.notes {
+            eprintln!("nexus: pages: {note}");
+        }
+        let page_save_blocked = page_startup.save_blocked;
+        let dashboard_page = page_startup.page;
         let screensaver_active = harness.screensaver;
 
         let mut idle_throttle = IdleThrottleService::default();
@@ -1059,7 +1164,6 @@ impl GuiApp {
             DisplayMode::Color | DisplayMode::Mono => DisplayMode::Green,
             other => other,
         };
-        let dashboard_mode = if harness.test_edit_drawer { 2 } else { 1 };
 
         let mut app_obj = Self {
             window: None,
@@ -1107,18 +1211,23 @@ impl GuiApp {
             perf_net_down_history: CompressedHistoryGraph::new(256),
             perf_net_up_history: CompressedHistoryGraph::new(256),
             perf_core_sparklines: Vec::new(),
-            dashboard_mode,
-            page_edit,
+            page_editor: crate::pages::edit::PageEditor::default(),
+            page_drawer: None,
+            selected_row: None,
+            pending_quit: false,
+            pages_dir,
+            dashboard_page,
+            face_registry,
+            page_view: Arc::default(),
+            page_view_sig: None,
             tile_histories: HashMap::new(),
             sensor_histories: HashMap::new(),
-            add_tile_title: "Custom Sensor".to_string(),
-            add_tile_face_idx: 0,
-            add_tile_sensor_idx: 0,
-            editing_tile_id,
-            picker_category: "cpu".to_string(),
-            picker_instance: "total".to_string(),
             picker_search: String::new(),
-            picker_bind_target: 0,
+            picker_cache: None,
+            page_save_blocked,
+            page_save_warning: None,
+            picker_pattern: String::new(),
+            picker_bind_target: crate::pages::model::BindingRole::Primary,
             color_wheel,
             saved_custom_presets,
             command_palette_open: false,
@@ -1213,6 +1322,13 @@ impl GuiApp {
             auto_exit_ms,
             skip_save_prefs,
         };
+        if harness.test_edit_drawer {
+            // Harness: open the page editor with the tile drawer on the first tile.
+            app_obj.begin_page_edit();
+            app_obj.page_drawer =
+                crate::pages::edit::first_tile_id(&app_obj.dashboard_page).map(PageDrawer::Tile);
+        }
+        app_obj.refresh_page_view(true);
         app_obj.record_all_histories_from_snapshot(&Arc::clone(&app_obj.snapshot), true);
         app_obj.update_live_process_and_health_caches(&Arc::clone(&app_obj.snapshot));
         if initial_view == GuiView::Dest(Destination::DiskSpace) {
@@ -1664,20 +1780,229 @@ impl GuiApp {
         }
     }
 
-    /// Flip the Dashboard Edit toggle. Returns true when an edit session was committed
-    /// (so the caller can persist the layout).
-    fn toggle_dashboard_edit(&mut self) -> bool {
-        if self.dashboard_mode == 2 || self.page_edit.active {
-            if self.page_edit.active {
-                self.app.page_engine = self.page_edit.commit();
-            }
-            self.editing_tile_id = None;
-            self.dashboard_mode = 1;
-            true
+    // ----- Page edit mode (Edit Page spec, "Edit mode state machine") -----------------------
+
+    /// Viewing to Editing: stages a copy of the saved Dashboard page.
+    fn begin_page_edit(&mut self) {
+        self.page_save_warning = None;
+        self.page_editor.begin(&self.dashboard_page);
+        self.page_drawer = None;
+        self.selected_row = None;
+        self.refresh_page_view(true);
+    }
+
+    /// The Edit toggle, Esc and the palette edit action.
+    fn toggle_page_edit(&mut self) {
+        if self.page_editor.is_editing() {
+            self.leave_page_edit(EditIntent::CloseEditor);
         } else {
-            self.page_edit.begin(self.app.page_engine.clone());
-            self.dashboard_mode = 2;
-            false
+            self.active_view = GuiView::Dest(Destination::Summary);
+            self.begin_page_edit();
+        }
+    }
+
+    /// Every exit path calls this. A clean session closes and the intent runs now. A dirty
+    /// session opens the ConfirmLeave prompt. Nothing here commits.
+    fn leave_page_edit(&mut self, intent: EditIntent) {
+        let was_editing = self.page_editor.is_editing();
+        if let Some(intent) = self.page_editor.request_leave(intent) {
+            if was_editing {
+                self.after_page_edit_closed();
+            }
+            self.run_edit_intent(intent);
+        } else if self.page_editor.is_confirming() {
+            // The prompt draws on the Dashboard.
+            self.active_view = GuiView::Dest(Destination::Summary);
+        }
+    }
+
+    /// True when the app may quit now. With a dirty page edit it opens the prompt instead and
+    /// the quit runs after Save or Discard.
+    fn quit_allowed(&mut self) -> bool {
+        if !self.page_editor.is_editing() {
+            return true;
+        }
+        self.leave_page_edit(EditIntent::Quit);
+        self.pending_quit
+    }
+
+    fn after_page_edit_closed(&mut self) {
+        self.page_drawer = None;
+        self.picker_cache = None;
+        self.selected_row = None;
+        self.refresh_page_view(true);
+    }
+
+    fn run_edit_intent(&mut self, intent: EditIntent) {
+        match intent {
+            EditIntent::CloseEditor => {}
+            EditIntent::OpenView(v) => self.active_view = v,
+            EditIntent::PaletteAction(code) => self.run_palette_action(code),
+            EditIntent::Quit => self.pending_quit = true,
+        }
+    }
+
+    /// Save: the only path that writes `pages/dashboard.json`. Harness runs keep the saved page
+    /// in memory only. A failed write stays in Editing (dirty) with the error banner.
+    fn save_page_edit(&mut self) {
+        if let Some(msg) = self.page_save_blocked.clone() {
+            self.page_editor.error = Some(msg);
+            return;
+        }
+        let write = !self.skip_save_prefs;
+        let dir = self.pages_dir.clone();
+        let registry = &self.face_registry;
+        let mut warning: Option<String> = None;
+        let outcome = self.page_editor.save(|page| {
+            if !write {
+                return Ok(());
+            }
+            crate::pages::store::save_edited_page(&dir, page, registry).map(|w| warning = w)
+        });
+        match outcome {
+            crate::pages::edit::SaveOutcome::Saved { page, intent } => {
+                if let Some(w) = &warning {
+                    eprintln!("nexus: pages: {w}");
+                }
+                self.page_save_warning = warning;
+                self.dashboard_page = page;
+                self.after_page_edit_closed();
+                if let Some(intent) = intent {
+                    self.run_edit_intent(intent);
+                }
+            }
+            crate::pages::edit::SaveOutcome::Failed { error } => {
+                eprintln!("nexus: pages: could not save the Dashboard page: {error}");
+            }
+            crate::pages::edit::SaveOutcome::NotEditing => {}
+        }
+    }
+
+    /// Discard: drops the staged page with no prompt (Discard is the explicit choice).
+    fn discard_page_edit(&mut self) {
+        let intent = self.page_editor.discard();
+        self.after_page_edit_closed();
+        if let Some(intent) = intent {
+            self.run_edit_intent(intent);
+        }
+    }
+
+    /// One discrete staged mutation (one undo entry). Re-resolves the view when it changed.
+    fn page_edit_mutate<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::pages::model::Page) -> R,
+    ) -> Option<R> {
+        let session = self.page_editor.session_mut()?;
+        let (changed, r) = session.mutate(f);
+        if changed {
+            self.refresh_page_view(true);
+        }
+        Some(r)
+    }
+
+    /// A staged mutation that coalesces with the open gesture `key` (one drag or one text
+    /// field focus is one undo entry).
+    fn page_edit_mutate_coalesced(
+        &mut self,
+        key: egui::Id,
+        f: impl FnOnce(&mut crate::pages::model::Page),
+    ) {
+        let Some(session) = self.page_editor.session_mut() else {
+            return;
+        };
+        if session.mutate_coalesced(key.value(), f) {
+            self.refresh_page_view(true);
+        }
+    }
+
+    fn page_edit_undo(&mut self) {
+        if self
+            .page_editor
+            .session_mut()
+            .is_some_and(crate::pages::edit::PageEditSession::undo)
+        {
+            self.refresh_page_view(true);
+        }
+    }
+
+    fn page_edit_redo(&mut self) {
+        if self
+            .page_editor
+            .session_mut()
+            .is_some_and(crate::pages::edit::PageEditSession::redo)
+        {
+            self.refresh_page_view(true);
+        }
+    }
+
+    /// Re-resolves the Dashboard page when `force` is set or the set of matchable sensors
+    /// changed. Called where the page or the snapshot changes, never from a draw path.
+    fn refresh_page_view(&mut self, force: bool) {
+        use crate::pages::view::{
+            Discovery, ResolvedRow, core_groups, discovery_signature, legacy_member_label,
+            resolve_page,
+        };
+        let sig = discovery_signature(&self.snapshot);
+        if !force && self.page_view_sig == Some(sig) {
+            return;
+        }
+        let snap = Arc::clone(&self.snapshot);
+        let sensors = SensorRegistry::discover(&snap);
+        let groups = core_groups(&snap);
+        let label = |sp: &SensorPath| legacy_member_label(sp, &snap);
+        let disc = Discovery {
+            sensors: &sensors,
+            groups: &groups,
+            label: &label,
+        };
+        // While editing, the staged page draws (by reference, no clone).
+        let page = self
+            .page_editor
+            .session()
+            .map_or(&self.dashboard_page, |s| s.current());
+        let mut view = resolve_page(page, &disc);
+        for row in &mut view.rows {
+            let ResolvedRow::Tiles(cols) = row else {
+                continue;
+            };
+            for tile in cols.iter_mut().flat_map(|c| &mut c.sections).flatten() {
+                tile.subtitle = match (&tile.subtitle_path, &tile.legacy) {
+                    (Some(sp), _) => human_sensor_subtitle(sp, &snap),
+                    (None, Some(lt)) => lt.face.label().to_string(),
+                    (None, None) => tile.face_id.clone(),
+                };
+            }
+        }
+        self.page_view = Arc::new(view);
+        self.page_view_sig = Some(sig);
+    }
+
+    /// A command palette action. The edit toggle and the actions that leave the page go
+    /// through the page editor's ConfirmLeave when a page edit is open.
+    fn palette_action(&mut self, code: u8) {
+        match code {
+            2 => self.toggle_page_edit(),
+            1 | 4 | 6 if self.page_editor.is_editing() => {
+                self.leave_page_edit(EditIntent::PaletteAction(code));
+            }
+            _ => self.run_palette_action(code),
+        }
+    }
+
+    fn run_palette_action(&mut self, code: u8) {
+        match code {
+            0 => self.toggle_gaming_mode(),
+            1 => self.toggle_popout_mode(),
+            2 => self.toggle_page_edit(),
+            3 => {
+                self.sleep_preventing = !self.sleep_preventing;
+                self.save_preferences();
+            }
+            4 => self.screensaver_active = true,
+            5 => self.optimize_memory_dry_run(),
+            _ => {
+                self.active_view = GuiView::Dest(Destination::Benchmarks);
+            }
         }
     }
 
@@ -1873,31 +2198,32 @@ impl GuiApp {
             }
         }
 
-        for tile in &self.page_edit.current.tiles {
-            for sp in tile
-                .sensors
-                .iter()
-                .chain(tile.config.low_priority_sensors.iter())
-                .chain(tile.config.total_sensors.iter())
-            {
-                for (expanded_sp, _) in sp.expand(snap) {
-                    if let Some(m) = expanded_sp.resolve_metric(snap) {
-                        let hist = self
-                            .sensor_histories
-                            .entry(CompactString::from(expanded_sp.as_path_string()))
-                            .or_insert_with(|| CompressedHistoryGraph::new(256));
-                        push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
-                    }
+        // Page tiles: members were expanded when the page view was resolved.
+        let view = Arc::clone(&self.page_view);
+        let mut page_keys: std::collections::HashSet<CompactString> =
+            std::collections::HashSet::new();
+        for tile in view.tiles() {
+            for sp in &tile.all_members {
+                let key = CompactString::from(sp.as_path_string());
+                if !page_keys.insert(key.clone()) {
+                    continue;
+                }
+                if let Some(m) = sp.resolve_metric(snap) {
+                    let hist = self
+                        .sensor_histories
+                        .entry(key)
+                        .or_insert_with(|| CompressedHistoryGraph::new(256));
+                    push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
                 }
             }
-            if tile.face == FaceKind::CompressedHistoryGraph
-                && let Some(sp) = tile.sensors.first()
-                && let Some((expanded_sp, _)) = sp.expand(snap).into_iter().next()
-                && let Some(m) = expanded_sp.resolve_metric(snap)
+            if let Some(lt) = &tile.legacy
+                && lt.face == FaceKind::CompressedHistoryGraph
+                && let Some((sp, _)) = tile.members.first()
+                && let Some(m) = sp.resolve_metric(snap)
             {
                 let hist = self
                     .tile_histories
-                    .entry(tile.id.clone())
+                    .entry(lt.id.clone())
                     .or_insert_with(|| CompressedHistoryGraph::new(256));
                 push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
             }
@@ -1976,6 +2302,7 @@ impl GuiApp {
             }
             if self.scrub_index.is_none() {
                 self.snapshot = newest;
+                self.refresh_page_view(false);
                 let snap = Arc::clone(&self.snapshot);
                 self.record_all_histories_from_snapshot(&snap, false);
                 self.update_live_process_and_health_caches(&snap);
@@ -2013,6 +2340,9 @@ impl GuiApp {
         self.app.step_meters(&self.snapshot, dt_s);
         let accent = self.active_accent_color32();
         let mut prefs_dirty = false;
+
+        let view_at_frame_start = self.active_view;
+        let esc_was_free = !self.command_palette_open && !self.screensaver_active;
 
         // Global Keyboard Shortcuts: Cmd/Ctrl+K Command Palette & F12 Screensaver & Escape
         ui.ctx().input(|inp| {
@@ -2620,12 +2950,12 @@ impl GuiApp {
             self.draw_process_details_pane(ui);
         }
 
-        // Right Non-Modal Tile Configure Drawer (`PageEditSession`) in Summary View
+        // Right edit drawer (page settings or one tile) while the Dashboard page is in Editing.
         if self.active_view == GuiView::Dest(Destination::Summary)
-            && self.page_edit.active
-            && let Some(edit_tid) = self.editing_tile_id.clone()
+            && self.page_editor.is_editing()
+            && self.page_drawer.is_some()
         {
-            self.draw_tile_configure_drawer(ui, &edit_tid, accent);
+            self.draw_page_drawer(ui);
         }
 
         // Main Central Panel dispatching all 18 views
@@ -2636,11 +2966,7 @@ impl GuiApp {
             }
 
             match self.active_view {
-                GuiView::Dest(Destination::Summary) => {
-                    if self.draw_summary_view(ui, accent) {
-                        prefs_dirty = true;
-                    }
-                }
+                GuiView::Dest(Destination::Summary) => self.draw_summary_view(ui, accent),
                 GuiView::Dest(Destination::Performance) => self.draw_performance_view(ui, accent),
                 GuiView::Dest(Destination::Processes) => {
                     if self.draw_processes_view(ui, accent) {
@@ -2791,6 +3117,64 @@ impl GuiApp {
         self.update.show(&update_ctx);
         self.draw_process_dialogs(&update_ctx);
         self.draw_process_confirm(&update_ctx);
+
+        // Page edit shortcuts: Cmd/Ctrl+Z, Shift+Cmd/Ctrl+Z and Esc. They run after every
+        // dialog and modal of the frame, so a dialog that closes on Esc takes the key first,
+        // and only when no text field has focus and no popup, prompt or palette is open.
+        if self.page_editor.is_editing()
+            && !self.page_editor.is_confirming()
+            && esc_was_free
+            && !self.command_palette_open
+            && self.active_view == GuiView::Dest(Destination::Summary)
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !ui.ctx().any_popup_open()
+        {
+            // Esc is consumed so the ConfirmLeave modal it may open does not read the same
+            // press as its own close (Keep editing).
+            let (redo, undo, esc) = ui.ctx().input_mut(|i| {
+                let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z);
+                let undo = i.consume_key(egui::Modifiers::COMMAND, Key::Z);
+                (
+                    redo,
+                    undo,
+                    i.consume_key(egui::Modifiers::NONE, Key::Escape),
+                )
+            });
+            if redo {
+                self.page_edit_redo();
+            } else if undo {
+                self.page_edit_undo();
+            }
+            if redo || undo {
+                self.drop_stale_page_selection();
+            }
+            if esc {
+                self.leave_page_edit(EditIntent::CloseEditor);
+            }
+        }
+
+        // Navigation guard: any path that switched away from the Dashboard this frame while
+        // its page is in Editing goes through ConfirmLeave (no path commits silently).
+        if self.page_editor.is_editing()
+            && view_at_frame_start == GuiView::Dest(Destination::Summary)
+            && self.active_view != view_at_frame_start
+        {
+            let target = self.active_view;
+            self.active_view = view_at_frame_start;
+            self.leave_page_edit(EditIntent::OpenView(target));
+        }
+        self.draw_page_confirm_leave(&update_ctx);
+
+        // Close the open edit gesture once its pointer is up and its widget lost focus.
+        if let Some(session) = self.page_editor.session_mut()
+            && let Some(key) = session.gesture()
+        {
+            let down = update_ctx.input(|i| i.pointer.any_down());
+            let focused = update_ctx.memory(|m| m.focused()).map(|id| id.value());
+            if !down && focused != Some(key) {
+                session.end_gesture();
+            }
+        }
 
         if prefs_dirty {
             self.save_preferences();
@@ -3326,37 +3710,23 @@ impl GuiApp {
                         let actions: [(&str, u8); 7] = [
                             ("Action: Toggle Gaming Mode", 0),
                             ("Action: Toggle Popout Mini-Monitor Window", 1),
-                            ("Action: Toggle Edit Pro Tiles Mode", 2),
+                            ("Action: Toggle Edit Dashboard Page", 2),
                             (sleep_lbl, 3),
                             ("Action: Launch F12 Tempest Tunnel Screensaver", 4),
                             ("Action: Optimize Memory (dry run)", 5),
                             ("Action: Run Benchmark", 6),
                         ];
+                        let mut palette_pick: Option<u8> = None;
                         for (lbl, code) in actions {
                             if (q.is_empty() || lbl.to_ascii_lowercase().contains(&q))
                                 && ui.selectable_label(false, lbl).clicked()
                             {
-                                match code {
-                                    0 => self.toggle_gaming_mode(),
-                                    1 => self.toggle_popout_mode(),
-                                    2 => {
-                                        self.active_view = GuiView::Dest(Destination::Summary);
-                                        if self.toggle_dashboard_edit() {
-                                            self.save_preferences();
-                                        }
-                                    }
-                                    3 => {
-                                        self.sleep_preventing = !self.sleep_preventing;
-                                        self.save_preferences();
-                                    }
-                                    4 => self.screensaver_active = true,
-                                    5 => self.optimize_memory_dry_run(),
-                                    _ => {
-                                        self.active_view = GuiView::Dest(Destination::Benchmarks);
-                                    }
-                                }
+                                palette_pick = Some(code);
                                 self.command_palette_open = false;
                             }
+                        }
+                        if let Some(code) = palette_pick {
+                            self.palette_action(code);
                         }
                     });
             });
@@ -3409,467 +3779,611 @@ impl GuiApp {
         });
     }
 
-    fn draw_tile_configure_drawer(&mut self, ui: &mut egui::Ui, tile_id: &str, accent: Color32) {
-        let Some(tile_snapshot) = self
-            .page_edit
-            .current
-            .tiles
-            .iter()
-            .find(|t| t.id.as_str() == tile_id)
-            .cloned()
-        else {
-            self.editing_tile_id = None;
+    /// Ends the open edit gesture when its widget finished (drag release or focus loss).
+    fn end_page_gesture_if(&mut self, r: &egui::Response) {
+        if (r.drag_stopped() || r.lost_focus())
+            && let Some(s) = self.page_editor.session_mut()
+        {
+            s.end_gesture();
+        }
+    }
+
+    /// Right drawer of the page editor: the page settings or one tile. One drawer pattern for
+    /// both (spec, "Configure Page"). Tile fields read face capabilities from the registry and
+    /// never match on a face id.
+    fn draw_page_drawer(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.page_drawer.clone() else {
             return;
         };
-
-        let discovered = SensorRegistry::discover(&self.snapshot);
-        let props = tile_snapshot.face.properties();
-        let mut close_drawer = false;
-        let mut updated_title = tile_snapshot.title.to_string();
-        let mut updated_col_span = tile_snapshot.col_span;
-        let mut updated_face = tile_snapshot.face;
-        let mut updated_cfg = tile_snapshot.config.clone();
-        let mut remove_sensor_idx: Option<usize> = None;
-        let mut remove_total_idx: Option<usize> = None;
-        let mut remove_low_idx: Option<usize> = None;
-        let mut bind_sensor: Option<SensorPath> = None;
-
-        egui::Panel::right("nexus_tile_configure_drawer")
+        let mut close = false;
+        egui::Panel::right("nexus_page_edit_drawer")
             .default_size(340.0)
             .show(ui, |ui| {
                 hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    let heading = match &target {
+                        PageDrawer::Page => "Configure Page",
+                        PageDrawer::Tile(_) => "Configure Tile",
+                    };
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Configure: {}", tile_snapshot.title))
+                            RichText::new(heading)
                                 .font(FontId::proportional(15.0))
                                 .strong(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Close").clicked() {
-                                close_drawer = true;
+                                close = true;
                             }
                         });
                     });
                     ui.add_space(4.0);
-
                     egui::ScrollArea::vertical()
-                        .id_salt("tile_configure_scroll")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Title:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut updated_title)
-                                        .desired_width(180.0),
-                                );
-                            });
-                            ui.checkbox(&mut updated_cfg.show_title, "Show Tile Title");
-
-                            ui.horizontal(|ui| {
-                                ui.label("Face Type:");
-                                egui::ComboBox::from_id_salt("drawer_face_combo")
-                                    .selected_text(updated_face.label())
-                                    .show_ui(ui, |ui| {
-                                        for fk in FaceKind::ALL {
-                                            ui.selectable_value(&mut updated_face, fk, fk.label());
-                                        }
-                                    });
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("Column Span:");
-                                ui.selectable_value(&mut updated_col_span, 1, "1 Col (Half)");
-                                ui.selectable_value(&mut updated_col_span, 2, "2 Cols (Full)");
-                            });
-
-                            ui.horizontal(|ui| {
-                                ui.label("Min Update Interval:");
-                                egui::ComboBox::from_id_salt("drawer_update_ms")
-                                    .selected_text(if updated_cfg.min_update_ms == 0 {
-                                        "Live".to_string()
-                                    } else {
-                                        format!("{} ms", updated_cfg.min_update_ms)
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        for (ms, lbl) in [
-                                            (0u64, "Live (Default)"),
-                                            (250, "250 ms"),
-                                            (500, "500 ms"),
-                                            (1000, "1000 ms"),
-                                            (2000, "2000 ms"),
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut updated_cfg.min_update_ms,
-                                                ms,
-                                                lbl,
-                                            );
-                                        }
-                                    });
-                            });
-
-                            // Face-specific options driven by FaceKind & FaceProperties
-                            match updated_face {
-                                FaceKind::CompressedHistoryGraph | FaceKind::BarChart => {
-                                    ui.separator();
-                                    ui.label(RichText::new("Chart Options").strong());
-                                    ui.checkbox(&mut updated_cfg.show_legend, "Show Legend");
-                                    ui.checkbox(&mut updated_cfg.grid_lines, "Grid Lines");
-                                    ui.checkbox(&mut updated_cfg.stacked, "Stacked Series");
-                                    if updated_face == FaceKind::CompressedHistoryGraph {
-                                        ui.checkbox(&mut updated_cfg.smooth, "Smooth Curves");
-                                        ui.add(
-                                            egui::Slider::new(
-                                                &mut updated_cfg.fill_opacity,
-                                                0.0..=1.0,
-                                            )
-                                            .text("Fill Opacity"),
-                                        );
-                                    }
-                                    ui.checkbox(&mut updated_cfg.range_auto_y, "Auto Y Range");
-                                    if !updated_cfg.range_auto_y {
-                                        ui.horizontal(|ui| {
-                                            ui.label("From:");
-                                            ui.add(egui::DragValue::new(
-                                                &mut updated_cfg.range_from,
-                                            ));
-                                            ui.label("To:");
-                                            ui.add(egui::DragValue::new(&mut updated_cfg.range_to));
-                                        });
-                                    }
+                        .id_salt("page_edit_drawer_scroll")
+                        .show(ui, |ui| match &target {
+                            PageDrawer::Page => self.draw_page_config_fields(ui),
+                            PageDrawer::Tile(id) => {
+                                if !self.draw_tile_config_fields(ui, id) {
+                                    close = true;
                                 }
-                                FaceKind::PieChart => {
-                                    ui.separator();
-                                    ui.label(RichText::new("Pie / Ring Gauge Options").strong());
-                                    ui.checkbox(&mut updated_cfg.show_legend, "Show Legend");
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut updated_cfg.pie_start_angle,
-                                            -180.0..=180.0,
-                                        )
-                                        .text("Start Angle"),
-                                    );
-                                    ui.add(
-                                        egui::Slider::new(
-                                            &mut updated_cfg.pie_end_angle,
-                                            -180.0..=360.0,
-                                        )
-                                        .text("End Angle"),
-                                    );
-                                }
-                                FaceKind::ColorGrid | FaceKind::FaceGrid => {
-                                    ui.separator();
-                                    ui.label(RichText::new("Grid Options").strong());
-                                    ui.add(
-                                        egui::Slider::new(&mut updated_cfg.grid_columns, 2..=8)
-                                            .text("Grid Columns"),
-                                    );
-                                    if updated_face == FaceKind::FaceGrid {
-                                        ui.horizontal(|ui| {
-                                            ui.label("Nested Face:");
-                                            egui::ComboBox::from_id_salt("drawer_nested_face")
-                                                .selected_text(updated_cfg.nested_face.label())
-                                                .show_ui(ui, |ui| {
-                                                    for fk in FaceKind::ALL
-                                                        .into_iter()
-                                                        .filter(|f| {
-                                                            f.properties().allows_in_face_grid
-                                                        })
-                                                    {
-                                                        ui.selectable_value(
-                                                            &mut updated_cfg.nested_face,
-                                                            fk,
-                                                            fk.label(),
-                                                        );
-                                                    }
-                                                });
-                                        });
-                                    }
-                                }
-                                _ => {}
-                            }
-
-                            if props.supports_sensors {
-                                ui.separator();
-                                ui.label(RichText::new("Bound Sensors").strong().color(accent));
-                                for (idx, sp) in tile_snapshot.sensors.iter().enumerate() {
-                                    let key = CompactString::from(sp.as_path_string());
-                                    ui.horizontal(|ui| {
-                                        if sp.is_group() {
-                                            let cnt = sp.expand(&self.snapshot).len();
-                                            ui.label(format!(
-                                                "[Group] {} ({cnt} sensors)",
-                                                sp.as_path_string()
-                                            ));
-                                        } else {
-                                            ui.label(sp.as_path_string());
-                                        }
-                                        if props.supports_sensors_colors {
-                                            let mut c = updated_cfg
-                                                .sensor_colors
-                                                .get(&key)
-                                                .copied()
-                                                .unwrap_or([accent.r(), accent.g(), accent.b()]);
-                                            if ui.color_edit_button_srgb(&mut c).changed() {
-                                                updated_cfg.sensor_colors.insert(key.clone(), c);
-                                            }
-                                        }
-                                        if ui.small_button("x").clicked() {
-                                            remove_sensor_idx = Some(idx);
-                                        }
-                                    });
-                                }
-
-                                if props.supports_total_sensors {
-                                    ui.label(
-                                        RichText::new("Total Sensor (Denominator)").small().strong(),
-                                    );
-                                    for (idx, sp) in updated_cfg.total_sensors.iter().enumerate() {
-                                        ui.horizontal(|ui| {
-                                            ui.label(sp.as_path_string());
-                                            if ui.small_button("x").clicked() {
-                                                remove_total_idx = Some(idx);
-                                            }
-                                        });
-                                    }
-                                }
-                                if props.supports_low_priority_sensors {
-                                    ui.label(
-                                        RichText::new("Low-Priority Background Sensors")
-                                            .small()
-                                            .strong(),
-                                    );
-                                    for (idx, sp) in
-                                        updated_cfg.low_priority_sensors.iter().enumerate()
-                                    {
-                                        ui.horizontal(|ui| {
-                                            ui.label(sp.as_path_string());
-                                            if ui.small_button("x").clicked() {
-                                                remove_low_idx = Some(idx);
-                                            }
-                                        });
-                                    }
-                                }
-
-                                ui.separator();
-                                ui.label(
-                                    RichText::new("3-Tier Sensor Picker")
-                                        .strong()
-                                        .color(accent),
-                                );
-                                if props.supports_total_sensors
-                                    || props.supports_low_priority_sensors
-                                {
-                                    ui.horizontal(|ui| {
-                                        ui.label("Bind To:");
-                                        ui.selectable_value(
-                                            &mut self.picker_bind_target,
-                                            0,
-                                            "Primary",
-                                        );
-                                        if props.supports_total_sensors {
-                                            ui.selectable_value(
-                                                &mut self.picker_bind_target,
-                                                1,
-                                                "Total",
-                                            );
-                                        }
-                                        if props.supports_low_priority_sensors {
-                                            ui.selectable_value(
-                                                &mut self.picker_bind_target,
-                                                2,
-                                                "Low-Prio",
-                                            );
-                                        }
-                                    });
-                                } else {
-                                    self.picker_bind_target = 0;
-                                }
-
-                                ui.horizontal(|ui| {
-                                    ui.label("Filter:");
-                                    ui.text_edit_singleline(&mut self.picker_search);
-                                });
-
-                                let pq = self.picker_search.trim().to_ascii_lowercase();
-                                let filtered: Vec<_> = discovered
-                                    .iter()
-                                    .filter(|d| {
-                                        pq.is_empty()
-                                            || d.label.to_ascii_lowercase().contains(&pq)
-                                            || d.path
-                                                .as_path_string()
-                                                .to_ascii_lowercase()
-                                                .contains(&pq)
-                                    })
-                                    .collect();
-
-                                let mut categories: Vec<String> = Vec::new();
-                                for d in &filtered {
-                                    let c = d.path.category.to_string();
-                                    if !categories.contains(&c) {
-                                        categories.push(c);
-                                    }
-                                }
-                                if !categories.iter().any(|c| c == &self.picker_category)
-                                    && let Some(first) = categories.first()
-                                {
-                                    self.picker_category = first.clone();
-                                }
-
-                                let mut instances: Vec<String> = Vec::new();
-                                for d in filtered
-                                    .iter()
-                                    .filter(|d| d.path.category.as_str() == self.picker_category)
-                                {
-                                    let inst = d.path.instance.to_string();
-                                    if !instances.contains(&inst) {
-                                        instances.push(inst);
-                                    }
-                                }
-                                if !instances.iter().any(|i| i == &self.picker_instance)
-                                    && let Some(first) = instances.first()
-                                {
-                                    self.picker_instance = first.clone();
-                                }
-
-                                ui.columns(3, |cols| {
-                                    cols[0].label(RichText::new("Category").small().strong());
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("picker_col_cat")
-                                        .max_height(155.0)
-                                        .show(&mut cols[0], |ui| {
-                                            for cat in &categories {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.picker_category == *cat,
-                                                        cat.as_str(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.picker_category = cat.clone();
-                                                }
-                                            }
-                                        });
-
-                                    cols[1].label(
-                                        RichText::new("Instance / [Group]").small().strong(),
-                                    );
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("picker_col_inst")
-                                        .max_height(155.0)
-                                        .show(&mut cols[1], |ui| {
-                                            for inst in &instances {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.picker_instance == *inst,
-                                                        inst.as_str(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.picker_instance = inst.clone();
-                                                }
-                                            }
-                                        });
-
-                                    cols[2].label(RichText::new("Metric (Click +)").small().strong());
-                                    let requires_numeric = !matches!(
-                                        updated_face,
-                                        FaceKind::KpiTextReadout
-                                            | FaceKind::ProcessTable
-                                            | FaceKind::ApplicationsTable
-                                    );
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("picker_col_met")
-                                        .max_height(155.0)
-                                        .show(&mut cols[2], |ui| {
-                                            for d in filtered.iter().filter(|d| {
-                                                d.path.category.as_str() == self.picker_category
-                                                    && d.path.instance.as_str()
-                                                        == self.picker_instance
-                                            }) {
-                                                let can_bind = !requires_numeric || d.is_numeric();
-                                                let btn_text = if d.is_numeric() {
-                                                    format!("+ {}", d.path.metric)
-                                                } else {
-                                                    format!("+ {} [Text]", d.path.metric)
-                                                };
-                                                let resp = ui
-                                                    .add_enabled(
-                                                        can_bind,
-                                                        egui::Button::new(btn_text),
-                                                    )
-                                                    .on_hover_text(d.label.as_str())
-                                                    .on_disabled_hover_text(
-                                                        "Switch face to 'Text Only (KPI)' to bind non-numeric text sensors.",
-                                                    );
-                                                if resp.clicked() {
-                                                    bind_sensor = Some(d.path.clone());
-                                                }
-                                            }
-                                        });
-                                });
                             }
                         });
                 });
             });
-
-        if close_drawer {
-            self.editing_tile_id = None;
+        if close {
+            self.page_drawer = None;
         }
-        let changed_basic = updated_title != tile_snapshot.title.as_str()
-            || updated_col_span != tile_snapshot.col_span
-            || updated_face != tile_snapshot.face
-            || updated_cfg != tile_snapshot.config
-            || remove_sensor_idx.is_some()
-            || remove_total_idx.is_some()
-            || remove_low_idx.is_some()
-            || bind_sensor.is_some();
+    }
 
-        if changed_basic {
-            self.page_edit.update_tile(tile_id, |t| {
-                t.title = CompactString::from(updated_title);
-                t.col_span = updated_col_span.clamp(1, 2);
-                t.face = updated_face;
-                t.config = updated_cfg;
-                if let Some(i) = remove_sensor_idx
-                    && i < t.sensors.len()
-                {
-                    t.sensors.remove(i);
+    /// Configure Page: title, icon, margin and load mode, all staged.
+    fn draw_page_config_fields(&mut self, ui: &mut egui::Ui) {
+        use crate::pages::model::{LoadMode, PageMargin};
+        let Some(page) = self.page_editor.session().map(|s| s.current()) else {
+            return;
+        };
+        let mut title = page.title.clone();
+        let mut icon = page.icon.clone().unwrap_or_default();
+        let (old_margin, old_load) = (page.margin, page.load);
+        let (mut margin, mut load) = (old_margin, old_load);
+
+        ui.label("Title");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut title)
+                .char_limit(crate::pages::store::MAX_TEXT_CHARS)
+                .desired_width(f32::INFINITY),
+        );
+        if r.changed() {
+            self.page_edit_mutate_coalesced(r.id, move |p| p.title = title);
+        }
+        self.end_page_gesture_if(&r);
+
+        ui.label("Icon");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut icon)
+                .char_limit(crate::pages::store::MAX_TEXT_CHARS)
+                .hint_text("gauge")
+                .desired_width(f32::INFINITY),
+        );
+        if r.changed() {
+            let v = icon.trim().to_string();
+            self.page_edit_mutate_coalesced(r.id, move |p| {
+                p.icon = (!v.is_empty()).then_some(v);
+            });
+        }
+        self.end_page_gesture_if(&r);
+
+        ui.add_space(SPACE_SM);
+        egui::ComboBox::from_label("Margin")
+            .selected_text(format!("{margin:?}"))
+            .show_ui(ui, |ui| {
+                for m in [PageMargin::None, PageMargin::Small, PageMargin::Large] {
+                    ui.selectable_value(&mut margin, m, format!("{m:?}"));
                 }
-                if let Some(i) = remove_total_idx
-                    && i < t.config.total_sensors.len()
-                {
-                    t.config.total_sensors.remove(i);
-                }
-                if let Some(i) = remove_low_idx
-                    && i < t.config.low_priority_sensors.len()
-                {
-                    t.config.low_priority_sensors.remove(i);
-                }
-                if let Some(sp) = bind_sensor {
-                    match self.picker_bind_target {
-                        1 => {
-                            t.config.total_sensors.clear();
-                            t.config.total_sensors.push(sp);
-                        }
-                        2 => {
-                            if !t.config.low_priority_sensors.contains(&sp) {
-                                t.config.low_priority_sensors.push(sp);
-                            }
-                        }
-                        _ => {
-                            if !t.sensors.contains(&sp) {
-                                t.sensors.push(sp);
-                            }
-                        }
-                    }
-                }
+            });
+        egui::ComboBox::from_label("Load")
+            .selected_text(match load {
+                LoadMode::OnStart => "On start",
+                LoadMode::OnDemand => "On demand",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut load, LoadMode::OnDemand, "On demand");
+                ui.selectable_value(&mut load, LoadMode::OnStart, "On start");
+            });
+        if margin != old_margin || load != old_load {
+            self.page_edit_mutate(|p| {
+                p.margin = margin;
+                p.load = load;
             });
         }
     }
 
-    fn draw_summary_view(&mut self, ui: &mut egui::Ui, accent: Color32) -> bool {
-        let mut dirty = false;
+    /// The picker data for the tile drawer. Rebuilt only when the discovery signature changes
+    /// or the drawer shows another tile; every other frame returns the cached `Arc`.
+    fn picker_cache_for(&mut self, tile: &crate::pages::model::NodeId) -> Arc<PickerCache> {
+        let sig = crate::pages::view::discovery_signature(&self.snapshot);
+        if let Some(c) = &self.picker_cache
+            && c.sig == sig
+            && &c.tile == tile
+        {
+            return Arc::clone(c);
+        }
+        let discovered = SensorRegistry::discover(&self.snapshot);
+        let mut kinds = HashMap::with_capacity(discovered.len());
+        let entries: Vec<PickerEntry> = discovered
+            .iter()
+            .map(|d| {
+                let path = d.path.as_path_string().to_string();
+                let key = format!(
+                    "{}\n{}",
+                    d.label.to_ascii_lowercase(),
+                    path.to_ascii_lowercase()
+                );
+                kinds.entry(path.clone()).or_insert(d.kind);
+                PickerEntry {
+                    path,
+                    label: d.label.clone(),
+                    kind: d.kind,
+                    key,
+                }
+            })
+            .collect();
+        let cache = Arc::new(PickerCache {
+            sig,
+            tile: tile.clone(),
+            entries,
+            kinds,
+        });
+        self.picker_cache = Some(Arc::clone(&cache));
+        cache
+    }
+
+    /// The tile drawer (spec, "Tile drawer", in order): title and Show title, display style,
+    /// sensors, legend, range, columns, nested face, style options, update interval. Returns
+    /// false when the tile no longer exists. Every change is staged.
+    fn draw_tile_config_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &crate::pages::model::NodeId,
+    ) -> bool {
+        use crate::pages::edit::{fresh_ids, tile_mut};
+        use crate::pages::editor_api::{BindingInfo, ignored_bindings, picker_accepts};
+        use crate::pages::model::{
+            BindingRole, ColumnsConfig, FaceId, RangeConfig, SensorBinding, SensorSelector,
+        };
+        use crate::pages::registry::{ColumnsCap, SensorsCap, StyleOption};
+
+        let Some(tile) = self
+            .page_editor
+            .session()
+            .and_then(|s| crate::pages::edit::tile(s.current(), id))
+            .cloned()
+        else {
+            return false;
+        };
+        let tid = id.clone();
+        let spec = self.face_registry.get(&tile.face.0).copied();
+
+        // 1. Title and Show title.
+        ui.label("Title");
+        let mut title = tile.title.clone();
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut title)
+                .char_limit(crate::pages::store::MAX_TEXT_CHARS)
+                .desired_width(f32::INFINITY),
+        );
+        if r.changed() {
+            let t_id = tid.clone();
+            self.page_edit_mutate_coalesced(r.id, move |p| {
+                if let Some(t) = tile_mut(p, &t_id) {
+                    t.title = title;
+                }
+            });
+        }
+        self.end_page_gesture_if(&r);
+        let mut show = tile.show_title;
+        if ui.checkbox(&mut show, "Show title").changed() {
+            self.page_edit_mutate(|p| {
+                if let Some(t) = tile_mut(p, &tid) {
+                    t.show_title = show;
+                }
+            });
+        }
+
+        // 2. Display style. A swap keeps bindings, colors and config.
+        let mut face = tile.face.0.clone();
+        egui::ComboBox::from_label("Display style")
+            .selected_text(spec.map_or("Display style not available", |s| s.label))
+            .show_ui(ui, |ui| {
+                for s in self.face_registry.iter() {
+                    ui.selectable_value(&mut face, s.id.to_string(), s.label);
+                }
+            });
+        if face != tile.face.0 {
+            self.page_edit_mutate(|p| {
+                if let Some(t) = tile_mut(p, &tid) {
+                    t.face = FaceId(face);
+                }
+            });
+        }
+
+        // 3. Sensors: one chip per binding. Bindings the style ignores stay, greyed.
+        ui.add_space(SPACE_SM);
+        ui.label(RichText::new("Sensors").strong());
+        let picker = self.picker_cache_for(id);
+        let kind_of = |path: &str| picker.kinds.get(path).copied();
+        let infos: Vec<BindingInfo> = tile
+            .bindings
+            .iter()
+            .map(|b| BindingInfo {
+                role: b.role,
+                kind: match &b.selector {
+                    SensorSelector::Exact { path } => kind_of(path),
+                    SensorSelector::Pattern { .. } => None,
+                },
+            })
+            .collect();
+        let ignored = spec.map_or_else(
+            || (0..tile.bindings.len()).collect(),
+            |s| ignored_bindings(&s.caps, &infos),
+        );
+        let mut remove_binding: Option<usize> = None;
+        let mut recolor: Option<(usize, [u8; 3], egui::Id)> = None;
+        let colors = spec.is_some_and(|s| matches!(s.caps.sensors, SensorsCap::Accepts { .. }));
+        if tile.bindings.is_empty() {
+            ui.label(RichText::new("No sensors").weak());
+        }
+        for (i, b) in tile.bindings.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                if colors {
+                    // The color sits on the binding, so a face swap never changes it. A
+                    // pattern color covers every member without its own color.
+                    let mut c = b.color.map_or([128, 128, 128], |c| [c.r, c.g, c.b]);
+                    let r = ui.color_edit_button_srgb(&mut c);
+                    if r.changed() {
+                        recolor = Some((i, c, r.id));
+                    }
+                }
+                let role = match b.role {
+                    BindingRole::Primary => "",
+                    BindingRole::Total => "Total: ",
+                    BindingRole::LowPriority => "Low priority: ",
+                };
+                let text = match &b.selector {
+                    SensorSelector::Exact { path } => b.label.clone().unwrap_or(path.clone()),
+                    SensorSelector::Pattern { expr } => {
+                        format!("{} (pattern)", b.label.as_deref().unwrap_or(expr))
+                    }
+                };
+                let mut rt = RichText::new(format!("{role}{text}"));
+                let is_ignored = ignored.contains(&i);
+                if is_ignored {
+                    rt = rt.weak();
+                }
+                ui.label(rt);
+                if is_ignored {
+                    ui.label(RichText::new("Not shown by this style").weak().small());
+                }
+                if ui.small_button("Remove").clicked() {
+                    remove_binding = Some(i);
+                }
+            });
+        }
+        if let Some((i, [r, g, b], key)) = recolor {
+            let t_id = tid.clone();
+            self.page_edit_mutate_coalesced(key, move |p| {
+                if let Some(t) = tile_mut(p, &t_id)
+                    && let Some(binding) = t.bindings.get_mut(i)
+                {
+                    binding.color = Some(crate::pages::model::Rgb { r, g, b });
+                }
+            });
+        }
+        if let Some(i) = remove_binding {
+            self.page_edit_mutate(|p| {
+                if let Some(t) = tile_mut(p, &tid)
+                    && i < t.bindings.len()
+                {
+                    t.bindings.remove(i);
+                }
+            });
+        }
+
+        // 4. Add sensor: role, search, kind filter from the face capabilities, custom pattern.
+        let mut add: Option<(SensorSelector, BindingRole)> = None;
+        if let Some(caps) = spec.map(|s| s.caps)
+            && matches!(caps.sensors, SensorsCap::Accepts { .. })
+        {
+            if (self.picker_bind_target == BindingRole::Total && !caps.total)
+                || (self.picker_bind_target == BindingRole::LowPriority && !caps.low_priority)
+            {
+                self.picker_bind_target = BindingRole::Primary;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Add as");
+                ui.selectable_value(&mut self.picker_bind_target, BindingRole::Primary, "Sensor");
+                if caps.total {
+                    ui.selectable_value(&mut self.picker_bind_target, BindingRole::Total, "Total");
+                }
+                if caps.low_priority {
+                    ui.selectable_value(
+                        &mut self.picker_bind_target,
+                        BindingRole::LowPriority,
+                        "Low priority",
+                    );
+                }
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.picker_search)
+                    .hint_text("Search sensors")
+                    .desired_width(f32::INFINITY),
+            );
+            let q = self.picker_search.trim().to_ascii_lowercase();
+            let role = self.picker_bind_target;
+            egui::ScrollArea::vertical()
+                .id_salt("page_drawer_picker")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for d in picker
+                        .entries
+                        .iter()
+                        .filter(|d| picker_accepts(&caps, d.kind))
+                        .filter(|d| q.is_empty() || d.key.contains(&q))
+                        .take(200)
+                    {
+                        if ui
+                            .selectable_label(false, format!("+ {}", d.label))
+                            .on_hover_text(d.path.as_str())
+                            .clicked()
+                        {
+                            add = Some((
+                                SensorSelector::Exact {
+                                    path: d.path.clone(),
+                                },
+                                role,
+                            ));
+                        }
+                    }
+                });
+            ui.label("Custom pattern");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.picker_pattern)
+                        .char_limit(crate::pages::store::MAX_PATH_CHARS)
+                        .hint_text("network/*/rx_bps !network/lo*/*")
+                        .desired_width(200.0),
+                );
+                let expr = self.picker_pattern.trim().to_string();
+                let parsed = crate::pages::patterns::Pattern::parse(&expr);
+                if ui
+                    .add_enabled(parsed.is_ok(), egui::Button::new("Add"))
+                    .clicked()
+                {
+                    add = Some((SensorSelector::Pattern { expr }, role));
+                }
+            });
+        }
+        if let Some((selector, role)) = add {
+            self.page_edit_mutate(|p| {
+                let Some(bid) = fresh_ids(p, 1).pop() else {
+                    return;
+                };
+                if let Some(t) = tile_mut(p, &tid)
+                    && t.bindings.len() < crate::pages::store::MAX_BINDINGS_PER_TILE
+                {
+                    if role == BindingRole::Total {
+                        // One Total, as the legacy drawer did.
+                        t.bindings.retain(|b| b.role != BindingRole::Total);
+                    }
+                    if !t
+                        .bindings
+                        .iter()
+                        .any(|b| b.role == role && b.selector == selector)
+                    {
+                        t.bindings.push(SensorBinding {
+                            id: bid,
+                            selector,
+                            role,
+                            ..SensorBinding::default()
+                        });
+                    }
+                }
+            });
+        }
+
+        // 5. Generic option blocks, each shown only when the face declares it.
+        let Some(spec) = spec else {
+            return true;
+        };
+        let caps = spec.caps;
+        let cfg = &tile.face_config;
+        if caps.legend {
+            let mut legend = cfg.legend.unwrap_or(false);
+            if ui.checkbox(&mut legend, "Show legend").changed() {
+                self.page_edit_mutate(|p| {
+                    if let Some(t) = tile_mut(p, &tid) {
+                        t.face_config.legend = Some(legend);
+                    }
+                });
+            }
+        }
+        if caps.range {
+            let mut range = cfg.range.unwrap_or(RangeConfig {
+                auto: true,
+                from: 0.0,
+                to: 100.0,
+            });
+            let before = range;
+            ui.checkbox(&mut range.auto, "Automatic range");
+            let mut gesture: Option<egui::Response> = None;
+            if !range.auto {
+                ui.horizontal(|ui| {
+                    ui.label("From");
+                    let a = ui.add(egui::DragValue::new(&mut range.from).speed(1.0));
+                    ui.label("To");
+                    let b = ui.add(egui::DragValue::new(&mut range.to).speed(1.0));
+                    gesture = Some(if a.changed() || a.drag_stopped() || a.lost_focus() {
+                        a
+                    } else {
+                        b
+                    });
+                });
+            }
+            if !range.auto {
+                // From stays below To: the edited field gives way, so a Save never fails on
+                // the range.
+                if range.from >= range.to {
+                    if range.to == before.to {
+                        range.from = range.to - 1.0;
+                    } else {
+                        range.to = range.from + 1.0;
+                    }
+                }
+            }
+            if range != before {
+                if range.auto != before.auto {
+                    self.page_edit_mutate(|p| {
+                        if let Some(t) = tile_mut(p, &tid) {
+                            t.face_config.range = Some(range);
+                        }
+                    });
+                } else if let Some(r) = &gesture {
+                    let t_id = tid.clone();
+                    self.page_edit_mutate_coalesced(r.id, move |p| {
+                        if let Some(t) = tile_mut(p, &t_id) {
+                            t.face_config.range = Some(range);
+                        }
+                    });
+                }
+            }
+            if let Some(r) = &gesture {
+                self.end_page_gesture_if(r);
+            }
+        }
+        if caps.columns == ColumnsCap::Count {
+            let mut n = match &cfg.columns {
+                Some(ColumnsConfig::Count { n }) => *n,
+                _ => 0,
+            };
+            let before = n;
+            let r = ui
+                .horizontal(|ui| {
+                    ui.label("Columns (0 = auto)");
+                    ui.add(egui::DragValue::new(&mut n).range(0..=12))
+                })
+                .inner;
+            if n != before {
+                self.page_edit_mutate_coalesced(r.id, |p| {
+                    if let Some(t) = tile_mut(p, &tid) {
+                        t.face_config.columns = Some(ColumnsConfig::Count { n });
+                    }
+                });
+            }
+            self.end_page_gesture_if(&r);
+        }
+        if caps.nests {
+            let current = cfg.nested_face.clone().map(|f| f.0).unwrap_or_default();
+            let mut nested = current.clone();
+            let label = self
+                .face_registry
+                .get(&nested)
+                .map_or("Default", |s| s.label);
+            egui::ComboBox::from_label("Nested style")
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for s in crate::pages::editor_api::nestable_faces(&self.face_registry) {
+                        ui.selectable_value(&mut nested, s.id.to_string(), s.label);
+                    }
+                });
+            if nested != current {
+                self.page_edit_mutate(|p| {
+                    if let Some(t) = tile_mut(p, &tid) {
+                        t.face_config.nested_face = Some(FaceId(nested));
+                    }
+                });
+            }
+        }
+        for opt in spec.style_options {
+            let key = opt.key();
+            let value = cfg.style.get(key);
+            match *opt {
+                StyleOption::Toggle { label, default, .. } => {
+                    let mut v = value
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(default);
+                    if ui.checkbox(&mut v, label).changed() {
+                        self.page_edit_mutate(|p| {
+                            if let Some(t) = tile_mut(p, &tid) {
+                                t.face_config.style.insert(key.to_string(), v.into());
+                            }
+                        });
+                    }
+                }
+                StyleOption::Choice { label, values, .. } => {
+                    let cur = value
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_else(|| values.first().copied().unwrap_or(""))
+                        .to_string();
+                    let mut v = cur.clone();
+                    egui::ComboBox::from_label(label)
+                        .selected_text(v.clone())
+                        .show_ui(ui, |ui| {
+                            for choice in values {
+                                ui.selectable_value(&mut v, (*choice).to_string(), *choice);
+                            }
+                        });
+                    if v != cur {
+                        self.page_edit_mutate(|p| {
+                            if let Some(t) = tile_mut(p, &tid) {
+                                t.face_config.style.insert(key.to_string(), v.into());
+                            }
+                        });
+                    }
+                }
+                StyleOption::Slider {
+                    label, min, max, ..
+                } => {
+                    let cur = value
+                        .and_then(serde_json::Value::as_f64)
+                        .map_or(min, |f| f as f32);
+                    let mut v = cur;
+                    let r = ui.add(egui::Slider::new(&mut v, min..=max).text(label));
+                    if (v - cur).abs() > f32::EPSILON {
+                        self.page_edit_mutate_coalesced(r.id, |p| {
+                            if let Some(t) = tile_mut(p, &tid) {
+                                t.face_config.style.insert(key.to_string(), v.into());
+                            }
+                        });
+                    }
+                    self.end_page_gesture_if(&r);
+                }
+            }
+        }
+
+        // 6. Update interval.
+        let mut ms = tile.min_update_ms;
+        ui.label("Update interval (ms, 0 = every sample)");
+        let r = ui.add(
+            egui::Slider::new(&mut ms, 0..=crate::pages::migrate::MAX_MIN_UPDATE_MS).step_by(100.0),
+        );
+        if ms != tile.min_update_ms {
+            self.page_edit_mutate_coalesced(r.id, |p| {
+                if let Some(t) = tile_mut(p, &tid) {
+                    t.min_update_ms = ms;
+                }
+            });
+        }
+        self.end_page_gesture_if(&r);
+
+        ui.add_space(SPACE_SM);
+        ui.separator();
+        if ui.button("Remove tile").clicked() {
+            self.page_edit_mutate(|p| crate::pages::edit::remove_tile(p, &tid));
+            return false;
+        }
+        true
+    }
+
+    fn draw_summary_view(&mut self, ui: &mut egui::Ui, accent: Color32) {
         let popout = self.app.theme.resolve_popout(true, self.gaming_mode.active);
         let positional =
             popout.positional_palette || self.app.theme.display_mode == DisplayMode::Color;
@@ -3891,17 +4405,19 @@ impl GuiApp {
                 hig_view_header(ui, "Dashboard", dash_sub, accent);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                let editing = self.dashboard_mode == 2;
+                let editing = self.page_editor.is_editing();
                 if ui
                     .selectable_label(editing, "Edit")
-                    .on_hover_text("Add, reorder, remove, or configure Pro telemetry tiles")
+                    .on_hover_text("Add, reorder, remove, or configure the Pro telemetry tiles")
                     .clicked()
-                    && self.toggle_dashboard_edit()
                 {
-                    dirty = true;
+                    self.toggle_page_edit();
                 }
             });
         });
+        if self.page_editor.is_editing() {
+            self.draw_page_edit_toolbar(ui, accent);
+        }
 
         let snap = Arc::clone(&self.snapshot);
         let health = HealthScoring::evaluate_snapshot(&snap);
@@ -4608,286 +5124,607 @@ impl GuiApp {
                     }
                 });
 
-                // Section 4: Composable Power-User Workspace (`KDE Face x Sensor` Grid)
-                if self.dashboard_mode >= 1 {
-                    ui.add_space(SPACE_MD);
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.vertical(|ui| {
-                                hig_card_header(
-                                    ui,
-                                    "Pro Telemetry Workspace",
-                                    "Customizable multi-face sensor tiles powered by live SnapshotHub telemetry.",
-                                    accent,
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::TOP),
-                                |ui| {
-                                    if !self.page_edit.active {
-                                        if ui.button("Edit Pro Tiles").clicked() {
-                                            self.page_edit.begin(self.app.page_engine.clone());
-                                            self.dashboard_mode = 2;
-                                        }
-                                    } else {
-                                        if ui.button("Done & Save Layout").clicked() {
-                                            self.app.page_engine = self.page_edit.commit();
-                                            self.editing_tile_id = None;
-                                            self.dashboard_mode = 1;
-                                            dirty = true;
-                                        }
-                                        if ui.button("Cancel Edits").clicked() {
-                                            self.app.page_engine = self.page_edit.cancel();
-                                            self.editing_tile_id = None;
-                                            self.dashboard_mode = 1;
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                self.page_edit.can_undo(),
-                                                egui::Button::new("Undo"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.page_edit.undo();
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                self.page_edit.can_redo(),
-                                                egui::Button::new("Redo"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.page_edit.redo();
-                                        }
-                                        if ui.button("Reset Default").clicked() {
-                                            self.page_edit.reset_to_default();
-                                            self.editing_tile_id = None;
-                                        }
-                                    }
-                                },
-                            );
-                        });
-
-                        if self.page_edit.active {
-                            let discovered = SensorRegistry::discover(&self.snapshot);
-                            egui::Frame::new()
-                                .fill(ui.visuals().faint_bg_color)
-                                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::same(SPACE_MD as i8))
-                                .show(ui, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("New Tile Title:");
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.add_tile_title)
-                                                .desired_width(130.0),
-                                        );
-                                        ui.label("Face:");
-                                        egui::ComboBox::from_id_salt("add_face_combo")
-                                            .selected_text(
-                                                FaceKind::ALL[self
-                                                    .add_tile_face_idx
-                                                    .min(FaceKind::ALL.len() - 1)]
-                                                .label(),
-                                            )
-                                            .show_ui(ui, |ui| {
-                                                for (i, fk) in FaceKind::ALL.iter().enumerate() {
-                                                    ui.selectable_value(
-                                                        &mut self.add_tile_face_idx,
-                                                        i,
-                                                        fk.label(),
-                                                    );
-                                                }
-                                            });
-                                        ui.label("Sensor:");
-                                        if !discovered.is_empty() {
-                                            let safe_idx =
-                                                self.add_tile_sensor_idx.min(discovered.len() - 1);
-                                            egui::ComboBox::from_id_salt("add_sensor_combo")
-                                                .selected_text(discovered[safe_idx].label.as_str())
-                                                .show_ui(ui, |ui| {
-                                                    for (i, d) in discovered.iter().enumerate() {
-                                                        ui.selectable_value(
-                                                            &mut self.add_tile_sensor_idx,
-                                                            i,
-                                                            format!(
-                                                                "{} [{}]",
-                                                                d.label,
-                                                                d.path.as_path_string()
-                                                            ),
-                                                        );
-                                                    }
-                                                });
-                                            if ui.button("+ Add Tile").clicked() {
-                                                let fk = FaceKind::ALL[self
-                                                    .add_tile_face_idx
-                                                    .min(FaceKind::ALL.len() - 1)];
-                                                let sp = discovered[safe_idx].path.clone();
-                                                let title = self.add_tile_title.trim();
-                                                let final_title = if title.is_empty() {
-                                                    discovered[safe_idx].label.as_str()
-                                                } else {
-                                                    title
-                                                };
-                                                let new_id =
-                                                    self.page_edit.add_tile(final_title, fk, sp);
-                                                self.editing_tile_id = Some(new_id);
-                                            }
-                                        }
-                                    });
-                                });
-                            ui.add_space(SPACE_SM);
-                        }
-                    });
-
-                    ui.add_space(SPACE_SM);
-
-                    let tiles_snapshot = self.page_edit.current.tiles.clone();
-                    let mut remove_id: Option<CompactString> = None;
-                    let mut move_up_id: Option<CompactString> = None;
-                    let mut move_down_id: Option<CompactString> = None;
-                    let mut configure_id: Option<CompactString> = None;
-
-                    let mut rows: Vec<Vec<DashboardTile>> = Vec::new();
-                    let mut pending_half: Option<DashboardTile> = None;
-                    for tile in tiles_snapshot {
-                        if tile.col_span >= 2 {
-                            if let Some(prev) = pending_half.take() {
-                                rows.push(vec![prev]);
-                            }
-                            rows.push(vec![tile]);
-                        } else if let Some(prev) = pending_half.take() {
-                            rows.push(vec![prev, tile]);
-                        } else {
-                            pending_half = Some(tile);
-                        }
-                    }
-                    if let Some(last) = pending_half {
-                        rows.push(vec![last]);
-                    }
-
-                    for row in rows {
-                        if row.len() == 1 && row[0].col_span >= 2 {
-                            let tile = &row[0];
-                            self.draw_single_dashboard_tile(
-                                ui,
-                                tile,
-                                positional,
-                                accent,
-                                &mut configure_id,
-                                &mut move_up_id,
-                                &mut move_down_id,
-                                &mut remove_id,
-                            );
-                            ui.add_space(SPACE_SM);
-                        } else {
-                            ui.columns(2, |cols| {
-                                for (c_idx, tile) in row.iter().enumerate() {
-                                    if let Some(col_ui) = cols.get_mut(c_idx) {
-                                        self.draw_single_dashboard_tile(
-                                            col_ui,
-                                            tile,
-                                            positional,
-                                            accent,
-                                            &mut configure_id,
-                                            &mut move_up_id,
-                                            &mut move_down_id,
-                                            &mut remove_id,
-                                        );
-                                    }
-                                }
-                            });
-                            ui.add_space(SPACE_SM);
-                        }
-                    }
-
-                    if let Some(tid) = configure_id {
-                        self.editing_tile_id =
-                            if self.editing_tile_id.as_deref() == Some(tid.as_str()) {
-                                None
-                            } else {
-                                self.app.process_table.inspector_open = false;
-                                Some(tid)
-                            };
-                    }
-                    if let Some(tid) = move_up_id {
-                        self.page_edit.move_tile_up(tid.as_str());
-                    }
-                    if let Some(tid) = move_down_id {
-                        self.page_edit.move_tile_down(tid.as_str());
-                    }
-                    if let Some(tid) = remove_id {
-                        if self.editing_tile_id.as_deref() == Some(tid.as_str()) {
-                            self.editing_tile_id = None;
-                        }
-                        self.page_edit.remove_tile(tid.as_str());
-                    }
-                }
+                // Section 4: the Pro telemetry tiles, drawn from the Dashboard page. The page's
+                // own Title row ("Pro Telemetry Workspace" after the migration) is the heading,
+                // so no separate header card draws above it.
+                ui.add_space(SPACE_MD);
+                self.draw_dashboard_page(ui, positional, accent);
             });
 
         if let Some(key) = inspect_action_target {
             self.app.process_table.selected_key = Some(key);
             self.app.process_table.inspector_open = true;
-            self.editing_tile_id = None;
+            self.page_drawer = None;
         }
         if let Some((key, name)) = throttle_action_target {
             self.request_process_action(vec![(key, name)], ProcAction::SetPriority, Some(10));
         }
-
-        dirty
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_single_dashboard_tile(
+    /// Draws the Dashboard page rows from the cached view-model. Reads only; no expansion and
+    /// no page clone per frame. In Editing it adds the edit chrome (row, column and section
+    /// controls, drag handles) and applies the collected actions after the loop.
+    fn draw_dashboard_page(&mut self, ui: &mut egui::Ui, positional: bool, accent: Color32) {
+        use crate::pages::view::ResolvedRow;
+        let view = Arc::clone(&self.page_view);
+        let editing = self.page_editor.is_editing();
+        if let Some(w) = &self.page_save_warning {
+            ui.colored_label(ui.visuals().warn_fg_color, w.as_str());
+        }
+        let mut ops: Vec<PageEditOp> = Vec::new();
+        for (ri, row) in view.rows.iter().enumerate() {
+            let Some(row_id) = view.row_ids.get(ri) else {
+                continue;
+            };
+            if editing {
+                self.draw_edit_row(ui, row_id, row, positional, accent, &mut ops);
+                ui.add_space(SPACE_SM);
+                continue;
+            }
+            match row {
+                ResolvedRow::Title(text) => {
+                    ui.label(RichText::new(text.as_str()).strong().color(accent));
+                    ui.add_space(SPACE_SM);
+                }
+                ResolvedRow::Tiles(cols) => {
+                    if cols.is_empty() {
+                        continue;
+                    }
+                    self.draw_tiles_row(ui, cols, positional, accent, &mut ops);
+                    ui.add_space(SPACE_SM);
+                }
+            }
+        }
+        if editing && view.rows.is_empty() {
+            ui.label(RichText::new("This page has no rows. Use Add Row or Add Title.").weak());
+        }
+        self.apply_page_edit_ops(ops);
+    }
+
+    /// One row in Editing: an outlined drop zone with a drag handle and the row controls.
+    fn draw_edit_row(
         &mut self,
         ui: &mut egui::Ui,
-        tile: &DashboardTile,
+        row_id: &crate::pages::model::NodeId,
+        row: &crate::pages::view::ResolvedRow,
         positional: bool,
         accent: Color32,
-        configure_id: &mut Option<CompactString>,
-        move_up_id: &mut Option<CompactString>,
-        move_down_id: &mut Option<CompactString>,
-        remove_id: &mut Option<CompactString>,
+        ops: &mut Vec<PageEditOp>,
     ) {
-        hig_card(ui, |ui| {
+        use crate::pages::view::ResolvedRow;
+        let selected = self.selected_row.as_ref() == Some(row_id);
+        let stroke = if selected {
+            egui::Stroke::new(1.5, accent)
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        let frame = egui::Frame::new()
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(6));
+        let zone = frame.show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if tile.config.show_title || self.page_edit.active {
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        let subtitle = tile
-                            .sensors
-                            .first()
-                            .map(|sp| human_sensor_subtitle(sp, &self.snapshot))
-                            .unwrap_or_else(|| tile.face.label().to_string());
-                        hig_card_header(ui, tile.title.as_str(), &subtitle, accent);
-                    });
-                    if self.page_edit.active {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            if ui.small_button("x").on_hover_text("Remove tile").clicked() {
-                                *remove_id = Some(tile.id.clone());
-                            }
-                            if ui.small_button("v").on_hover_text("Move down").clicked() {
-                                *move_down_id = Some(tile.id.clone());
-                            }
-                            if ui.small_button("^").on_hover_text("Move up").clicked() {
-                                *move_up_id = Some(tile.id.clone());
-                            }
-                            let is_cfg = self.editing_tile_id.as_ref() == Some(&tile.id);
-                            if ui.selectable_label(is_cfg, "Configure").clicked() {
-                                *configure_id = Some(tile.id.clone());
-                            }
+            ui.horizontal(|ui| {
+                ui.dnd_drag_source(
+                    egui::Id::unique(("nexus_page_row_drag", row_id.as_str())),
+                    RowDrag(row_id.clone()),
+                    |ui| {
+                        ui.label(RichText::new("Drag row").weak());
+                    },
+                )
+                .response
+                .on_hover_text("Drag onto another row to move this row there");
+                let label = match row {
+                    ResolvedRow::Title(_) => "Title row",
+                    ResolvedRow::Tiles(_) => "Row",
+                };
+                if ui
+                    .selectable_label(selected, label)
+                    .on_hover_text("Add Row and Add Title insert below the selected row")
+                    .clicked()
+                {
+                    ops.push(PageEditOp::SelectRow(row_id.clone()));
+                }
+                if matches!(row, ResolvedRow::Tiles(_)) && ui.small_button("Add column").clicked() {
+                    ops.push(PageEditOp::AddColumn(row_id.clone()));
+                }
+                if ui.small_button("Remove row").clicked() {
+                    ops.push(PageEditOp::RemoveRow(row_id.clone()));
+                }
+            });
+            match row {
+                ResolvedRow::Title(text) => {
+                    let mut t = text.clone();
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut t)
+                            .char_limit(crate::pages::store::MAX_TEXT_CHARS)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if r.changed() {
+                        let rid = row_id.clone();
+                        self.page_edit_mutate_coalesced(r.id, move |p| {
+                            crate::pages::edit::set_title_text(p, &rid, &t);
                         });
+                    }
+                    self.end_page_gesture_if(&r);
+                }
+                ResolvedRow::Tiles(cols) => {
+                    if cols.is_empty() {
+                        ui.label(RichText::new("No columns. Use Add column.").weak());
+                    } else {
+                        self.draw_tiles_row(ui, cols, positional, accent, ops);
+                    }
+                }
+            }
+        });
+        if let Some(p) = release_payload::<RowDrag>(&zone.response)
+            && p.0 != *row_id
+        {
+            ops.push(PageEditOp::MoveRow {
+                id: p.0.clone(),
+                target: row_id.clone(),
+            });
+        }
+    }
+
+    /// The columns of a Tiles row: `ui.columns` for equal weights (parity), weighted widths
+    /// otherwise.
+    fn draw_tiles_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        cols: &[crate::pages::view::ResolvedColumn],
+        positional: bool,
+        accent: Color32,
+        ops: &mut Vec<PageEditOp>,
+    ) {
+        use crate::pages::view::{column_widths, equal_weights};
+        match cols.len() {
+            0 => {}
+            1 => self.draw_page_column(ui, &cols[0], positional, accent, ops),
+            n if equal_weights(cols) => {
+                ui.columns(n, |uis| {
+                    for (col, col_ui) in cols.iter().zip(uis.iter_mut()) {
+                        self.draw_page_column(col_ui, col, positional, accent, ops);
                     }
                 });
             }
+            _ => {
+                let mut weights = [1u8; crate::pages::store::MAX_COLUMNS_PER_ROW];
+                for (w, c) in weights.iter_mut().zip(cols.iter()) {
+                    *w = c.weight;
+                }
+                let k = cols.len().min(weights.len());
+                let spacing = ui.spacing().item_spacing.x;
+                let (widths, n) = column_widths(&weights[..k], ui.available_width(), spacing);
+                ui.horizontal_top(|ui| {
+                    for (col, width) in cols.iter().zip(widths.iter()).take(n) {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(*width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(*width);
+                                self.draw_page_column(ui, col, positional, accent, ops);
+                            },
+                        );
+                    }
+                });
+            }
+        }
+    }
 
-            let expanded: Vec<(SensorPath, CompactString)> = tile
-                .sensors
-                .iter()
-                .flat_map(|sp| sp.expand(&self.snapshot))
-                .collect();
-            self.draw_tile_face_body(ui, tile, tile.face, &expanded, positional, accent, false);
+    fn draw_page_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        col: &crate::pages::view::ResolvedColumn,
+        positional: bool,
+        accent: Color32,
+        ops: &mut Vec<PageEditOp>,
+    ) {
+        if !self.page_editor.is_editing() {
+            let mut first = true;
+            for tile in col.sections.iter().flatten() {
+                if !first {
+                    ui.add_space(SPACE_SM);
+                }
+                first = false;
+                self.draw_page_tile(ui, tile, positional, accent);
+            }
+            return;
+        }
+
+        // Editing: column controls, then each section as a tile drop zone.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Width").weak());
+            let mut w = col.weight;
+            let r = ui
+                .add(egui::DragValue::new(&mut w).range(1..=12))
+                .on_hover_text("Relative column width, 1 to 12");
+            if w != col.weight {
+                let cid = col.id.clone();
+                self.page_edit_mutate_coalesced(r.id, move |p| {
+                    crate::pages::edit::set_column_weight(p, &cid, w);
+                });
+            }
+            self.end_page_gesture_if(&r);
+            if ui.small_button("Add section").clicked() {
+                ops.push(PageEditOp::AddSection(col.id.clone()));
+            }
+            if ui.small_button("Remove column").clicked() {
+                ops.push(PageEditOp::RemoveColumn(col.id.clone()));
+            }
+        });
+        if col.sections.is_empty() {
+            ui.label(RichText::new("No sections. Use Add section.").weak());
+        }
+        for (tiles, sid) in col.sections.iter().zip(col.section_ids.iter()) {
+            let frame = egui::Frame::new()
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(4));
+            let mut tile_drop = false;
+            let zone = frame.show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if tiles.is_empty() {
+                    ui.label(RichText::new("Empty section. Drop a tile here.").weak());
+                }
+                for tile in tiles {
+                    let selected =
+                        matches!(&self.page_drawer, Some(PageDrawer::Tile(t)) if *t == tile.id);
+                    ui.horizontal(|ui| {
+                        ui.dnd_drag_source(
+                            egui::Id::unique(("nexus_page_tile_drag", tile.id.as_str())),
+                            TileDrag(tile.id.clone()),
+                            |ui| {
+                                ui.label(RichText::new("Drag tile").weak());
+                            },
+                        )
+                        .response
+                        .on_hover_text("Drag onto a tile or a section to move this tile");
+                        if ui.selectable_label(selected, "Configure").clicked() {
+                            ops.push(PageEditOp::SelectTile(tile.id.clone()));
+                        }
+                    });
+                    let inner = ui.scope(|ui| self.draw_page_tile(ui, tile, positional, accent));
+                    let rect = inner.response.rect;
+                    let resp = ui.interact(
+                        rect,
+                        egui::Id::unique(("nexus_page_tile_select", tile.id.as_str())),
+                        egui::Sense::click(),
+                    );
+                    if selected {
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(8),
+                            egui::Stroke::new(2.0, accent),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    if resp.clicked() {
+                        ops.push(PageEditOp::SelectTile(tile.id.clone()));
+                    }
+                    if let Some(p) = release_payload::<TileDrag>(&resp) {
+                        tile_drop = true;
+                        if p.0 != tile.id {
+                            ops.push(PageEditOp::MoveTile {
+                                id: p.0.clone(),
+                                section: sid.clone(),
+                                before: Some(tile.id.clone()),
+                            });
+                        }
+                    }
+                    ui.add_space(SPACE_SM);
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Add tile").clicked() {
+                        ops.push(PageEditOp::AddTile(sid.clone()));
+                    }
+                    if ui.small_button("Remove section").clicked() {
+                        ops.push(PageEditOp::RemoveSection(sid.clone()));
+                    }
+                });
+            });
+            if !tile_drop && let Some(p) = release_payload::<TileDrag>(&zone.response) {
+                ops.push(PageEditOp::MoveTile {
+                    id: p.0.clone(),
+                    section: sid.clone(),
+                    before: None,
+                });
+            }
+            ui.add_space(SPACE_SM);
+        }
+    }
+
+    /// Applies the edit actions collected while drawing. Each is one staged mutation and one
+    /// undo entry. Drag moves run here, on release only.
+    fn apply_page_edit_ops(&mut self, ops: Vec<PageEditOp>) {
+        use crate::pages::edit as ed;
+        for op in ops {
+            match op {
+                PageEditOp::SelectRow(id) => {
+                    self.selected_row = if self.selected_row.as_ref() == Some(&id) {
+                        None
+                    } else {
+                        Some(id)
+                    };
+                }
+                PageEditOp::SelectTile(id) => {
+                    self.app.process_table.inspector_open = false;
+                    self.page_drawer = Some(PageDrawer::Tile(id));
+                }
+                PageEditOp::RemoveRow(id) => {
+                    self.page_edit_mutate(|p| ed::remove_row(p, &id));
+                }
+                PageEditOp::MoveRow { id, target } => {
+                    self.page_edit_mutate(|p| {
+                        ed::row_index(p, &target).is_some_and(|to| ed::move_row(p, &id, to))
+                    });
+                }
+                PageEditOp::AddColumn(row) => {
+                    self.page_edit_mutate(|p| ed::add_column(p, &row));
+                }
+                PageEditOp::RemoveColumn(id) => {
+                    self.page_edit_mutate(|p| ed::remove_column(p, &id));
+                }
+                PageEditOp::AddSection(col) => {
+                    self.page_edit_mutate(|p| ed::add_section(p, &col));
+                }
+                PageEditOp::RemoveSection(id) => {
+                    self.page_edit_mutate(|p| ed::remove_section(p, &id));
+                }
+                PageEditOp::AddTile(sec) => {
+                    if let Some(Some(id)) =
+                        self.page_edit_mutate(|p| ed::add_tile(p, &sec, ed::new_tile()))
+                    {
+                        self.page_drawer = Some(PageDrawer::Tile(id));
+                    }
+                }
+                PageEditOp::MoveTile {
+                    id,
+                    section,
+                    before,
+                } => {
+                    self.page_edit_mutate(|p| ed::move_tile(p, &id, &section, before.as_ref()));
+                }
+            }
+        }
+        self.drop_stale_page_selection();
+    }
+
+    /// Closes the tile drawer and clears the row selection when their node no longer exists
+    /// (after a remove, an undo or a redo).
+    fn drop_stale_page_selection(&mut self) {
+        let Some(page) = self.page_editor.session().map(|s| s.current()) else {
+            return;
+        };
+        if let Some(PageDrawer::Tile(id)) = &self.page_drawer
+            && crate::pages::edit::tile(page, id).is_none()
+        {
+            self.page_drawer = None;
+        }
+        if let Some(id) = &self.selected_row
+            && crate::pages::edit::row_index(page, id).is_none()
+        {
+            self.selected_row = None;
+        }
+    }
+
+    /// The edit toolbar (spec: exactly 5 controls plus a sixth "More" menu with Undo, Redo
+    /// and Reset to template).
+    fn draw_page_edit_toolbar(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        let dirty = self.page_editor.is_dirty();
+        let (can_undo, can_redo) = self
+            .page_editor
+            .session()
+            .map_or((false, false), |s| (s.can_undo(), s.can_redo()));
+        let tiles = self
+            .page_editor
+            .session()
+            .map_or(0, |s| crate::pages::edit::tile_count(s.current()));
+        let (mut save, mut discard, mut add_row, mut add_title, mut configure) =
+            (false, false, false, false, false);
+        let (mut undo, mut redo, mut reset) = (false, false, false);
+        let page_drawer_open = self.page_drawer == Some(PageDrawer::Page);
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(egui::Stroke::new(1.0, accent))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(SPACE_SM as i8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(if dirty {
+                            "Editing: unsaved changes"
+                        } else {
+                            "Editing"
+                        })
+                        .strong(),
+                    );
+                    save = ui
+                        .add_enabled(self.page_save_blocked.is_none(), egui::Button::new("Save"))
+                        .on_hover_text("Save the page and leave Edit")
+                        .clicked();
+                    discard = ui
+                        .button("Discard")
+                        .on_hover_text("Drop every change since Edit")
+                        .clicked();
+                    add_row = ui
+                        .button("Add Row")
+                        .on_hover_text("Insert a row below the selected row, or at the end")
+                        .clicked();
+                    add_title = ui.button("Add Title").clicked();
+                    configure = ui
+                        .selectable_label(page_drawer_open, "Configure Page")
+                        .clicked();
+                    ui.menu_button("More", |ui| {
+                        let cmd = if cfg!(target_os = "macos") {
+                            "Cmd"
+                        } else {
+                            "Ctrl"
+                        };
+                        if ui
+                            .add_enabled(
+                                can_undo,
+                                egui::Button::new("Undo").shortcut_text(format!("{cmd}+Z")),
+                            )
+                            .clicked()
+                        {
+                            undo = true;
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                can_redo,
+                                egui::Button::new("Redo").shortcut_text(format!("Shift+{cmd}+Z")),
+                            )
+                            .clicked()
+                        {
+                            redo = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Reset to template").clicked() {
+                            reset = true;
+                            ui.close();
+                        }
+                    });
+                });
+                if let Some(msg) = &self.page_save_blocked {
+                    ui.colored_label(ui.visuals().error_fg_color, msg.as_str());
+                }
+                if let Some(err) = &self.page_editor.error {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        format!("Could not save the page: {err}"),
+                    );
+                }
+                if tiles > crate::pages::edit::TILE_HINT_THRESHOLD {
+                    ui.label(
+                        RichText::new(format!(
+                            "This page has {tiles} tiles. Pages read best with 8 or fewer."
+                        ))
+                        .weak(),
+                    );
+                }
+            });
+        ui.add_space(SPACE_SM);
+
+        if save {
+            self.save_page_edit();
+            return;
+        }
+        if discard {
+            self.discard_page_edit();
+            return;
+        }
+        let after = self.selected_row.clone();
+        if add_row
+            && let Some(Some(id)) =
+                self.page_edit_mutate(|p| crate::pages::edit::add_row(p, after.as_ref()))
+        {
+            self.selected_row = Some(id);
+        }
+        if add_title
+            && let Some(Some(id)) = self.page_edit_mutate(|p| {
+                crate::pages::edit::add_title_row(p, after.as_ref(), "New title")
+            })
+        {
+            self.selected_row = Some(id);
+        }
+        if configure {
+            self.page_drawer = if page_drawer_open {
+                None
+            } else {
+                Some(PageDrawer::Page)
+            };
+        }
+        if undo {
+            self.page_edit_undo();
+        }
+        if redo {
+            self.page_edit_redo();
+        }
+        if reset {
+            // Staged like every edit: the Dashboard's default rows replace the rows, and Save
+            // or Discard decides. Undo brings the old rows back.
+            let (default_page, _) = crate::pages::store::migrated_dashboard(
+                &crate::faces::PageEngine::new_default_summary(),
+                &self.face_registry,
+            );
+            self.page_edit_mutate(|p| p.rows = default_page.rows);
+        }
+        self.drop_stale_page_selection();
+    }
+
+    /// The ConfirmLeave prompt: Save, Discard or Keep editing. Save and Discard then run the
+    /// intent; Keep editing drops it.
+    fn draw_page_confirm_leave(&mut self, ctx: &egui::Context) {
+        if !self.page_editor.is_confirming() {
+            return;
+        }
+        let (mut save, mut discard, mut keep) = (false, false, false);
+        let modal =
+            egui::Modal::new(egui::Id::unique("nexus_page_confirm_leave")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading("Save changes to this page?");
+                ui.add_space(SPACE_SM);
+                ui.label("Your edits are staged and not saved yet.");
+                ui.add_space(SPACE_SM);
+                ui.horizontal(|ui| {
+                    save = ui.button("Save").clicked();
+                    discard = ui.button("Discard").clicked();
+                    keep = ui.button("Keep editing").clicked();
+                });
+            });
+        if save {
+            self.save_page_edit();
+        } else if discard {
+            self.discard_page_edit();
+        } else if keep || modal.should_close() {
+            self.page_editor.keep_editing();
+        }
+    }
+
+    fn draw_page_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        tile: &crate::pages::view::ResolvedTile,
+        positional: bool,
+        accent: Color32,
+    ) {
+        hig_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if tile.show_title {
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        hig_card_header(ui, tile.title.as_str(), &tile.subtitle, accent);
+                    });
+                });
+            }
+            match &tile.legacy {
+                // Every binding matched nothing: say so instead of letting the face drawer fall
+                // back to CPU data.
+                Some(_) if tile.all_sensors_missing() => {
+                    ui.label(RichText::new("Missing sensor").weak());
+                }
+                Some(lt) => {
+                    self.draw_tile_face_body(
+                        ui,
+                        lt,
+                        lt.face,
+                        &tile.members,
+                        positional,
+                        accent,
+                        false,
+                    );
+                }
+                None => {
+                    ui.label(RichText::new("Display style not available").weak());
+                }
+            }
         });
     }
 
@@ -6372,7 +7209,7 @@ impl GuiApp {
                                                     .selection
                                                     .primary()
                                                     .copied();
-                                                self.editing_tile_id = None;
+                                                self.page_drawer = None;
                                             }
                                             if resp.double_clicked() {
                                                 self.app.process_table.inspector_open = true;
@@ -6937,7 +7774,7 @@ impl GuiApp {
                     self.app.process_table.selected_key = Some(k);
                     self.app.process_table.inspector_open = true;
                     self.app.process_table.details_open = true;
-                    self.editing_tile_id = None;
+                    self.page_drawer = None;
                 }
             }
             ProcessRowAction::Quit
@@ -7774,12 +8611,14 @@ impl GuiApp {
                             self.scrub_index = Some(cur_idx);
                             if let Some(f) = self.flight_recorder.get(cur_idx) {
                                 self.snapshot = Arc::clone(f);
+                                self.refresh_page_view(false);
                             }
                         }
                         if ui.button("Resume Live").clicked() {
                             self.scrub_index = None;
                             if let Some(last) = self.flight_recorder.last() {
                                 self.snapshot = Arc::clone(last);
+                                self.refresh_page_view(false);
                             }
                         }
                         if ui.button("Capture & Diff Now").clicked() {
@@ -9323,8 +10162,12 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 IpcCommand::ToggleGamingMode => self.toggle_gaming_mode(),
                 IpcCommand::ReadTelemetry => {}
                 IpcCommand::Quit => {
-                    self.on_shutdown();
-                    event_loop.exit();
+                    if self.quit_allowed() {
+                        self.on_shutdown();
+                        event_loop.exit();
+                    } else {
+                        self.activate_main_window();
+                    }
                 }
             },
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -9353,8 +10196,12 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         w.request_redraw();
                     }
                 } else if menu_id == quit_id {
-                    self.on_shutdown();
-                    event_loop.exit();
+                    if self.quit_allowed() {
+                        self.on_shutdown();
+                        event_loop.exit();
+                    } else {
+                        self.activate_main_window();
+                    }
                 }
             }
         }
@@ -9486,9 +10333,12 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     } else {
                         event_loop.set_control_flow(ControlFlow::Wait);
                     }
-                } else {
+                } else if self.quit_allowed() {
                     self.on_shutdown();
                     event_loop.exit();
+                } else {
+                    // A dirty page edit: the ConfirmLeave prompt shows instead of quitting.
+                    window.request_redraw();
                 }
             }
             WindowEvent::ThemeChanged(winit_theme) => {
@@ -9595,7 +10445,10 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     self.draw_ui(ui);
                 });
 
-                if self.update.take_quit() {
+                // The updater's hand-off is a quit too: with a dirty page edit it opens the
+                // ConfirmLeave prompt, and the quit runs after Save or Discard (pending_quit).
+                let update_quit = self.update.take_quit() && self.quit_allowed();
+                if update_quit || std::mem::take(&mut self.pending_quit) {
                     self.on_shutdown();
                     event_loop.exit();
                     return;
@@ -9677,25 +10530,22 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         event_loop.set_control_flow(ControlFlow::Wait);
                     }
                 } else {
-                    let active_tiles = if self.page_edit.active {
-                        &self.page_edit.current.tiles
-                    } else {
-                        &self.app.page_engine.tiles
-                    };
                     let shaders_active =
                         !self.gaming_mode.visual_throttle().background_shaders_paused
                             && (self.screensaver_active
                                 || (self.active_view == GuiView::Dest(Destination::DiskSpace)
                                     && self.disk_subtab == DiskSubTab::Visualizer)
                                 || (self.active_view == GuiView::Dest(Destination::Summary)
-                                    && self.dashboard_mode >= 2
-                                    && active_tiles.iter().any(|t| {
-                                        matches!(
-                                            t.face,
-                                            FaceKind::DiskOceanMetaballs
-                                                | FaceKind::DiskDefragBlocks
-                                                | FaceKind::VectorTunnelTempest
-                                        )
+                                    && self.page_editor.is_editing()
+                                    && self.page_view.tiles().any(|t| {
+                                        t.legacy.as_ref().is_some_and(|lt| {
+                                            matches!(
+                                                lt.face,
+                                                FaceKind::DiskOceanMetaballs
+                                                    | FaceKind::DiskDefragBlocks
+                                                    | FaceKind::VectorTunnelTempest
+                                            )
+                                        })
                                     })));
                     let needs_continuous_60hz = shaders_active
                         || (self.screenshot_out.is_some() && !self.screenshot_saved)
