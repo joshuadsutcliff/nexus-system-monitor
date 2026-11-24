@@ -2,6 +2,28 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.10.0] - 2026-11-23
+
+### Highlights
+- **Composable pages:** The Dashboard is now a page. A page has rows, columns, sections and tiles. Page files are versioned. The old dashboard layout moves to a page on first start.
+- **Face registry:** Each tile picks a face from a registry. The registry includes a real gauge face.
+- **Edit mode:** Edit mode has Save, Discard, Add Row, Add Title and Configure Page. You can drag rows to reorder them.
+- **Tile drawer:** The tile drawer finds sensors with patterns. Each sensor can have its own color.
+- **Multiple pages:** The sidebar has a Pages section. You can add pages from templates.
+- **Export and import:** You can export a page to a `.nexuspage` file and import it back. Import checks the file first.
+- **Density setting:** A Density setting offers Comfortable and Compact.
+- **Includes 0.9.2:** Version 0.9.2 was never published. This release includes all of it. That covers the Dashboard declutter, the KDE Breeze theme and the process table work.
+
+### Changed
+- **Process rows:** The top-5 process row buttons are removed from the Dashboard.
+
+### Fixed
+- **Missing sensors:** A tile with a missing sensor shows Missing sensor. It no longer falls back to CPU.
+- **Page safety:** A saved page is not migrated again. A page from a newer version is kept. An import is refused while a Save or Discard prompt is open. Export does not overwrite a file without asking.
+- **VFD row strip:** A VFD row no longer overflows a narrow tile. A meter title that does not fit truncates and the value moves below it. The strip wraps to a second line when meters get too narrow.
+
+**Full Changelog**: https://github.com/joshuadsutcliff/nexus-system-monitor/compare/v0.9.1...v0.10.0
+
 ## [v0.9.2] - 2026-11-23
 
 ### Highlights
