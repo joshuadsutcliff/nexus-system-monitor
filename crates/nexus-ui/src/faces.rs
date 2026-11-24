@@ -14,10 +14,6 @@ fn default_span() -> u8 {
     1
 }
 
-fn default_true_bool() -> bool {
-    true
-}
-
 /// Non-numeric and numeric values returned by `SensorPath::resolve_value`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SensorValue {
@@ -70,8 +66,46 @@ pub struct SensorDescriptor {
     pub label: CompactString,
     pub unit: CompactString,
     pub default_max: u32,
-    #[serde(default = "default_true_bool")]
-    pub is_numeric: bool,
+    /// What the sensor produces. Face registries filter the picker by this.
+    #[serde(default)]
+    pub kind: ValueKind,
+}
+
+impl SensorDescriptor {
+    /// True for sensors a numeric face can bind (plain numbers and durations).
+    pub fn is_numeric(&self) -> bool {
+        matches!(self.kind, ValueKind::Numeric | ValueKind::Duration)
+    }
+}
+
+/// The kind of value a sensor produces. Mirrors `SensorValue`, plus `Collection` for tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ValueKind {
+    #[default]
+    Numeric,
+    Text,
+    Duration,
+    Flag,
+    DiskCategories,
+    Collection,
+}
+
+impl ValueKind {
+    /// Kind of a discovered sensor. `numeric` is the descriptor's numeric flag; the two
+    /// uptime sensors resolve to `SensorValue::DurationSeconds`.
+    fn for_descriptor(path: &SensorPath, numeric: bool) -> Self {
+        let p = (
+            path.category.as_str(),
+            path.instance.as_str(),
+            path.metric.as_str(),
+        );
+        match (numeric, p) {
+            (true, ("system", "uptime", "duration") | ("os", "system", "uptime")) => Self::Duration,
+            (true, _) => Self::Numeric,
+            (false, ("disk", "root", "categories")) => Self::DiskCategories,
+            (false, _) => Self::Text,
+        }
+    }
 }
 
 fn desc(
@@ -82,11 +116,11 @@ fn desc(
     is_numeric: bool,
 ) -> SensorDescriptor {
     SensorDescriptor {
+        kind: ValueKind::for_descriptor(&path, is_numeric),
         path,
         label: label.into(),
         unit: CompactString::from(unit),
         default_max,
-        is_numeric,
     }
 }
 
