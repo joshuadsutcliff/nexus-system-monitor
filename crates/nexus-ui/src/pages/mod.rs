@@ -11,4 +11,5 @@ pub mod patterns;
 pub mod registry;
 pub mod store;
 pub mod templates;
+pub mod transfer;
 pub mod view;

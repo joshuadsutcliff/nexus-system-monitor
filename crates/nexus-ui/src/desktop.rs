@@ -528,6 +528,10 @@ struct LaunchHarnessOptions {
     test_add_page: Option<String>,
     /// `--test-confirm-switch`: dirty edit, then open the Dashboard page (ConfirmLeave check).
     test_confirm_switch: bool,
+    /// `--test-export <path>`: writes the shown page's saved copy to `path` (no dialog).
+    test_export: Option<PathBuf>,
+    /// `--test-import <path>`: imports `path` as a new page (no dialog, in memory only).
+    test_import: Option<PathBuf>,
 }
 
 impl LaunchHarnessOptions {
@@ -541,6 +545,8 @@ impl LaunchHarnessOptions {
             || self.test_column_catalog
             || self.test_add_page.is_some()
             || self.test_confirm_switch
+            || self.test_export.is_some()
+            || self.test_import.is_some()
     }
 }
 
@@ -560,6 +566,8 @@ enum EditIntent {
     OpenPage(crate::pages::model::PageId),
     /// Add a page from a template; the new page opens in Editing.
     AddPage(crate::pages::model::TemplateId),
+    /// Add an imported page that already passed the import checks; it opens in Viewing.
+    ImportPage(Box<crate::pages::model::Page>),
 }
 
 /// A page action dialog (Edit Page spec, "Pages and templates").
@@ -572,6 +580,12 @@ enum PageDialog {
     },
     ConfirmReset(crate::pages::model::PageId),
     ConfirmDelete(crate::pages::model::PageId),
+    /// A plain message, for example why an import was refused. Drawn at top level, so it
+    /// shows on every view.
+    Notice {
+        title: String,
+        text: String,
+    },
 }
 
 /// Work a page dialog button schedules; it runs after the modal closes.
@@ -583,6 +597,49 @@ enum PageMenuAction {
     Dialog(PageDialog),
     Move(crate::pages::model::PageId, isize),
     SetHidden(crate::pages::model::PageId, bool),
+    /// Export Page: the saved copy of this page to a `.nexuspage` file.
+    Export(crate::pages::model::PageId),
+    /// Import Page: a `.nexuspage` file as a new page.
+    Import,
+}
+
+/// What an open page file dialog is for.
+enum PageFileOp {
+    /// The export bytes, made from the saved page when the dialog opened.
+    Export {
+        title: String,
+        bytes: Vec<u8>,
+    },
+    Import,
+}
+
+/// An open native file dialog (rfd) for page export or import. rfd's guidance for windowed
+/// apps: create the async dialog on the main thread and await it on another thread. The
+/// dialog runs beside the UI (a sheet on macOS), so the frame loop never blocks on it. The
+/// chosen path (`None` = cancelled) arrives on `rx`, read once per frame.
+struct PendingPageFileDialog {
+    op: PageFileOp,
+    rx: std::sync::mpsc::Receiver<Option<PathBuf>>,
+}
+
+/// Drives one dialog future to completion on the current (helper) thread. Nothing else runs
+/// on that thread, so a park and unpark waker is enough; no async runtime is needed.
+fn block_on_dialog<F: std::future::Future>(fut: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if let std::task::Poll::Ready(v) = fut.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::park();
+    }
 }
 
 /// What the edit drawer shows (one drawer pattern for the page and for tiles).
@@ -772,6 +829,8 @@ struct GuiApp {
     page_dialog: Option<PageDialog>,
     /// Error from the last page action (add, rename, move, hide, reset, delete).
     page_action_error: Option<String>,
+    /// The open export or import file dialog, at most one.
+    page_file_dialog: Option<PendingPageFileDialog>,
     face_registry: crate::pages::registry::FaceRegistry,
     /// Render view-model of the staged page while editing, else of `dashboard_page`. Rebuilt
     /// on page change and on discovery change
@@ -1316,6 +1375,7 @@ impl GuiApp {
             active_page,
             page_dialog: None,
             page_action_error: None,
+            page_file_dialog: None,
             face_registry,
             page_view: Arc::default(),
             page_view_sig: None,
@@ -1444,6 +1504,40 @@ impl GuiApp {
                     crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
                 ));
             }
+        }
+        if let Some(path) = harness.test_export.as_deref() {
+            // Harness: export the shown page's saved copy to `path`, skipping the dialog.
+            let id = app_obj.active_page.clone();
+            let result = app_obj
+                .page_library
+                .page(&id)
+                .ok_or_else(|| "no saved page".to_string())
+                .and_then(crate::pages::transfer::export_page_bytes)
+                .and_then(|b| {
+                    crate::pages::transfer::write_export(path, &b).map_err(|e| e.to_string())
+                });
+            match result {
+                Ok(()) => eprintln!(
+                    "nexus: pages: --test-export: wrote page `{}` to {}",
+                    id.as_str(),
+                    path.display()
+                ),
+                Err(e) => eprintln!("nexus: pages: --test-export {}: {e}", path.display()),
+            }
+        }
+        if let Some(path) = harness.test_import.clone() {
+            // Harness: import `path` through the app's import path, skipping the dialog. The
+            // library is in memory only in harness runs.
+            let before = app_obj.page_library.entries().len();
+            let ok = app_obj.request_import_file(&path);
+            eprintln!(
+                "nexus: pages: --test-import {}: {} (pages {before} -> {}, shown `{}` \"{}\")",
+                path.display(),
+                if ok { "imported" } else { "refused" },
+                app_obj.page_library.entries().len(),
+                app_obj.active_page.as_str(),
+                app_obj.active_saved_page().title,
+            );
         }
         app_obj.refresh_page_view(true);
         app_obj.record_all_histories_from_snapshot(&Arc::clone(&app_obj.snapshot), true);
@@ -1959,6 +2053,7 @@ impl GuiApp {
             EditIntent::Quit => self.pending_quit = true,
             EditIntent::OpenPage(id) => self.open_page(id),
             EditIntent::AddPage(t) => self.run_add_page(&t),
+            EditIntent::ImportPage(page) => self.run_import_page(*page),
         }
     }
 
@@ -2073,7 +2168,199 @@ impl GuiApp {
                     Err(e) => self.report_page_action_error(e),
                 }
             }
+            PageMenuAction::Export(id) => self.start_page_export(&id),
+            PageMenuAction::Import => self.start_page_import(),
         }
+    }
+
+    // ----- Page export and import (Edit Page spec, "Export and import", PR 8) -------------
+
+    /// Export Page: serializes the SAVED copy of `id` now (never the staged edit) and opens
+    /// the native save dialog. The bytes are written when a path comes back.
+    fn start_page_export(&mut self, id: &crate::pages::model::PageId) {
+        if self.page_file_dialog.is_some() || self.page_library.save_blocked(id).is_some() {
+            return;
+        }
+        let Some(page) = self.page_library.page(id) else {
+            return;
+        };
+        match crate::pages::transfer::export_page_bytes(page) {
+            Ok(bytes) => {
+                let title = page.title.clone();
+                let name = crate::pages::transfer::default_export_file_name(&title);
+                let dialog = self.page_rfd_dialog("Export Page").set_file_name(name);
+                self.spawn_page_file_dialog(
+                    PageFileOp::Export { title, bytes },
+                    dialog.save_file(),
+                );
+            }
+            Err(e) => self.show_page_notice(
+                "Export failed",
+                format!("The page could not be exported: {e}"),
+            ),
+        }
+    }
+
+    /// Import Page: opens the native open dialog. The file is checked when a path comes back.
+    fn start_page_import(&mut self) {
+        if self.page_file_dialog.is_some() {
+            return;
+        }
+        let dialog = self.page_rfd_dialog("Import Page");
+        self.spawn_page_file_dialog(PageFileOp::Import, dialog.pick_file());
+    }
+
+    fn page_rfd_dialog(&self, title: &str) -> rfd::AsyncFileDialog {
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title(title)
+            .add_filter("Nexus page", &[crate::pages::transfer::PAGE_FILE_EXTENSION]);
+        // Parent to the main window, so the macOS sheet never attaches to the popout.
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        dialog
+    }
+
+    /// Awaits the dialog future (already created on this, the main, thread) on a helper
+    /// thread and hands the chosen path back through a channel.
+    fn spawn_page_file_dialog(
+        &mut self,
+        op: PageFileOp,
+        fut: impl std::future::Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.egui_ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("nexus-page-file-dialog".to_string())
+            .spawn(move || {
+                let path = block_on_dialog(fut).map(|h| h.path().to_path_buf());
+                let _ = tx.send(path);
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.page_file_dialog = Some(PendingPageFileDialog { op, rx }),
+            Err(e) => self.show_page_notice(
+                "File dialog",
+                format!("The file dialog could not open: {e}"),
+            ),
+        }
+    }
+
+    /// Once per frame: takes the result of a finished file dialog. Cancel does nothing.
+    fn poll_page_file_dialog(&mut self) {
+        let Some(pending) = &self.page_file_dialog else {
+            return;
+        };
+        let result = match pending.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let Some(pending) = self.page_file_dialog.take() else {
+            return;
+        };
+        let Some(path) = result else {
+            return;
+        };
+        match pending.op {
+            PageFileOp::Export { title, bytes } => match Self::write_page_export(&bytes, path) {
+                Ok(path) => self.show_page_notice(
+                    "Page exported",
+                    format!("\"{title}\" was saved to {}.", path.display()),
+                ),
+                Err(e) => self.show_page_notice("Export failed", e),
+            },
+            PageFileOp::Import => {
+                self.request_import_file(&path);
+            }
+        }
+    }
+
+    /// Writes export bytes (tmp file and rename). Adds `.nexuspage` to a path with no
+    /// extension. Returns the written path. When the extension was added and that file
+    /// already exists, nothing is written: the OS dialog confirmed only the name without it.
+    fn write_page_export(bytes: &[u8], path: PathBuf) -> Result<PathBuf, String> {
+        let chosen = path;
+        let path = crate::pages::transfer::with_page_extension(chosen.clone());
+        if path != chosen && path.exists() {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            return Err(format!(
+                "A file named {name} already exists. Export again and pick that name to replace it."
+            ));
+        }
+        match crate::pages::transfer::write_export(&path, bytes) {
+            Ok(()) => {
+                eprintln!("nexus: pages: exported a page to {}", path.display());
+                Ok(path)
+            }
+            Err(e) => {
+                eprintln!("nexus: pages: export to {}: {e}", path.display());
+                Err(format!(
+                    "The page could not be saved to {}: {e}",
+                    path.display()
+                ))
+            }
+        }
+    }
+
+    /// The one import path (file dialog and harness). The file is read and checked first; a
+    /// bad file shows one message and changes nothing. A good page is added now, or, while a
+    /// page is in Editing, after the ConfirmLeave prompt (Save or Discard; Keep editing drops
+    /// the import). Returns true when the file passed the checks.
+    fn request_import_file(&mut self, path: &Path) -> bool {
+        match crate::pages::transfer::read_import_file(path, &self.face_registry) {
+            Err(e) => {
+                eprintln!("nexus: pages: import {} refused: {e}", path.display());
+                self.show_page_notice("Import failed", e.to_string());
+                false
+            }
+            Ok(page) => {
+                if self.page_editor.is_confirming() {
+                    // The open prompt keeps its own intent and would drop this one silently.
+                    eprintln!(
+                        "nexus: pages: import {} refused: a Save or Discard prompt is open",
+                        path.display()
+                    );
+                    self.show_page_notice(
+                        "Import not started",
+                        "Finish the Save or Discard prompt, then import the page again."
+                            .to_string(),
+                    );
+                    return false;
+                }
+                if self.page_editor.is_editing() {
+                    self.leave_page_edit(EditIntent::ImportPage(Box::new(page)));
+                } else {
+                    self.run_import_page(page);
+                }
+                true
+            }
+        }
+    }
+
+    /// Adds a checked page through the page library (new ids, free title, file then index)
+    /// and opens it.
+    fn run_import_page(&mut self, page: crate::pages::model::Page) {
+        match self.page_library.import_page(page, &self.face_registry) {
+            Ok(id) => {
+                self.page_action_error = None;
+                eprintln!("nexus: pages: imported a page as `{}`", id.as_str());
+                self.open_page(id);
+            }
+            Err(e) => {
+                eprintln!("nexus: pages: import: {e}");
+                self.show_page_notice("Import failed", e.to_string());
+            }
+        }
+    }
+
+    fn show_page_notice(&mut self, title: &str, text: String) {
+        self.page_dialog = Some(PageDialog::Notice {
+            title: title.to_string(),
+            text: crate::pages::transfer::cap_notice(&text),
+        });
     }
 
     /// Save: the only path that writes `pages/dashboard.json`. Harness runs keep the saved page
@@ -3393,6 +3680,7 @@ impl GuiApp {
             self.active_view = view_at_frame_start;
             self.leave_page_edit(EditIntent::OpenView(target));
         }
+        self.poll_page_file_dialog();
         self.draw_page_confirm_leave(&update_ctx);
         if !self.page_editor.is_confirming() {
             self.draw_page_dialog(&update_ctx);
@@ -5938,6 +6226,29 @@ impl GuiApp {
                 PageMenuAction::Dialog(PageDialog::ConfirmDelete(id.clone())),
             );
         }
+        ui.separator();
+        let no_dialog = self.page_file_dialog.is_none();
+        if ui
+            .add_enabled(
+                no_dialog && !blocked,
+                egui::Button::new("Export Page\u{2026}"),
+            )
+            .on_hover_text(if editing_this {
+                "Saves the last saved version of this page; unsaved edits are not included"
+            } else {
+                "Save this page as a .nexuspage file"
+            })
+            .clicked()
+        {
+            pick(ui, PageMenuAction::Export(id.clone()));
+        }
+        if ui
+            .add_enabled(no_dialog, egui::Button::new("Import Page\u{2026}"))
+            .on_hover_text("Add a page from a .nexuspage file")
+            .clicked()
+        {
+            pick(ui, PageMenuAction::Import);
+        }
         let hidden: Vec<_> = entries.iter().filter(|e| e.hidden).collect();
         if with_hidden_list && !hidden.is_empty() {
             ui.separator();
@@ -6054,6 +6365,15 @@ impl GuiApp {
                             close = true;
                         }
                     });
+                }
+                PageDialog::Notice { title, text } => {
+                    ui.heading(title.as_str());
+                    ui.add_space(SPACE_SM);
+                    ui.label(text.as_str());
+                    ui.add_space(SPACE_SM);
+                    if ui.button("OK").clicked() {
+                        close = true;
+                    }
                 }
                 PageDialog::ConfirmDelete(id) => {
                     let name = title_of(&self.page_library, id);
@@ -11532,6 +11852,17 @@ pub fn run_desktop_app() {
                 if let Some(t) = args.next() {
                     initial_view = GuiView::Dest(Destination::Summary);
                     harness.test_add_page = Some(t);
+                }
+            }
+            "--test-export" => {
+                if let Some(p) = args.next() {
+                    harness.test_export = Some(PathBuf::from(p));
+                }
+            }
+            "--test-import" => {
+                if let Some(p) = args.next() {
+                    initial_view = GuiView::Dest(Destination::Summary);
+                    harness.test_import = Some(PathBuf::from(p));
                 }
             }
             _ => {}

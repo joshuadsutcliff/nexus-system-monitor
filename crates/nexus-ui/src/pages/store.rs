@@ -108,6 +108,17 @@ fn invalid(msg: impl Into<String>) -> StoreError {
     StoreError::Invalid(msg.into())
 }
 
+/// The first 60 characters of an untrusted value, with `…` when cut, for error messages.
+pub(crate) fn short(s: &str) -> String {
+    let mut it = s.chars();
+    let head: String = it.by_ref().take(60).collect();
+    if it.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 fn check_text(what: &str, s: &str) -> Result<(), StoreError> {
     if s.chars().count() > MAX_TEXT_CHARS {
         return Err(invalid(format!(
@@ -132,7 +143,10 @@ pub fn check_page(page: &Page, registry: &FaceRegistry) -> Result<(), StoreError
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for row in &page.rows {
         if !seen.insert(row.id.as_str()) {
-            return Err(invalid(format!("duplicate node id `{}`", row.id.as_str())));
+            return Err(invalid(format!(
+                "duplicate node id `{}`",
+                short(row.id.as_str())
+            )));
         }
         if let RowKind::Title { text } = &row.kind {
             check_text("row title", text)?;
@@ -144,7 +158,10 @@ pub fn check_page(page: &Page, registry: &FaceRegistry) -> Result<(), StoreError
         }
         for col in &row.columns {
             if !seen.insert(col.id.as_str()) {
-                return Err(invalid(format!("duplicate node id `{}`", col.id.as_str())));
+                return Err(invalid(format!(
+                    "duplicate node id `{}`",
+                    short(col.id.as_str())
+                )));
             }
             if !(1..=12).contains(&col.weight) {
                 return Err(invalid("column weight outside 1 to 12"));
@@ -156,7 +173,10 @@ pub fn check_page(page: &Page, registry: &FaceRegistry) -> Result<(), StoreError
             }
             for sec in &col.sections {
                 if !seen.insert(sec.id.as_str()) {
-                    return Err(invalid(format!("duplicate node id `{}`", sec.id.as_str())));
+                    return Err(invalid(format!(
+                        "duplicate node id `{}`",
+                        short(sec.id.as_str())
+                    )));
                 }
                 if sec.tiles.len() > MAX_TILES_PER_SECTION {
                     return Err(invalid(format!(
@@ -169,7 +189,10 @@ pub fn check_page(page: &Page, registry: &FaceRegistry) -> Result<(), StoreError
                 }
                 for tile in &sec.tiles {
                     if !seen.insert(tile.id.as_str()) {
-                        return Err(invalid(format!("duplicate node id `{}`", tile.id.as_str())));
+                        return Err(invalid(format!(
+                            "duplicate node id `{}`",
+                            short(tile.id.as_str())
+                        )));
                     }
                     check_tile(tile, registry)?;
                 }
@@ -196,7 +219,7 @@ fn check_tile(tile: &super::model::Tile, registry: &FaceRegistry) -> Result<(), 
                     && path.split('/').count() == 3
                     && path.split('/').all(|s| !s.is_empty());
                 if !ok {
-                    return Err(invalid(format!("bad sensor path `{path}`")));
+                    return Err(invalid(format!("bad sensor path `{}`", short(path))));
                 }
             }
             SensorSelector::Pattern { expr } => {
@@ -221,7 +244,7 @@ fn check_tile(tile: &super::model::Tile, registry: &FaceRegistry) -> Result<(), 
     {
         return Err(invalid(format!(
             "face `{}` cannot be nested in a grid",
-            nested.0
+            short(&nested.0)
         )));
     }
     Ok(())

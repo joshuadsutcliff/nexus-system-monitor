@@ -317,20 +317,29 @@ pub enum PageParseError {
     NewerVersion,
 }
 
-/// Strict envelope parse. Rejects `{}`, a wrong `format` and an out-of-range `version`.
+/// Strict, staged envelope parse (spec, "Export and import" steps 2 to 5): valid JSON, then
+/// `format`, then `version`, then the typed parse. A file from a newer Nexus fails with
+/// [`PageParseError::NewerVersion`] even when its page data no longer fits this version's
+/// types. Rejects `{}`, a wrong `format` and an out-of-range or non-integer `version`.
 pub fn parse_page_file(bytes: &[u8]) -> Result<PageFile, PageParseError> {
-    let file: PageFile =
+    let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| PageParseError::Json(e.to_string()))?;
-    if file.format != PAGE_FORMAT {
-        return Err(PageParseError::WrongFormat);
+    check_envelope(&value)?;
+    serde_json::from_value(value).map_err(|e| PageParseError::Json(e.to_string()))
+}
+
+/// Steps 3 and 4 on the untyped JSON: `format` is `"nexus.page"` and `version` is an integer
+/// from 1 to [`PAGE_SCHEMA_VERSION`]. A larger integer is a newer file.
+fn check_envelope(value: &serde_json::Value) -> Result<(), PageParseError> {
+    match value.get("format") {
+        Some(serde_json::Value::String(f)) if f == PAGE_FORMAT => {}
+        _ => return Err(PageParseError::WrongFormat),
     }
-    if file.version == 0 {
-        return Err(PageParseError::BadVersion(0));
+    match value.get("version").and_then(serde_json::Value::as_u64) {
+        Some(v) if v > u64::from(PAGE_SCHEMA_VERSION) => Err(PageParseError::NewerVersion),
+        Some(v) if v >= 1 => Ok(()),
+        _ => Err(PageParseError::BadVersion(0)),
     }
-    if file.version > PAGE_SCHEMA_VERSION {
-        return Err(PageParseError::NewerVersion);
-    }
-    Ok(file)
 }
 
 pub fn page_file_to_json(file: &PageFile) -> Result<String, PageParseError> {

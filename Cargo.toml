@@ -46,6 +46,11 @@ egui-wgpu = { version = "0.37", features = ["winit"] }
 egui-winit = { version = "0.37" }
 png = "0.18"
 tray-icon = "0.26"
+# Native open and save dialogs for page export and import (Edit Page spec, decision 4).
+# Pinned. Linux uses the XDG Desktop Portal backend (native KDE or GNOME dialog, zenity
+# fallback, no GTK headers at build time); `wayland` lets the portal parent the dialog to
+# the Nexus window under Wayland.
+rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal", "wayland"] }
 nexus-core = { path = "crates/nexus-core" }
 nexus-collectors-macos = { path = "crates/nexus-collectors-macos" }
 nexus-collectors-linux = { path = "crates/nexus-collectors-linux" }
