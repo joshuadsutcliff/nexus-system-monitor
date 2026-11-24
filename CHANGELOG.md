@@ -20,6 +20,7 @@ All notable changes to **Nexus System Monitor** are documented in this file.
 ### Fixed
 - **Missing sensors:** A tile with a missing sensor shows Missing sensor. It no longer falls back to CPU.
 - **Page safety:** A saved page is not migrated again. A page from a newer version is kept. An import is refused while a Save or Discard prompt is open. Export does not overwrite a file without asking.
+- **VFD row strip:** A VFD row no longer overflows a narrow tile. A meter title that does not fit truncates and the value moves below it. The strip wraps to a second line when meters get too narrow.
 
 **Full Changelog**: https://github.com/joshuadsutcliff/nexus-system-monitor/compare/v0.9.1...v0.10.0
 

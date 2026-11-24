@@ -5766,6 +5766,19 @@ pub fn draw_disk_space_extra_tabs(
     }
 }
 
+/// True when a meter's title and readout do not fit side by side (with a small gap) in `avail`.
+pub fn vfd_header_stacked(avail: f32, title_w: f32, readout_w: f32) -> bool {
+    title_w + readout_w + 8.0 > avail
+}
+
+/// Meters per line for a VFD strip: the most that each keep `min_w`, at least one.
+pub fn vfd_strip_per_row(avail: f32, n: usize, spacing: f32, min_w: f32) -> usize {
+    (1..=n.max(1))
+        .rev()
+        .find(|&k| (avail - spacing * (k as f32 - 1.0)) / (k as f32) >= min_w)
+        .unwrap_or(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_single_vfd_bar(
     ui: &mut egui::Ui,
@@ -5777,22 +5790,32 @@ pub fn draw_single_vfd_bar(
     theme: &ThemeEngine,
 ) {
     ui.group(|ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .font(FontId::new(11.0, FontFamily::Name("michroma".into())))
-                    .color(accent),
+        let title_font = FontId::new(11.0, FontFamily::Name("michroma".into()));
+        let readout_font = FontId::new(15.0, FontFamily::Name("led".into()));
+        let measure = |ui: &egui::Ui, text: &str, font: &FontId| {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), font.clone(), accent)
+                .size()
+                .x
+        };
+        let title_w = measure(ui, title, &title_font);
+        let readout_w = measure(ui, readout, &readout_font);
+        if vfd_header_stacked(ui.available_width(), title_w, readout_w) {
+            // Too narrow for one line: the title truncates with an ellipsis, the readout sits below.
+            ui.add(
+                egui::Label::new(RichText::new(title).font(title_font).color(accent)).truncate(),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(readout)
-                        .font(FontId::new(15.0, FontFamily::Name("led".into())))
-                        .color(accent),
-                );
+            ui.label(RichText::new(readout).font(readout_font).color(accent));
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).font(title_font).color(accent));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(readout).font(readout_font).color(accent));
+                });
             });
-        });
+        }
 
-        let avail_w = ui.available_width().max(80.0);
+        let avail_w = ui.available_width().max(8.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 18.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(2), Color32::from_rgb(8, 12, 16));
@@ -6675,5 +6698,29 @@ mod scroll_perf_tests {
         assert_eq!(bezier_steps_for_width(5.0), 2);
         assert_eq!(bezier_steps_for_width(16.0), 4);
         assert_eq!(bezier_steps_for_width(400.0), 8);
+    }
+}
+
+#[cfg(test)]
+mod vfd_strip_layout_tests {
+    use super::*;
+
+    #[test]
+    fn header_stacks_only_when_cramped() {
+        assert!(!vfd_header_stacked(300.0, 90.0, 60.0));
+        assert!(vfd_header_stacked(120.0, 90.0, 60.0));
+    }
+
+    #[test]
+    fn strip_wraps_when_meters_get_too_narrow() {
+        // Wide Dashboard: three meters stay on one line.
+        assert_eq!(vfd_strip_per_row(1000.0, 3, 8.0, 170.0), 3);
+        // Six meters in a narrow pane wrap, and each line keeps the minimum width.
+        let k = vfd_strip_per_row(540.0, 6, 8.0, 170.0);
+        assert_eq!(k, 3);
+        assert!((540.0 - 8.0 * (k as f32 - 1.0)) / (k as f32) >= 170.0);
+        // Never zero, even in a tiny pane.
+        assert_eq!(vfd_strip_per_row(50.0, 6, 8.0, 170.0), 1);
+        assert_eq!(vfd_strip_per_row(50.0, 0, 8.0, 170.0), 1);
     }
 }

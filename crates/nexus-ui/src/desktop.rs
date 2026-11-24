@@ -6784,37 +6784,45 @@ impl GuiApp {
             .members
             .len()
             .min(crate::pages::store::MAX_COLUMNS_PER_ROW);
-        ui.columns(n, |cols| {
-            for (((sp, label), meter), col_ui) in
-                tile.members.iter().zip(meters).zip(cols.iter_mut())
-            {
-                let metric = sp.resolve_metric(&self.snapshot);
-                let text = metric.map_or_else(
-                    || "Unavailable".to_string(),
-                    |m| format_metric_with_unit(&m, meter.unit),
-                );
-                let level = match meter.kind {
-                    MeterKind::Cpu => self.app.cpu_meter.displayed_level,
-                    MeterKind::Memory => self.app.mem_meter.displayed_level,
-                    MeterKind::Gpu => self.app.gpu_meter.displayed_level,
-                    MeterKind::Other => metric
-                        .and_then(|m| measured_opt(&m))
-                        .map_or(0.0, |v| (v / 100.0).clamp(0.0, 1.0)),
-                };
-                let color = meter
-                    .color
-                    .map_or(accent, |[r, g, b]| Color32::from_rgb(r, g, b));
-                draw_single_vfd_bar(
-                    col_ui,
-                    label.as_str(),
-                    &text,
-                    level,
-                    positional,
-                    color,
-                    &self.app.theme,
-                );
-            }
-        });
+        // Wrap to more lines when the meters cannot each keep a readable width.
+        let per_row = crate::desktop_views::vfd_strip_per_row(
+            ui.available_width(),
+            n,
+            ui.spacing().item_spacing.x,
+            170.0,
+        );
+        let items: Vec<_> = tile.members.iter().zip(meters).take(n).collect();
+        for chunk in items.chunks(per_row) {
+            ui.columns(per_row, |cols| {
+                for (((sp, label), meter), col_ui) in chunk.iter().copied().zip(cols.iter_mut()) {
+                    let metric = sp.resolve_metric(&self.snapshot);
+                    let text = metric.map_or_else(
+                        || "Unavailable".to_string(),
+                        |m| format_metric_with_unit(&m, meter.unit),
+                    );
+                    let level = match meter.kind {
+                        MeterKind::Cpu => self.app.cpu_meter.displayed_level,
+                        MeterKind::Memory => self.app.mem_meter.displayed_level,
+                        MeterKind::Gpu => self.app.gpu_meter.displayed_level,
+                        MeterKind::Other => metric
+                            .and_then(|m| measured_opt(&m))
+                            .map_or(0.0, |v| (v / 100.0).clamp(0.0, 1.0)),
+                    };
+                    let color = meter
+                        .color
+                        .map_or(accent, |[r, g, b]| Color32::from_rgb(r, g, b));
+                    draw_single_vfd_bar(
+                        col_ui,
+                        label.as_str(),
+                        &text,
+                        level,
+                        positional,
+                        color,
+                        &self.app.theme,
+                    );
+                }
+            });
+        }
     }
 
     fn sensor_accent(
