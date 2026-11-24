@@ -467,6 +467,14 @@ pub fn load_page(
                     "{} was saved by a newer Nexus version and is left untouched",
                     path.display()
                 ));
+                // The last good copy this version wrote, when there is one, beats the
+                // fallback. Read-only: the newer file is never written or moved, and the
+                // source stays NewerVersion so Save stays blocked.
+                if let Ok(mut p) = read_page_file(&with_suffix(&path, ".bak"), registry) {
+                    notes.push(format!("loaded {}.bak read-only", path.display()));
+                    p.id = PageId(id.to_string());
+                    return (p, PageSource::NewerVersion, notes);
+                }
                 let page = fallback().unwrap_or_else(|| Page {
                     id: PageId(id.to_string()),
                     title: "Untitled".to_string(),
@@ -531,10 +539,67 @@ pub fn load_index(dir: &Path, registry: &FaceRegistry) -> (PageIndex, bool, Vec<
         }
     }
     let bak = with_suffix(&path, ".bak");
-    if let Ok(i) = read_index_file(&bak) {
+    if let Ok(mut i) = read_index_file(&bak) {
+        reconcile_restored_index(dir, registry, &mut i, &mut notes);
         return (i, true, notes);
     }
     (rebuild_index(dir, registry, &mut notes), true, notes)
+}
+
+/// `index.json.bak` is one index action behind. After restoring it: drop the entries whose
+/// page is gone (no `<id>.json` and no `<id>.json.bak`; the Dashboard always stays), then
+/// append every valid `<id>.json` the copy does not list, visible, in file-name order.
+fn reconcile_restored_index(
+    dir: &Path,
+    registry: &FaceRegistry,
+    index: &mut PageIndex,
+    notes: &mut Vec<String>,
+) {
+    let gone = |id: &PageId| {
+        id.as_str() != DASHBOARD_PAGE_ID
+            && file_name_ok(id.as_str())
+            && !page_path(dir, id.as_str()).exists()
+            && !with_suffix(&page_path(dir, id.as_str()), ".bak").exists()
+    };
+    let before = index.order.len();
+    index.order.retain(|id| !gone(id));
+    let dropped = before - index.order.len();
+    let order = index.order.clone();
+    index.hidden.retain(|id| order.contains(id));
+    if index
+        .start_page
+        .as_ref()
+        .is_some_and(|s| !order.contains(s))
+    {
+        index.start_page = None;
+    }
+    let mut missing: Vec<String> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter_map(|n| n.strip_suffix(".json").map(str::to_string))
+                .filter(|stem| stem != "index" && file_name_ok(stem))
+                .filter(|stem| !order.iter().any(|p| p.as_str() == stem))
+                .filter(|stem| read_page_file(&page_path(dir, stem), registry).is_ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    missing.sort();
+    if dropped > 0 || !missing.is_empty() {
+        notes.push(format!(
+            "restored the page index from its backup: {} page(s) added, {dropped} removed",
+            missing.len()
+        ));
+    }
+    index.order.extend(missing.into_iter().map(PageId));
+    if index.start_page.is_none() {
+        index.start_page = index
+            .order
+            .iter()
+            .find(|p| p.as_str() == DASHBOARD_PAGE_ID)
+            .or_else(|| index.order.iter().find(|p| !index.hidden.contains(p)))
+            .cloned();
+    }
 }
 
 fn rebuild_index(dir: &Path, registry: &FaceRegistry, notes: &mut Vec<String>) -> PageIndex {
@@ -1123,6 +1188,32 @@ mod tests {
         // The store refuses to overwrite it, too.
         assert!(save_edited_page(&dir, &s.page, &reg()).is_err());
         assert_eq!(fs::read(dir.join("dashboard.json")).expect("page"), newer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newer_version_page_loads_its_bak_read_only() {
+        let dir = tmp_dir("newer_page_bak");
+        let mut first = startup(&dir, &legacy_custom(), &reg(), true).page;
+        crate::pages::edit::add_title_row(&mut first, None, "Saved before the upgrade");
+        save_page(&dir, &first, &reg()).expect("save");
+        save_page(&dir, &first, &reg()).expect("save again makes the .bak");
+        let newer = br#"{"format":"nexus.page","version":99,"page":{"future":true}}"#;
+        fs::write(dir.join("dashboard.json"), newer).expect("write");
+        let files_before = files_in(&dir);
+        let bak_before = fs::read(dir.join("dashboard.json.bak")).expect("bak");
+        let (page, source, _) = load_page(&dir, DASHBOARD_PAGE_ID, &reg(), &mut || None);
+        assert_eq!(source, PageSource::NewerVersion, "Save stays blocked");
+        assert_eq!(page, first, "the .bak beats the fallback");
+        let s = startup(&dir, &PageEngine::default(), &reg(), true);
+        assert_eq!(s.kind, StartupKind::Loaded(PageSource::NewerVersion));
+        assert!(!s.wrote);
+        assert_eq!(fs::read(dir.join("dashboard.json")).expect("page"), newer);
+        assert_eq!(
+            fs::read(dir.join("dashboard.json.bak")).expect("bak"),
+            bak_before
+        );
+        assert_eq!(files_in(&dir), files_before, "nothing renamed or created");
         let _ = fs::remove_dir_all(&dir);
     }
 

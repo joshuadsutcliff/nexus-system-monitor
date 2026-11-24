@@ -3,7 +3,9 @@ use crate::faces::{
     VfdSegmentedMeterState, default_app_columns, default_process_columns,
 };
 use crate::prefs::default_telemetry_db_path;
-use crate::theme::spacing::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_CAPTION, TEXT_SECTION};
+use crate::theme::spacing::{
+    SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, TEXT_TITLE,
+};
 use crate::theme::{
     CrystalGlassPreset, ThemeEngine, ThemePresetMetadata, VfdLitAppearance, hsv_to_rgb,
     parse_hex_rgba, rgb_to_hex, rgb_to_hsv, vfd_dark_unlit_segment_srgb, vfd_positional_lit_srgb,
@@ -173,7 +175,8 @@ pub fn hig_card<R>(
         .fill(fill)
         .stroke(Stroke::new(1.0, hairline_color))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(16, 14))
+        // Density card padding (spacing::apply_to_style puts it in window_margin).
+        .inner_margin(ui.style().spacing.window_margin)
         .show(ui, add_contents)
 }
 
@@ -181,14 +184,14 @@ pub fn hig_card<R>(
 pub fn hig_card_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: Color32) {
     ui.label(
         RichText::new(title)
-            .font(FontId::proportional(15.5))
+            .font(FontId::proportional(TEXT_SECTION))
             .strong()
             .color(ui.visuals().strong_text_color()),
     );
     if !subtitle.is_empty() {
         ui.label(
             RichText::new(subtitle)
-                .font(FontId::proportional(13.0))
+                .font(FontId::proportional(TEXT_BODY))
                 .color(ui.visuals().weak_text_color()),
         );
     }
@@ -199,14 +202,14 @@ pub fn hig_card_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: 
 pub fn hig_view_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: Color32) {
     ui.label(
         RichText::new(title)
-            .font(FontId::proportional(21.0))
+            .font(FontId::proportional(TEXT_TITLE))
             .strong()
             .color(ui.visuals().strong_text_color()),
     );
     if !subtitle.is_empty() {
         ui.label(
             RichText::new(subtitle)
-                .font(FontId::proportional(13.0))
+                .font(FontId::proportional(TEXT_BODY))
                 .color(ui.visuals().weak_text_color()),
         );
     }
@@ -227,7 +230,7 @@ pub fn hig_status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
             ui.add(
                 egui::Label::new(
                     RichText::new(text)
-                        .font(FontId::proportional(12.0))
+                        .font(FontId::proportional(TEXT_CAPTION))
                         .strong()
                         .color(color),
                 )
@@ -5107,6 +5110,22 @@ pub fn draw_settings_view(
                         {
                             dirty = true;
                         }
+                        ui.horizontal(|ui| {
+                            ui.label("Density");
+                            for d in crate::theme::Density::ALL {
+                                if ui
+                                    .selectable_label(theme.density == d, d.label())
+                                    .on_hover_text(
+                                        "Spacing of cards, tables and page margins. Text sizes do not change.",
+                                    )
+                                    .clicked()
+                                    && theme.density != d
+                                {
+                                    theme.density = d;
+                                    dirty = true;
+                                }
+                            }
+                        });
                         ui.add_space(6.0);
                         ui.label(RichText::new("Curated Theme Presets").strong());
                         egui::ScrollArea::vertical()
@@ -6023,37 +6042,80 @@ pub fn draw_multi_series_history_canvas(
     if !title.is_empty() {
         ui.label(
             RichText::new(title)
-                .font(FontId::proportional(14.5))
+                .font(FontId::proportional(TEXT_SECTION))
                 .strong()
                 .color(ui.visuals().strong_text_color()),
         );
     }
     if !series.is_empty() && (show_legend || height >= 80.0) {
-        ui.horizontal_wrapped(|ui| {
-            for &(lbl, col, graph) in series.iter().take(8) {
-                let mut count = 0usize;
-                let mut sum = 0.0_f64;
-                let mut peak = f64::NEG_INFINITY;
-                let mut latest: Option<f64> = None;
-                for s in &graph.samples {
-                    if let Some(v) = s.value.filter(|v| v.is_finite()) {
-                        count += 1;
-                        sum += v;
-                        if v > peak {
-                            peak = v;
-                        }
-                        latest = Some(v);
+        // One row of chips that fits the tile width; the series that do not fit (or past
+        // LEGEND_MAX) go into a "+N" label that lists them on hover. A first chip wider than
+        // the tile truncates. A long legend never runs past the tile edge.
+        const LEGEND_MAX: usize = 6;
+        let fmt = |v: f64| format_chart_value(v, unit, 1);
+        let font = FontId::proportional(TEXT_CAPTION);
+        let text_col = ui.visuals().text_color();
+        let gap = ui.spacing().item_spacing.x;
+        let avail = ui.available_width();
+        // Stats are computed only for chips that can be shown (LEGEND_MAX), never for every series.
+        let chip_text = |&(lbl, _col, graph): &(&str, Color32, &CompressedHistoryGraph)| -> String {
+            let mut count = 0usize;
+            let mut sum = 0.0_f64;
+            let mut peak = f64::NEG_INFINITY;
+            let mut latest: Option<f64> = None;
+            for s in &graph.samples {
+                if let Some(v) = s.value.filter(|v| v.is_finite()) {
+                    count += 1;
+                    sum += v;
+                    if v > peak {
+                        peak = v;
                     }
+                    latest = Some(v);
                 }
-                let name = if lbl.is_empty() { "Current" } else { lbl };
-                let text = if count > 0
-                    && let Some(cur) = latest
-                {
-                    let avg = sum / (count as f64);
-                    format!("{name}: {cur:.1}{unit} (Avg {avg:.1}{unit} · Peak {peak:.1}{unit})")
-                } else {
-                    format!("{name}: No data")
-                };
+            }
+            let name = if lbl.is_empty() { "Current" } else { lbl };
+            if count > 0
+                && let Some(cur) = latest
+            {
+                let avg = sum / (count as f64);
+                format!(
+                    "{name}: {} (Avg {} · Peak {})",
+                    fmt(cur),
+                    fmt(avg),
+                    fmt(peak)
+                )
+            } else {
+                format!("{name}: No data")
+            }
+        };
+        // Chip width: text + dot (8) + inner gap + margins (2 x 8) + stroke (2).
+        let chip_w = |text: &str| {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), font.clone(), text_col)
+                .size()
+                .x
+                + 8.0
+                + gap
+                + 18.0
+        };
+        let more_w = 36.0;
+        let mut shown_chips: Vec<(String, Color32)> = Vec::new();
+        let mut used = 0.0_f32;
+        for (i, item) in series.iter().enumerate().take(LEGEND_MAX) {
+            let text = chip_text(item);
+            let w = chip_w(&text) + if i > 0 { gap } else { 0.0 };
+            let reserve = if i + 1 < series.len() { more_w } else { 0.0 };
+            if i > 0 && used + w + reserve > avail {
+                break;
+            }
+            used += w;
+            shown_chips.push((text, item.1));
+        }
+        let shown = shown_chips.len();
+        let chip_max_w = (avail - 30.0 - if series.len() > 1 { more_w } else { 0.0 }).max(40.0);
+        ui.horizontal(|ui| {
+            for (text, col) in &shown_chips {
+                let col = *col;
                 let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28);
                 let border = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 96);
                 egui::Frame::new()
@@ -6063,16 +6125,35 @@ pub fn draw_multi_series_history_canvas(
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            // Width is set before the dot is allocated so the truncating
+                            // label starts after the dot instead of under it.
+                            ui.set_max_width(chip_max_w);
                             let (dot_r, _) =
                                 ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
                             ui.painter().circle_filled(dot_r.center(), 3.6, col);
-                            ui.label(
-                                RichText::new(text)
-                                    .font(FontId::proportional(12.0))
-                                    .color(ui.visuals().text_color()),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text.as_str())
+                                        .font(font.clone())
+                                        .color(text_col),
+                                )
+                                .truncate(),
                             );
                         });
                     });
+            }
+            let more = series.len().saturating_sub(shown);
+            if more > 0 {
+                ui.label(
+                    RichText::new(format!("+{more}"))
+                        .font(font.clone())
+                        .color(ui.visuals().weak_text_color()),
+                )
+                .on_hover_ui(|ui| {
+                    for item in &series[shown..] {
+                        ui.label(chip_text(item));
+                    }
+                });
             }
         });
         ui.add_space(4.0);
@@ -6193,15 +6274,15 @@ pub fn draw_multi_series_history_canvas(
         painter.text(
             rect.min + Vec2::new(6.0, 4.0),
             egui::Align2::LEFT_TOP,
-            format!("{y_ceiling:.0}{unit}"),
-            FontId::proportional(11.5),
+            format_chart_value(y_ceiling, unit, 0),
+            FontId::proportional(TEXT_CAPTION),
             axis_col,
         );
         painter.text(
             Pos2::new(rect.min.x + 6.0, rect.max.y - 4.0),
             egui::Align2::LEFT_BOTTOM,
-            format!("{y_floor:.0}{unit}"),
-            FontId::proportional(11.5),
+            format_chart_value(y_floor, unit, 0),
+            FontId::proportional(TEXT_CAPTION),
             axis_col,
         );
     }
@@ -6449,6 +6530,15 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+/// A chart value with its unit. `B/s` reads as KiB/s, MiB/s, GiB/s through `format_bytes`.
+pub fn format_chart_value(v: f64, unit: &str, decimals: usize) -> String {
+    if unit == "B/s" {
+        format!("{}/s", format_bytes(v.max(0.0) as u64))
+    } else {
+        format!("{v:.decimals$}{unit}")
     }
 }
 

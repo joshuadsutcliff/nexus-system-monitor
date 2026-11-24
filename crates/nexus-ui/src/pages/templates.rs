@@ -433,6 +433,20 @@ pub fn builtin_blank() -> Page {
     template_shell(BLANK_TEMPLATE_ID, "New page", Vec::new())
 }
 
+/// True when `id` is a template this build knows (Reset to template can run). Cheap: no
+/// page is built.
+pub fn is_known_template(id: &TemplateId) -> bool {
+    matches!(
+        id.0.as_str(),
+        DASHBOARD_TEMPLATE_ID
+            | PERFORMANCE_TEMPLATE_ID
+            | THERMALS_TEMPLATE_ID
+            | DISK_TEMPLATE_ID
+            | NETWORK_TEMPLATE_ID
+            | BLANK_TEMPLATE_ID
+    )
+}
+
 /// The page a template id builds, for Add Page and Reset. `None` for an unknown template.
 /// The page id is random; the caller sets the real one.
 pub fn template_page(id: &TemplateId) -> Option<Page> {
@@ -451,6 +465,23 @@ pub fn template_page(id: &TemplateId) -> Option<Page> {
 mod tests {
     use super::*;
     use crate::pages::model::{PageFile, page_file_to_json, parse_page_file};
+
+    #[test]
+    fn known_template_check_matches_template_page() {
+        for id in [
+            DASHBOARD_TEMPLATE_ID,
+            PERFORMANCE_TEMPLATE_ID,
+            THERMALS_TEMPLATE_ID,
+            DISK_TEMPLATE_ID,
+            NETWORK_TEMPLATE_ID,
+            BLANK_TEMPLATE_ID,
+            "builtin.fromTheFuture",
+            "",
+        ] {
+            let t = TemplateId(id.to_string());
+            assert_eq!(is_known_template(&t), template_page(&t).is_some(), "{id}");
+        }
+    }
     use crate::pages::registry::FaceRegistry;
     use crate::pages::store::check_page;
 

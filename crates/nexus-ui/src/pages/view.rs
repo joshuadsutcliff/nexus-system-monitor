@@ -9,7 +9,9 @@
 //! existing face drawing code draws it unchanged. A face without a legacy drawer (`gauge`, or
 //! an unknown face id from a newer Nexus) has no adapter and draws a placeholder.
 
-use super::model::{BindingRole, ColumnsConfig, NodeId, Page, RowKind, SensorSelector, Tile};
+use super::model::{
+    BindingRole, ColumnsConfig, NodeId, Page, PageMargin, RowKind, SensorSelector, Tile,
+};
 use super::patterns::{GroupTable, NamedGroups, Pattern};
 use super::store::MAX_COLUMNS_PER_ROW;
 use crate::faces::{DashboardTile, FaceKind, SensorDescriptor, SensorPath, TileFaceConfig};
@@ -47,6 +49,61 @@ pub struct GaugeView {
     pub level_colors: bool,
     /// Draw the plain-language host summary beside the ring.
     pub host_summary: bool,
+    /// The first member is the health score sensor: the renderer uses the per-tick cached
+    /// health report instead of scoring the snapshot again.
+    pub health: bool,
+}
+
+/// Which smoothed app meter a strip member uses. Resolved once, so the draw path does no
+/// string matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeterKind {
+    Cpu,
+    Memory,
+    Gpu,
+    /// No smoothed meter: the level is the value over 100.
+    Other,
+}
+
+/// One member of a `vfdRow` strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripMeter {
+    pub kind: MeterKind,
+    pub unit: &'static str,
+    /// The member's sensor color, `None` = the accent color.
+    pub color: Option<[u8; 3]>,
+}
+
+/// The value unit of a sensor for meters and readouts: W, C, MHz, B/s, else %.
+pub fn sensor_unit(sp: &SensorPath) -> &'static str {
+    let m = sp.metric.as_str();
+    if m == "watts" {
+        "W"
+    } else if m.contains("celsius") {
+        "C"
+    } else if m == "mhz" {
+        "MHz"
+    } else if m.ends_with("_bps") {
+        "B/s"
+    } else {
+        "%"
+    }
+}
+
+/// The axis unit of a sensor in a line chart: as [`sensor_unit`], but a metric that is not a
+/// percentage has no unit.
+pub fn chart_unit(sp: &SensorPath) -> &'static str {
+    match sensor_unit(sp) {
+        "%" => {
+            let m = sp.metric.as_str();
+            if m.contains("utilization") || m.contains("percent") || m.contains("residency") {
+                "%"
+            } else {
+                ""
+            }
+        }
+        u => u,
+    }
 }
 
 /// Faces drawn by the page renderer itself rather than through a legacy `FaceKind` adapter.
@@ -58,8 +115,16 @@ pub enum PageFaceView {
     Overview(OverviewTopic),
     /// `table` with view `top5`.
     TopProcesses,
-    /// `vfdRow` with layout `strip`: members side by side, no card.
-    VfdStrip,
+    /// `vfdRow` with layout `strip`: members side by side, no card. One meter per member,
+    /// parallel to `members`.
+    VfdStrip(Vec<StripMeter>),
+    /// `grid` with nested face `gauge`: one ring per member, `columns` wide. `maxima` is
+    /// parallel to `members` (the range maximum, else the sensor's default maximum).
+    GaugeGrid {
+        columns: u8,
+        from: f64,
+        maxima: Vec<f64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -115,6 +180,8 @@ pub struct ResolvedPage {
     pub rows: Vec<ResolvedRow>,
     /// Row ids, parallel to `rows`.
     pub row_ids: Vec<NodeId>,
+    /// The page's outer margin setting (the renderer turns it into pixels per density).
+    pub margin: PageMargin,
 }
 
 impl ResolvedPage {
@@ -402,6 +469,13 @@ fn page_face_view(
                 level_colors: style_bool(tile, style::GAUGE_LEVEL_COLORS, false),
                 host_summary: style_str(tile, style::GAUGE_CAPTION)
                     == Some(style::GAUGE_CAPTION_HOST_SUMMARY),
+                health: first.is_some_and(|sp| {
+                    (
+                        sp.category.as_str(),
+                        sp.instance.as_str(),
+                        sp.metric.as_str(),
+                    ) == ("health", "system", "score")
+                }),
             }))
         }
         "overview" => Some(PageFaceView::Overview(
@@ -416,7 +490,54 @@ fn page_face_view(
             Some(PageFaceView::TopProcesses)
         }
         "vfdRow" if style_str(tile, style::VFD_LAYOUT) == Some(style::VFD_LAYOUT_STRIP) => {
-            Some(PageFaceView::VfdStrip)
+            Some(PageFaceView::VfdStrip(
+                members
+                    .iter()
+                    .map(|(sp, _)| {
+                        let key = sp.as_path_string();
+                        StripMeter {
+                            kind: match key.as_str() {
+                                "cpu/total/utilization" => MeterKind::Cpu,
+                                "memory/system/used_percent" => MeterKind::Memory,
+                                "gpu/0/utilization" => MeterKind::Gpu,
+                                _ => MeterKind::Other,
+                            },
+                            unit: sensor_unit(sp),
+                            color: colors.get(key.as_str()).copied(),
+                        }
+                    })
+                    .collect(),
+            ))
+        }
+        "grid"
+            if tile
+                .face_config
+                .nested_face
+                .as_ref()
+                .is_some_and(|f| f.0 == "gauge") =>
+        {
+            let range = tile.face_config.range.filter(|r| !r.auto && r.to > r.from);
+            let maxima = members
+                .iter()
+                .map(|(sp, _)| match range {
+                    Some(r) => r.to,
+                    None => d
+                        .sensors
+                        .iter()
+                        .find(|s| &s.path == sp)
+                        .map(|s| f64::from(s.default_max))
+                        .filter(|m| *m > 0.0)
+                        .unwrap_or(100.0),
+                })
+                .collect();
+            Some(PageFaceView::GaugeGrid {
+                columns: match &tile.face_config.columns {
+                    Some(ColumnsConfig::Count { n }) if *n > 0 => (*n).min(6),
+                    _ => 2,
+                },
+                from: range.map_or(0.0, |r| r.from),
+                maxima,
+            })
         }
         _ => None,
     }
@@ -451,7 +572,11 @@ pub fn resolve_page(page: &Page, d: &Discovery<'_>) -> ResolvedPage {
         rows.push(resolved);
         row_ids.push(row.id.clone());
     }
-    ResolvedPage { rows, row_ids }
+    ResolvedPage {
+        rows,
+        row_ids,
+        margin: page.margin,
+    }
 }
 
 /// Widths of up to [`MAX_COLUMNS_PER_ROW`] weighted columns that share `avail` points with
@@ -693,7 +818,15 @@ mod tests {
         let tiles: Vec<&ResolvedTile> = view.tiles().collect();
         assert_eq!(tiles.len(), 7);
         // Meter strip: three members named by the binding labels, nothing missing.
-        assert_eq!(tiles[0].view, Some(PageFaceView::VfdStrip));
+        let Some(PageFaceView::VfdStrip(meters)) = &tiles[0].view else {
+            panic!("meter strip view expected, got {:?}", tiles[0].view);
+        };
+        assert_eq!(
+            meters.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            vec![MeterKind::Cpu, MeterKind::Memory, MeterKind::Gpu],
+            "meter kinds resolve once from the sensor paths"
+        );
+        assert!(meters.iter().all(|m| m.unit == "%"));
         let labels: Vec<&str> = tiles[0].members.iter().map(|(_, l)| l.as_str()).collect();
         assert_eq!(labels, ["CPU LOAD", "MEMORY USED", "GPU ACTIVE"]);
         assert!(tiles[0].missing.is_empty());
@@ -909,6 +1042,68 @@ mod tests {
             assert!(!rt.all_sensors_missing(), "exact paths always resolve");
             assert_eq!(rt.members.len(), 1);
         }
+    }
+
+    #[test]
+    fn units_resolve_from_the_metric_name() {
+        let u = |p: &str| sensor_unit(&SensorPath::parse_str(p).expect("path"));
+        let c = |p: &str| chart_unit(&SensorPath::parse_str(p).expect("path"));
+        assert_eq!(u("disk/disk0/read_bps"), "B/s");
+        assert_eq!(u("network/en0/tx_bps"), "B/s");
+        assert_eq!(u("soc/package/watts"), "W");
+        assert_eq!(u("cpu/total/utilization"), "%");
+        assert_eq!(c("disk/disk0/write_bps"), "B/s");
+        assert_eq!(c("cpu/total/utilization"), "%");
+        assert_eq!(c("gpu/0/mhz"), "MHz");
+        assert_eq!(c("system/load/avg_1m"), "");
+    }
+
+    #[test]
+    fn nested_gauge_in_a_grid_resolves_to_rings_and_health_gauge_is_flagged() {
+        let grid = Tile {
+            face: FaceId("grid".into()),
+            face_config: crate::pages::model::FaceConfig {
+                nested_face: Some(FaceId("gauge".into())),
+                ..Default::default()
+            },
+            bindings: vec![binding(
+                SensorSelector::Exact {
+                    path: "cpu/total/utilization".into(),
+                },
+                BindingRole::Primary,
+                None,
+            )],
+            ..Tile::default()
+        };
+        let disc = Discovery {
+            sensors: &[],
+            groups: &super::super::patterns::NoGroups,
+            label: &label,
+        };
+        let rt = resolve_tile(&grid, &disc);
+        assert_eq!(
+            rt.view,
+            Some(PageFaceView::GaugeGrid {
+                columns: 2,
+                from: 0.0,
+                maxima: vec![100.0]
+            })
+        );
+        let health = Tile {
+            face: FaceId("gauge".into()),
+            bindings: vec![binding(
+                SensorSelector::Exact {
+                    path: "health/system/score".into(),
+                },
+                BindingRole::Primary,
+                None,
+            )],
+            ..Tile::default()
+        };
+        let Some(PageFaceView::Gauge(g)) = resolve_tile(&health, &disc).view else {
+            panic!("gauge view expected");
+        };
+        assert!(g.health);
     }
 
     #[test]

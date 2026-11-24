@@ -14,7 +14,7 @@ use crate::desktop_views::{
 };
 use crate::faces::{
     ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind, SensorPath,
-    SensorRegistry, TableColumnConfig, WorkspaceProfile, build_disk_shader_blobs,
+    SensorRegistry, SensorValue, TableColumnConfig, WorkspaceProfile, build_disk_shader_blobs,
     build_vector_tunnel_segments, default_process_columns,
 };
 use crate::ipc::{
@@ -519,6 +519,8 @@ struct LaunchHarnessOptions {
     preset_query: Option<String>,
     popout_skin_id: Option<String>,
     text_scale: Option<u16>,
+    /// `--density comfortable|compact`: the density for this run (not saved).
+    density: Option<crate::theme::Density>,
     window_size: Option<(u32, u32)>,
     screensaver: bool,
     test_edit_drawer: bool,
@@ -539,6 +541,7 @@ impl LaunchHarnessOptions {
         self.preset_query.is_some()
             || self.popout_skin_id.is_some()
             || self.text_scale.is_some()
+            || self.density.is_some()
             || self.screensaver
             || self.test_edit_drawer
             || self.test_configure_columns
@@ -839,6 +842,9 @@ struct GuiApp {
     page_view_sig: Option<u64>,
     tile_histories: HashMap<CompactString, CompressedHistoryGraph>,
     sensor_histories: HashMap<CompactString, CompressedHistoryGraph>,
+    /// The health report of the snapshot with this `sampled_at_ns`, scored once per tick
+    /// (toolbar chip, health gauge and host summary share it).
+    health_cache: Option<(u64, Arc<nexus_core::SystemHealthReport>)>,
     picker_search: String,
     /// Discovered sensors, kinds and lowercased search keys for the tile drawer picker. Built
     /// once per discovery change or tile, never per frame.
@@ -943,6 +949,9 @@ struct GuiApp {
     frame_count: u64,
     screenshot_out: Option<PathBuf>,
     screenshot_saved: bool,
+    /// Screenshot runs only: the page layout measured on the last frame (page margin, first
+    /// card padding), printed when the screenshot is taken.
+    layout_probe: String,
     auto_exit_ms: Option<u64>,
     skip_save_prefs: bool,
     update: crate::update_ui::UpdateController,
@@ -1183,6 +1192,9 @@ impl GuiApp {
         if let Some(pct) = harness.text_scale {
             app.theme.text_size_percent = clamp_text_size_percent(pct);
         }
+        if let Some(d) = harness.density {
+            app.theme.density = d;
+        }
         crate::theme::spacing::apply_to_ctx(&egui_ctx, app.theme.density);
         let active_meta = app.theme.active_preset_metadata();
         egui_ctx.set_zoom_factor(
@@ -1381,6 +1393,7 @@ impl GuiApp {
             page_view_sig: None,
             tile_histories: HashMap::new(),
             sensor_histories: HashMap::new(),
+            health_cache: None,
             picker_search: String::new(),
             picker_cache: None,
             page_save_warning: None,
@@ -1477,6 +1490,7 @@ impl GuiApp {
             frame_count: 0,
             screenshot_out,
             screenshot_saved: false,
+            layout_probe: String::new(),
             auto_exit_ms,
             skip_save_prefs,
         };
@@ -1488,18 +1502,26 @@ impl GuiApp {
                 Ok(id) => app_obj.open_page(id),
                 Err(e) => eprintln!("nexus: pages: --test-add-page {t}: {e}"),
             }
-            if harness.test_edit_drawer {
-                // Harness: open the page editor with the tile drawer on the first tile.
-                app_obj.begin_page_edit();
-                app_obj.page_drawer =
-                    crate::pages::edit::first_tile_id(app_obj.active_saved_page())
-                        .map(PageDrawer::Tile);
-            }
-            if harness.test_confirm_switch {
-                // Harness: a dirty edit (one Add Row) on the shown page, then a sidebar click on the
-                // Dashboard. The ConfirmLeave prompt must open and the edited page stay shown.
-                app_obj.begin_page_edit();
-                app_obj.page_edit_mutate(|p| crate::pages::edit::add_row(p, None));
+        }
+        // The two flags below work alone (on the Dashboard page) and after --test-add-page
+        // (on the added page).
+        if harness.test_edit_drawer {
+            // Harness: open the page editor with the tile drawer on the first tile.
+            app_obj.begin_page_edit();
+            app_obj.page_drawer = crate::pages::edit::first_tile_id(app_obj.active_saved_page())
+                .map(PageDrawer::Tile);
+        }
+        if harness.test_confirm_switch {
+            // Harness: a dirty edit (one Add Row) on the shown page, then a request to leave it
+            // (a sidebar click on the Dashboard page, or on Performance when the Dashboard is the
+            // shown page). The ConfirmLeave prompt must open and the edited page stay shown.
+            app_obj.begin_page_edit();
+            app_obj.page_edit_mutate(|p| crate::pages::edit::add_row(p, None));
+            if app_obj.active_page_is_dashboard() {
+                app_obj.leave_page_edit(EditIntent::OpenView(GuiView::Dest(
+                    Destination::Performance,
+                )));
+            } else {
                 app_obj.request_open_page(crate::pages::model::PageId(
                     crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
                 ));
@@ -2749,6 +2771,20 @@ impl GuiApp {
         }
     }
 
+    /// The health report of the shown snapshot. Scored once per snapshot (the tick handler
+    /// fills the cache); a snapshot swapped in some other way is scored on first use.
+    fn health_report(&mut self) -> Arc<nexus_core::SystemHealthReport> {
+        let at = self.snapshot.sampled_at_ns;
+        if let Some((t, r)) = &self.health_cache
+            && *t == at
+        {
+            return Arc::clone(r);
+        }
+        let r = Arc::new(HealthScoring::evaluate_snapshot(&self.snapshot));
+        self.health_cache = Some((at, Arc::clone(&r)));
+        r
+    }
+
     fn update_live_process_and_health_caches(&mut self, snap: &SystemSnapshot) {
         let live_keys: std::collections::HashSet<ProcessKey> =
             snap.processes.iter().map(|p| p.key).collect();
@@ -2769,7 +2805,9 @@ impl GuiApp {
                 .or_default()
                 .push(cpu_val, mem_mib);
         }
-        let health_score = HealthScoring::evaluate_snapshot(snap).overall_score;
+        let report = Arc::new(HealthScoring::evaluate_snapshot(snap));
+        let health_score = report.overall_score;
+        self.health_cache = Some((snap.sampled_at_ns, report));
         self.platform_cache
             .health_tracker
             .record(snap.sampled_at_ns, health_score);
@@ -3003,7 +3041,7 @@ impl GuiApp {
                 * meta.font_size_multiplier.clamp(0.75, 2.0),
         );
 
-        let health_summary = HealthScoring::evaluate_snapshot(&self.snapshot);
+        let health_summary = self.health_report();
 
         // Clean Apple HIG Top Toolbar: title, health chip, command palette, overflow menu.
         egui::Panel::top("nexus_top_toolbar")
@@ -3290,7 +3328,17 @@ impl GuiApp {
                                     continue;
                                 }
                                 let selected = self.active_view == nav;
-                                let resp = sidebar_nav_row(ui, nav.title(), selected, accent);
+                                // The page host row shows the Dashboard page's title, so a
+                                // rename shows even when it is the only page.
+                                let title = if is_page_host {
+                                    entries
+                                        .iter()
+                                        .find(|e| e.is_dashboard())
+                                        .map_or(nav.title(), |e| e.title.as_str())
+                                } else {
+                                    nav.title()
+                                };
+                                let resp = sidebar_nav_row(ui, title, selected, accent);
                                 if is_page_host {
                                     resp.context_menu(|ui| {
                                         if let Some(a) =
@@ -3482,147 +3530,157 @@ impl GuiApp {
         }
 
         // Main Central Panel dispatching all 18 views
-        egui::CentralPanel::default().show(ui, |ui| match self.active_view {
-            GuiView::Dest(Destination::Summary) => self.draw_summary_view(ui, accent),
-            GuiView::Dest(Destination::Performance) => self.draw_performance_view(ui, accent),
-            GuiView::Dest(Destination::Processes) => {
-                if self.draw_processes_view(ui, accent) {
-                    prefs_dirty = true;
+        // The page view uses the page's own outer margin (density token); every other view
+        // keeps egui's central panel frame.
+        let central_frame = if self.active_view == GuiView::Dest(Destination::Summary) {
+            let m = self.app.theme.density.page_margin(self.page_view.margin);
+            egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(m as i8))
+        } else {
+            egui::Frame::central_panel(ui.style())
+        };
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| match self.active_view {
+                GuiView::Dest(Destination::Summary) => self.draw_summary_view(ui, accent),
+                GuiView::Dest(Destination::Performance) => self.draw_performance_view(ui, accent),
+                GuiView::Dest(Destination::Processes) => {
+                    if self.draw_processes_view(ui, accent) {
+                        prefs_dirty = true;
+                    }
                 }
-            }
-            GuiView::Dest(Destination::Services) => {
-                draw_services_view(
-                    ui,
-                    &mut self.platform_cache,
-                    &mut self.action_status,
-                    accent,
-                );
-            }
-            GuiView::Dest(Destination::Startup) => {
-                draw_startup_view(
-                    ui,
-                    &mut self.platform_cache,
-                    &mut self.action_status,
-                    accent,
-                );
-            }
-            GuiView::Dest(Destination::Connections) => {
-                draw_connections_view(ui, &mut self.platform_cache, accent);
-            }
-            GuiView::WirelessRadar => {
-                draw_wireless_radar_view(
-                    ui,
-                    &mut self.platform_cache,
-                    &self.wifi_async_slot,
-                    &self.lan_async_slot,
-                    accent,
-                );
-            }
-            GuiView::Dest(Destination::AppleSilicon) => {
-                self.draw_apple_silicon_view(ui, accent);
-            }
-            GuiView::Dest(Destination::DiskSpace) => self.draw_disk_space_view(ui, accent),
-            GuiView::Dest(Destination::FlightRecorder) => {
-                if self.draw_flight_recorder_view(ui, accent) {
-                    prefs_dirty = true;
+                GuiView::Dest(Destination::Services) => {
+                    draw_services_view(
+                        ui,
+                        &mut self.platform_cache,
+                        &mut self.action_status,
+                        accent,
+                    );
                 }
-            }
-            GuiView::Dest(Destination::Benchmarks) => self.draw_benchmarks_view(ui, accent),
-            GuiView::Dest(Destination::SystemInfo) => {
-                if self.storage_inspector.is_empty() && !self.storage_inspector_loading {
-                    self.storage_inspector_loading = true;
-                    let slot = Arc::clone(&self.storage_inspector_slot);
-                    std::thread::spawn(move || {
-                        let data = collect_storage_inspector();
-                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
-                    });
+                GuiView::Dest(Destination::Startup) => {
+                    draw_startup_view(
+                        ui,
+                        &mut self.platform_cache,
+                        &mut self.action_status,
+                        accent,
+                    );
                 }
-                draw_system_info_and_health_view(
-                    ui,
-                    &self.snapshot,
-                    &mut self.platform_cache,
-                    &self.storage_inspector,
-                    &self.app.theme,
-                    accent,
-                );
-            }
-            GuiView::Dest(Destination::Users) => {
-                draw_users_view(ui, &mut self.platform_cache, accent);
-            }
-            GuiView::Dest(Destination::InstalledApps) => {
-                if draw_installed_apps_view(ui, &mut self.platform_cache, accent) {
-                    prefs_dirty = true;
+                GuiView::Dest(Destination::Connections) => {
+                    draw_connections_view(ui, &mut self.platform_cache, accent);
                 }
-            }
-            GuiView::Dest(Destination::Drivers) => {
-                draw_drivers_view(ui, &mut self.platform_cache, accent);
-            }
-            GuiView::Dest(Destination::PowerAndFreq) => {
-                let prev_sleep = self.sleep_preventing;
-                draw_power_and_freq_view(
-                    ui,
-                    &self.snapshot,
-                    &mut self.sleep_preventing,
-                    &mut self.perf_profiles,
-                    &mut self.action_status,
-                    accent,
-                );
-                if self.sleep_preventing != prev_sleep {
-                    prefs_dirty = true;
+                GuiView::WirelessRadar => {
+                    draw_wireless_radar_view(
+                        ui,
+                        &mut self.platform_cache,
+                        &self.wifi_async_slot,
+                        &self.lan_async_slot,
+                        accent,
+                    );
                 }
-            }
-            GuiView::Dest(Destination::Settings) => {
-                let mut chrome_actions: Vec<ChromeAction> = Vec::new();
-                let mut chrome_dirty = false;
-                let rate_ms = self.preferred_interval_ms;
-                let gaming_active = self.gaming_mode.active;
-                let popout_active =
-                    self.show_popout_overlay && self.app.theme.popout_mode != PopoutMode::Off;
-                let settings_dirty = draw_settings_view(
-                    ui,
-                    &mut self.app.theme,
-                    &mut self.color_wheel,
-                    &mut self.saved_custom_presets,
-                    &mut self.preset_json_buf,
-                    &mut self.quiet_hours,
-                    &mut self.autobalance,
-                    &mut self.idle_throttle,
-                    &mut self.alerts_cpu_thresh,
-                    &mut self.alerts_mem_thresh,
-                    &mut self.alerts_temp_thresh,
-                    &mut self.alerts_disk_thresh,
-                    &mut self.alerts_webhook_buf,
-                    &rt_state,
-                    &mut self.remote_server,
-                    &mut self.remote_allow_cgnat,
-                    &mut self.remote_advertise_bonjour,
-                    self.tokio_rt.handle(),
-                    &mut self.action_status,
-                    accent,
-                    &mut |ui, theme| {
-                        let (dirty, actions) = draw_chrome_controls(
-                            ui,
-                            theme,
-                            &mut self.last_tint_mode,
-                            rate_ms,
-                            gaming_active,
-                            popout_active,
-                            self.confirm_skips.any(),
-                        );
-                        chrome_dirty |= dirty;
-                        chrome_actions.extend(actions);
-                    },
-                    &mut |ui, _theme| self.update.settings_controls(ui),
-                );
-                if settings_dirty || chrome_dirty {
-                    prefs_dirty = true;
+                GuiView::Dest(Destination::AppleSilicon) => {
+                    self.draw_apple_silicon_view(ui, accent);
                 }
-                if self.apply_chrome_actions(chrome_actions) {
-                    prefs_dirty = true;
+                GuiView::Dest(Destination::DiskSpace) => self.draw_disk_space_view(ui, accent),
+                GuiView::Dest(Destination::FlightRecorder) => {
+                    if self.draw_flight_recorder_view(ui, accent) {
+                        prefs_dirty = true;
+                    }
                 }
-            }
-            GuiView::Honesty => self.draw_honesty_view(ui, accent),
-        });
+                GuiView::Dest(Destination::Benchmarks) => self.draw_benchmarks_view(ui, accent),
+                GuiView::Dest(Destination::SystemInfo) => {
+                    if self.storage_inspector.is_empty() && !self.storage_inspector_loading {
+                        self.storage_inspector_loading = true;
+                        let slot = Arc::clone(&self.storage_inspector_slot);
+                        std::thread::spawn(move || {
+                            let data = collect_storage_inspector();
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
+                        });
+                    }
+                    draw_system_info_and_health_view(
+                        ui,
+                        &self.snapshot,
+                        &mut self.platform_cache,
+                        &self.storage_inspector,
+                        &self.app.theme,
+                        accent,
+                    );
+                }
+                GuiView::Dest(Destination::Users) => {
+                    draw_users_view(ui, &mut self.platform_cache, accent);
+                }
+                GuiView::Dest(Destination::InstalledApps) => {
+                    if draw_installed_apps_view(ui, &mut self.platform_cache, accent) {
+                        prefs_dirty = true;
+                    }
+                }
+                GuiView::Dest(Destination::Drivers) => {
+                    draw_drivers_view(ui, &mut self.platform_cache, accent);
+                }
+                GuiView::Dest(Destination::PowerAndFreq) => {
+                    let prev_sleep = self.sleep_preventing;
+                    draw_power_and_freq_view(
+                        ui,
+                        &self.snapshot,
+                        &mut self.sleep_preventing,
+                        &mut self.perf_profiles,
+                        &mut self.action_status,
+                        accent,
+                    );
+                    if self.sleep_preventing != prev_sleep {
+                        prefs_dirty = true;
+                    }
+                }
+                GuiView::Dest(Destination::Settings) => {
+                    let mut chrome_actions: Vec<ChromeAction> = Vec::new();
+                    let mut chrome_dirty = false;
+                    let rate_ms = self.preferred_interval_ms;
+                    let gaming_active = self.gaming_mode.active;
+                    let popout_active =
+                        self.show_popout_overlay && self.app.theme.popout_mode != PopoutMode::Off;
+                    let settings_dirty = draw_settings_view(
+                        ui,
+                        &mut self.app.theme,
+                        &mut self.color_wheel,
+                        &mut self.saved_custom_presets,
+                        &mut self.preset_json_buf,
+                        &mut self.quiet_hours,
+                        &mut self.autobalance,
+                        &mut self.idle_throttle,
+                        &mut self.alerts_cpu_thresh,
+                        &mut self.alerts_mem_thresh,
+                        &mut self.alerts_temp_thresh,
+                        &mut self.alerts_disk_thresh,
+                        &mut self.alerts_webhook_buf,
+                        &rt_state,
+                        &mut self.remote_server,
+                        &mut self.remote_allow_cgnat,
+                        &mut self.remote_advertise_bonjour,
+                        self.tokio_rt.handle(),
+                        &mut self.action_status,
+                        accent,
+                        &mut |ui, theme| {
+                            let (dirty, actions) = draw_chrome_controls(
+                                ui,
+                                theme,
+                                &mut self.last_tint_mode,
+                                rate_ms,
+                                gaming_active,
+                                popout_active,
+                                self.confirm_skips.any(),
+                            );
+                            chrome_dirty |= dirty;
+                            chrome_actions.extend(actions);
+                        },
+                        &mut |ui, _theme| self.update.settings_controls(ui),
+                    );
+                    if settings_dirty || chrome_dirty {
+                        prefs_dirty = true;
+                    }
+                    if self.apply_chrome_actions(chrome_actions) {
+                        prefs_dirty = true;
+                    }
+                }
+                GuiView::Honesty => self.draw_honesty_view(ui, accent),
+            });
 
         // Cmd+K Command Palette Modal
         if self.command_palette_open {
@@ -4869,6 +4927,18 @@ impl GuiApp {
     }
 
     fn draw_summary_view(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        if self.screenshot_out.is_some() {
+            let r = ui.max_rect();
+            self.layout_probe = format!(
+                "density={:?} page_margin_px={} content_rect=[{:.0},{:.0} {:.0}x{:.0}] (points)",
+                self.app.theme.density,
+                self.app.theme.density.page_margin(self.page_view.margin),
+                r.min.x,
+                r.min.y,
+                r.width(),
+                r.height()
+            );
+        }
         let popout = self.app.theme.resolve_popout(true, self.gaming_mode.active);
         let positional =
             popout.positional_palette || self.app.theme.display_mode == DisplayMode::Color;
@@ -4945,7 +5015,7 @@ impl GuiApp {
     /// `hostSummary`). Moved from the hand-drawn Dashboard hero card.
     fn draw_host_summary(&mut self, ui: &mut egui::Ui) {
         let snap = Arc::clone(&self.snapshot);
-        let health = HealthScoring::evaluate_snapshot(&snap);
+        let health = self.health_report();
         let sp = &snap.hardware_telemetry.soc_power;
         let th = &snap.hardware_telemetry.thermals;
         let cpu_pct = measured_opt(&snap.system.cpu_percent);
@@ -5528,26 +5598,89 @@ impl GuiApp {
             if ranked.is_empty() {
                 ui.label("No active process metrics available in snapshot.");
             } else {
+                // Phase B: no row buttons. A click on the name opens the inspector; the
+                // row's context menu holds Inspect and Throttle.
                 egui::Grid::new("dashboard_top_processes_grid")
-                            .num_columns(5)
+                            .num_columns(4)
                             .striped(true)
-                            .spacing([14.0, 6.0])
+                            .spacing([14.0, 0.0])
+                            .min_row_height(self.app.theme.density.row_height())
                             .show(ui, |ui| {
                                 ui.label(RichText::new("Application / Process").strong());
                                 ui.label(RichText::new("Impact").strong());
                                 ui.label(RichText::new("CPU %").strong());
                                 ui.label(RichText::new("Memory").strong());
-                                ui.label(RichText::new("Actions").strong());
                                 ui.end_row();
 
                                 for &(proc_snap, cpu_pct_val, mem_mib, _) in ranked.iter().take(5) {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(proc_snap.name.as_str()).strong());
-                                        ui.label(
-                                            RichText::new(format!("PID {}", proc_snap.key.pid))
+                                    // Ids follow the process, not the row slot: the list re-sorts
+                                    // every snapshot, and the menu must not slide to another process.
+                                    ui.push_id(proc_snap.key, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let name = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(proc_snap.name.as_str())
+                                                            .strong(),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text(
+                                                    "Click to open the Process Inspector. Right-click for more actions.",
+                                                );
+                                            if name.clicked() {
+                                                inspect_action_target = Some(proc_snap.key);
+                                            }
+                                            // Capture the target when the menu opens.
+                                            let target_id = name.id.with("menu_target");
+                                            if name.secondary_clicked() {
+                                                ui.ctx().data_mut(|d| {
+                                                    d.insert_temp(target_id, proc_snap.key)
+                                                });
+                                            }
+                                            name.context_menu(|ui| {
+                                                let captured: Option<ProcessKey> =
+                                                    ui.ctx().data(|d| d.get_temp(target_id));
+                                                let target = resolve_menu_target(
+                                                    captured,
+                                                    self.snapshot.processes.iter().map(|p| p.key),
+                                                );
+                                                let Some(target) = target else {
+                                                    ui.label("Process has exited.");
+                                                    return;
+                                                };
+                                                if ui.button("Inspect").clicked() {
+                                                    inspect_action_target = Some(target);
+                                                    ui.close();
+                                                }
+                                                if ui
+                                                    .button("Throttle (Nice +10)")
+                                                    .on_hover_text(
+                                                        "Lower process scheduling priority (Nice +10, PID+token verified dry-run)",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(p) = self
+                                                        .snapshot
+                                                        .processes
+                                                        .iter()
+                                                        .find(|p| p.key == target)
+                                                    {
+                                                        throttle_action_target =
+                                                            Some((target, p.name.to_string()));
+                                                    }
+                                                    ui.close();
+                                                }
+                                            });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "PID {}",
+                                                    proc_snap.key.pid
+                                                ))
                                                 .font(FontId::proportional(TEXT_BODY))
                                                 .color(ui.visuals().weak_text_color()),
-                                        );
+                                            );
+                                        });
                                     });
 
                                     let (imp_lbl, imp_col) = if cpu_pct_val >= 35.0 {
@@ -5579,26 +5712,6 @@ impl GuiApp {
                                     let mem_lbl = format!("{mem_mib:.1} MiB");
                                     let mem_frac = (mem_mib / total_mem_mib).clamp(0.0, 1.0) as f32;
                                     draw_inline_hbar(ui, mem_frac, &mem_lbl, accent);
-
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .small_button("Inspect")
-                                            .on_hover_text("Open detailed Process Inspector dossier")
-                                            .clicked()
-                                        {
-                                            inspect_action_target = Some(proc_snap.key);
-                                        }
-                                        if ui
-                                            .small_button("Throttle (Nice +10)")
-                                            .on_hover_text(
-                                                "Lower process scheduling priority (Nice +10, PID+token verified dry-run)",
-                                            )
-                                            .clicked()
-                                        {
-                                            throttle_action_target =
-                                                Some((proc_snap.key, proc_snap.name.to_string()));
-                                        }
-                                    });
                                     ui.end_row();
                                 }
                             });
@@ -5625,26 +5738,27 @@ impl GuiApp {
             ui.colored_label(ui.visuals().warn_fg_color, w.as_str());
         }
         let mut ops: Vec<PageEditOp> = Vec::new();
+        let gap = self.app.theme.density.card_gap();
         for (ri, row) in view.rows.iter().enumerate() {
             let Some(row_id) = view.row_ids.get(ri) else {
                 continue;
             };
             if editing {
                 self.draw_edit_row(ui, row_id, row, positional, accent, &mut ops);
-                ui.add_space(SPACE_SM);
+                ui.add_space(gap);
                 continue;
             }
             match row {
                 ResolvedRow::Title(text) => {
                     ui.label(RichText::new(text.as_str()).strong().color(accent));
-                    ui.add_space(SPACE_SM);
+                    ui.add_space(gap);
                 }
                 ResolvedRow::Tiles(cols) => {
                     if cols.is_empty() {
                         continue;
                     }
                     self.draw_tiles_row(ui, cols, positional, accent, &mut ops);
-                    ui.add_space(SPACE_SM);
+                    ui.add_space(gap);
                 }
             }
         }
@@ -5794,10 +5908,11 @@ impl GuiApp {
         ops: &mut Vec<PageEditOp>,
     ) {
         if !self.page_editor.is_editing() {
+            let gap = self.app.theme.density.card_gap();
             let mut first = true;
             for tile in col.sections.iter().flatten() {
                 if !first {
-                    ui.add_space(SPACE_SM);
+                    ui.add_space(gap);
                 }
                 first = false;
                 self.draw_page_tile(ui, tile, positional, accent);
@@ -5999,6 +6114,11 @@ impl GuiApp {
         let (mut save, mut discard, mut add_row, mut add_title, mut configure) =
             (false, false, false, false, false);
         let (mut undo, mut redo, mut reset) = (false, false, false);
+        let can_reset = self
+            .page_editor
+            .session()
+            .and_then(|s| s.current().template.as_ref())
+            .is_some_and(crate::pages::templates::is_known_template);
         let page_drawer_open = self.page_drawer == Some(PageDrawer::Page);
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
@@ -6062,7 +6182,13 @@ impl GuiApp {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Reset to template").clicked() {
+                        if ui
+                            .add_enabled(can_reset, egui::Button::new("Reset to template"))
+                            .on_disabled_hover_text(
+                                "This page was not made from a template this version knows",
+                            )
+                            .clicked()
+                        {
                             reset = true;
                             ui.close();
                         }
@@ -6153,7 +6279,6 @@ impl GuiApp {
     ) -> Option<PageMenuAction> {
         let entries = self.page_library.entries();
         let entry = entries.iter().find(|e| e.id == *id)?;
-        let pos = entries.iter().position(|e| e.id == *id).unwrap_or(0);
         let editing_this = self.page_is_being_edited(id);
         let blocked = self.page_library.save_blocked(id).is_some();
         let mut action = None;
@@ -6181,13 +6306,19 @@ impl GuiApp {
             );
         }
         if ui
-            .add_enabled(pos > 0, egui::Button::new("Move Up"))
+            .add_enabled(
+                self.page_library.can_move(id, -1),
+                egui::Button::new("Move Up"),
+            )
             .clicked()
         {
             pick(ui, PageMenuAction::Move(id.clone(), -1));
         }
         if ui
-            .add_enabled(pos + 1 < entries.len(), egui::Button::new("Move Down"))
+            .add_enabled(
+                self.page_library.can_move(id, 1),
+                egui::Button::new("Move Down"),
+            )
             .clicked()
         {
             pick(ui, PageMenuAction::Move(id.clone(), 1));
@@ -6200,12 +6331,17 @@ impl GuiApp {
         {
             pick(ui, PageMenuAction::SetHidden(id.clone(), true));
         }
-        if entry.template.is_some()
+        if let Some(t) = &entry.template
             && ui
                 .add_enabled(
-                    !editing_this && !blocked,
+                    !editing_this && !blocked && crate::pages::templates::is_known_template(t),
                     egui::Button::new("Reset to template\u{2026}"),
                 )
+                .on_disabled_hover_text(if editing_this || blocked {
+                    "Not available while this page is in Edit or cannot be saved"
+                } else {
+                    "This page was made from a template this version does not know"
+                })
                 .clicked()
         {
             pick(
@@ -6459,8 +6595,8 @@ impl GuiApp {
         // page is in Editing they are disabled, so nothing bypasses ConfirmLeave.
         let enabled = !self.page_editor.is_editing();
         match &tile.view {
-            Some(PageFaceView::VfdStrip) => {
-                self.draw_vfd_strip_tile(ui, tile, positional, accent);
+            Some(PageFaceView::VfdStrip(meters)) => {
+                self.draw_vfd_strip_tile(ui, tile, meters, positional, accent);
                 return;
             }
             Some(PageFaceView::Overview(topic)) => {
@@ -6474,9 +6610,11 @@ impl GuiApp {
                 ui.add_enabled_ui(enabled, |ui| self.draw_top_processes_card(ui, accent));
                 return;
             }
-            Some(PageFaceView::Gauge(_)) | None => {}
+            Some(PageFaceView::Gauge(_) | PageFaceView::GaugeGrid { .. }) | None => {}
         }
-        hig_card(ui, |ui| {
+        let mut inner_min: Option<egui::Pos2> = None;
+        let card = hig_card(ui, |ui| {
+            inner_min = Some(ui.max_rect().min);
             ui.set_min_width(ui.available_width());
             if tile.show_title {
                 ui.horizontal_wrapped(|ui| {
@@ -6491,6 +6629,19 @@ impl GuiApp {
                     return;
                 }
                 self.draw_gauge_face(ui, tile, g, accent);
+                return;
+            }
+            if let Some(PageFaceView::GaugeGrid {
+                columns,
+                from,
+                maxima,
+            }) = &tile.view
+            {
+                if tile.all_sensors_missing() {
+                    ui.label(RichText::new("Missing sensor").weak());
+                    return;
+                }
+                self.draw_gauge_grid(ui, tile, usize::from(*columns), *from, maxima, accent);
                 return;
             }
             match &tile.legacy {
@@ -6515,6 +6666,18 @@ impl GuiApp {
                 }
             }
         });
+        if self.screenshot_out.is_some()
+            && !self.layout_probe.contains("card_padding")
+            && let Some(m) = inner_min
+        {
+            let outer = card.response.rect;
+            self.layout_probe.push_str(&format!(
+                " first_card=`{}` card_padding_px=[left {:.0}, top {:.0}]",
+                tile.title,
+                m.x - outer.min.x,
+                m.y - outer.min.y
+            ));
+        }
     }
 
     /// `gauge` face: one value as a ring. The maximum is the Total binding's value when it
@@ -6532,9 +6695,12 @@ impl GuiApp {
             ui.label(RichText::new("No sensor").weak());
             return;
         };
-        let value = sp
-            .resolve_metric(&self.snapshot)
-            .and_then(|m| measured_opt(&m));
+        let value = if g.health {
+            Some(self.health_report().overall_score)
+        } else {
+            sp.resolve_metric(&self.snapshot)
+                .and_then(|m| measured_opt(&m))
+        };
         let max = g
             .total
             .as_ref()
@@ -6564,6 +6730,37 @@ impl GuiApp {
         });
     }
 
+    /// `grid` with nested `gauge`: one ring per member, `columns` wide, each against its own
+    /// maximum (resolved once in `maxima`).
+    fn draw_gauge_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        tile: &crate::pages::view::ResolvedTile,
+        columns: usize,
+        from: f64,
+        maxima: &[f64],
+        accent: Color32,
+    ) {
+        let cols = columns.clamp(1, 6);
+        egui::Grid::new(("page_gauge_grid", tile.id.as_str()))
+            .num_columns(cols)
+            .spacing([self.app.theme.density.card_gap(); 2])
+            .show(ui, |ui| {
+                for (idx, ((sp, label), max)) in tile.members.iter().zip(maxima).enumerate() {
+                    let value = sp
+                        .resolve_metric(&self.snapshot)
+                        .and_then(|m| measured_opt(&m));
+                    let span = (*max - from).max(1e-9);
+                    let frac = value.map(|v| ((v - from) / span).clamp(0.0, 1.0));
+                    let text = value.map_or_else(|| "n/a".to_string(), |v| format!("{v:.0}"));
+                    draw_gauge_ring(ui, frac, &text, label.as_str(), accent);
+                    if (idx + 1).is_multiple_of(cols) {
+                        ui.end_row();
+                    }
+                }
+            });
+    }
+
     /// `vfdRow` face with layout `strip`: the members side by side with no card (the meter
     /// strip that used to sit above every Dashboard). Uses the app's smoothed meter level
     /// for the sensors it keeps one for.
@@ -6571,9 +6768,11 @@ impl GuiApp {
         &mut self,
         ui: &mut egui::Ui,
         tile: &crate::pages::view::ResolvedTile,
+        meters: &[crate::pages::view::StripMeter],
         positional: bool,
         accent: Color32,
     ) {
+        use crate::pages::view::MeterKind;
         if tile.members.is_empty() {
             hig_card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -6586,25 +6785,25 @@ impl GuiApp {
             .len()
             .min(crate::pages::store::MAX_COLUMNS_PER_ROW);
         ui.columns(n, |cols| {
-            for ((sp, label), col_ui) in tile.members.iter().zip(cols.iter_mut()) {
+            for (((sp, label), meter), col_ui) in
+                tile.members.iter().zip(meters).zip(cols.iter_mut())
+            {
                 let metric = sp.resolve_metric(&self.snapshot);
-                let unit = vfd_unit(sp);
                 let text = metric.map_or_else(
                     || "Unavailable".to_string(),
-                    |m| m.format_with_unit(1, unit),
+                    |m| format_metric_with_unit(&m, meter.unit),
                 );
-                let level = match sp.as_path_string().as_str() {
-                    "cpu/total/utilization" => self.app.cpu_meter.displayed_level,
-                    "memory/system/used_percent" => self.app.mem_meter.displayed_level,
-                    "gpu/0/utilization" => self.app.gpu_meter.displayed_level,
-                    _ => metric
+                let level = match meter.kind {
+                    MeterKind::Cpu => self.app.cpu_meter.displayed_level,
+                    MeterKind::Memory => self.app.mem_meter.displayed_level,
+                    MeterKind::Gpu => self.app.gpu_meter.displayed_level,
+                    MeterKind::Other => metric
                         .and_then(|m| measured_opt(&m))
                         .map_or(0.0, |v| (v / 100.0).clamp(0.0, 1.0)),
                 };
-                let color = tile
-                    .legacy
-                    .as_ref()
-                    .map_or(accent, |lt| self.sensor_accent(lt, sp, 0, accent));
+                let color = meter
+                    .color
+                    .map_or(accent, |[r, g, b]| Color32::from_rgb(r, g, b));
                 draw_single_vfd_bar(
                     col_ui,
                     label.as_str(),
@@ -6674,17 +6873,9 @@ impl GuiApp {
                         .as_ref()
                         .and_then(|v| v.normalized_fraction(100.0))
                         .unwrap_or(0.0);
-                    let unit = if sp.metric.as_str() == "watts" {
-                        "W"
-                    } else if sp.metric.as_str().contains("celsius") {
-                        "C"
-                    } else if sp.metric.as_str() == "mhz" {
-                        "MHz"
-                    } else {
-                        "%"
-                    };
+                    let unit = crate::pages::view::sensor_unit(sp);
                     let text = val
-                        .map(|v| v.format_display(unit))
+                        .map(|v| format_sensor_value(&v, unit))
                         .unwrap_or_else(|| "Unavailable".to_string());
                     let title = if items.len() == 1 {
                         tile.title.as_str()
@@ -6719,22 +6910,9 @@ impl GuiApp {
                     .iter()
                     .map(|(n, c, g)| (n.as_str(), *c, *g))
                     .collect();
-                let unit = expanded.first().map_or("%", |(sp, _)| {
-                    if sp.metric.as_str() == "watts" {
-                        "W"
-                    } else if sp.metric.as_str().contains("celsius") {
-                        "C"
-                    } else if sp.metric.as_str() == "mhz" {
-                        "MHz"
-                    } else if sp.metric.as_str().contains("utilization")
-                        || sp.metric.as_str().contains("percent")
-                        || sp.metric.as_str().contains("residency")
-                    {
-                        "%"
-                    } else {
-                        ""
-                    }
-                });
+                let unit = expanded
+                    .first()
+                    .map_or("%", |(sp, _)| crate::pages::view::chart_unit(sp));
                 let fill_alpha = (tile.config.fill_opacity.clamp(0.0, 1.0) * 255.0) as u8;
                 draw_multi_series_history_canvas(
                     ui,
@@ -6806,7 +6984,7 @@ impl GuiApp {
                         lbl.clone(),
                         col,
                         val_opt
-                            .map(|v| v.format_display("%"))
+                            .map(|v| format_sensor_value(&v, crate::pages::view::sensor_unit(sp)))
                             .unwrap_or_else(|| "n/a".into()),
                     ));
                 }
@@ -6882,7 +7060,7 @@ impl GuiApp {
                     center,
                     egui::Align2::CENTER_CENTER,
                     format!("{total_val:.0}%"),
-                    FontId::new(16.0, FontFamily::Name("led".into())),
+                    FontId::new(TEXT_SECTION, FontFamily::Name("led".into())),
                     accent,
                 );
                 if tile.config.show_legend && !compact {
@@ -7003,23 +7181,15 @@ impl GuiApp {
                     .first()
                     .map(|(s, _)| s.clone())
                     .unwrap_or_else(|| SensorPath::new("soc", "package", "watts"));
-                let unit = if sp.metric.as_str() == "watts" {
-                    "W"
-                } else if sp.metric.as_str().contains("celsius") {
-                    "C"
-                } else if sp.metric.as_str() == "mhz" {
-                    "MHz"
-                } else {
-                    "%"
-                };
+                let unit = crate::pages::view::sensor_unit(&sp);
                 let display = sp
                     .resolve_value_with_hw(&self.snapshot, hw)
-                    .map(|v| v.format_display(unit))
+                    .map(|v| format_sensor_value(&v, unit))
                     .unwrap_or_else(|| "Unavailable".to_string());
                 ui.label(
                     RichText::new(display)
                         .font(FontId::new(
-                            if compact { 16.0 } else { 22.0 },
+                            if compact { TEXT_SECTION } else { TEXT_TITLE },
                             FontFamily::Name("led".into()),
                         ))
                         .color(accent),
@@ -7056,7 +7226,8 @@ impl GuiApp {
                 egui::Grid::new(format!("tile_proc_{}", tile.id))
                     .num_columns(4)
                     .striped(true)
-                    .spacing([10.0, 3.0])
+                    .spacing([10.0, 0.0])
+                    .min_row_height(self.app.theme.density.row_height())
                     .show(ui, |ui| {
                         ui.label(RichText::new("PID").small().strong().color(accent));
                         ui.label(RichText::new("Name").small().strong().color(accent));
@@ -7088,7 +7259,8 @@ impl GuiApp {
                     egui::Grid::new(format!("tile_apps_{}", tile.id))
                         .num_columns(5)
                         .striped(true)
-                        .spacing([10.0, 3.0])
+                        .spacing([10.0, 0.0])
+                        .min_row_height(self.app.theme.density.row_height())
                         .show(ui, |ui| {
                             ui.label(RichText::new("App").small().strong().color(accent));
                             ui.label(RichText::new("Version").small().strong().color(accent));
@@ -11296,6 +11468,9 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     && ready_for_shot
                 {
                     let out_path = self.screenshot_out.clone();
+                    if !self.layout_probe.is_empty() {
+                        eprintln!("nexus: layout: {}", self.layout_probe);
+                    }
                     self.egui_ctx
                         .send_viewport_cmd(egui::ViewportCommand::Screenshot(
                             egui::ScreenshotCallback::new(move |image: Arc<egui::ColorImage>| {
@@ -11821,6 +11996,16 @@ pub fn run_desktop_app() {
             "--text-scale" => {
                 if let Some(pct) = args.next().and_then(|s| s.parse::<u16>().ok()) {
                     harness.text_scale = Some(pct);
+                }
+            }
+            "--density" => {
+                if let Some(v) = args.next() {
+                    match crate::theme::Density::from_slug(&v) {
+                        Some(d) => harness.density = Some(d),
+                        None => eprintln!(
+                            "nexus-monitor: invalid --density '{v}': expected comfortable or compact"
+                        ),
+                    }
                 }
             }
             "--window-size" => {
@@ -12384,16 +12569,20 @@ fn draw_stacked_bar(
 }
 
 /// The unit a VFD bar shows for a sensor (same rule as the VFD face).
-fn vfd_unit(sp: &SensorPath) -> &'static str {
-    let m = sp.metric.as_str();
-    if m == "watts" {
-        "W"
-    } else if m.contains("celsius") {
-        "C"
-    } else if m == "mhz" {
-        "MHz"
+/// A metric with its unit. Bytes per second read as KiB/s, MiB/s, GiB/s (`format_bytes`).
+fn format_metric_with_unit(m: &Metric<f64>, unit: &str) -> String {
+    if unit == "B/s" {
+        format!("{}/s", format_metric_bytes(m))
     } else {
-        "%"
+        m.format_with_unit(1, unit)
+    }
+}
+
+/// A sensor value with its unit. Bytes per second read as KiB/s, MiB/s, GiB/s.
+fn format_sensor_value(v: &SensorValue, unit: &str) -> String {
+    match v {
+        SensorValue::Numeric(m) => format_metric_with_unit(m, unit),
+        other => other.format_display(unit),
     }
 }
 
@@ -12428,14 +12617,14 @@ fn draw_gauge_ring(ui: &mut egui::Ui, frac: Option<f64>, text: &str, caption: &s
         center - Vec2::new(0.0, 6.0),
         egui::Align2::CENTER_CENTER,
         text,
-        FontId::proportional(19.0),
+        FontId::proportional(TEXT_TITLE),
         col,
     );
     painter.text(
         center + Vec2::new(0.0, 12.0),
         egui::Align2::CENTER_CENTER,
         caption,
-        FontId::proportional(11.5),
+        FontId::proportional(TEXT_CAPTION),
         ui.visuals().weak_text_color(),
     );
 }
@@ -13385,5 +13574,47 @@ fn popout_skin_short_label(skin_id: &str) -> &'static str {
         "mediaPlayer" => "Media Player",
         "com.nexus.wintaskman" => "Win2000",
         _ => "Console",
+    }
+}
+
+/// The process a context-menu action targets: the key captured when the menu opened,
+/// only if that process is still in the live set. `None` means it exited.
+fn resolve_menu_target(
+    captured: Option<ProcessKey>,
+    mut live: impl Iterator<Item = ProcessKey>,
+) -> Option<ProcessKey> {
+    let k = captured?;
+    live.any(|l| l == k).then_some(k)
+}
+
+#[cfg(test)]
+mod menu_target_tests {
+    use super::*;
+
+    fn key(pid: i32) -> ProcessKey {
+        ProcessKey {
+            pid,
+            creation_token_us: 1,
+            uid: None,
+        }
+    }
+
+    #[test]
+    fn menu_action_uses_captured_key_not_row_slot() {
+        let live = [key(2), key(1), key(3)]; // re-sorted since the menu opened
+        assert_eq!(
+            resolve_menu_target(Some(key(1)), live.iter().copied()),
+            Some(key(1))
+        );
+    }
+
+    #[test]
+    fn menu_action_refuses_exited_process() {
+        let live = [key(2), key(3)];
+        assert_eq!(
+            resolve_menu_target(Some(key(1)), live.iter().copied()),
+            None
+        );
+        assert_eq!(resolve_menu_target(None, live.iter().copied()), None);
     }
 }
