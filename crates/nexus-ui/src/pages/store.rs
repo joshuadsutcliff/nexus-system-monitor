@@ -568,6 +568,11 @@ pub fn migrated_dashboard(legacy: &PageEngine, registry: &FaceRegistry) -> (Page
             .map(|t| format!("tile {t}: update interval clamped to 60000 ms")),
     );
     notes.extend(sanitize_migrated(&mut page, registry));
+    // A fresh migration already holds the Dashboard template rows, so the start-up upgrade
+    // never prepends them a second time.
+    if let Err(skip) = super::templates::upgrade_from_template(&mut page) {
+        notes.push(skip.to_string());
+    }
     (page, notes)
 }
 
@@ -638,13 +643,22 @@ pub fn startup(dir: &Path, legacy: &PageEngine, registry: &FaceRegistry, write: 
         notes_sink(n);
         Some(p)
     };
-    let (page, source, pnotes) = load_page(dir, DASHBOARD_PAGE_ID, registry, &mut fallback);
+    let (mut page, source, pnotes) = load_page(dir, DASHBOARD_PAGE_ID, registry, &mut fallback);
     notes.extend(pnotes);
     let mut wrote = false;
     let newer = source == PageSource::NewerVersion;
+    // One-time, versioned template upgrade (PR 6). It also runs in memory when nothing may be
+    // written, so the page draws the same either way. A newer-version file is never touched.
+    let upgraded = match super::templates::upgrade_from_template(&mut page) {
+        Ok(changed) => changed,
+        Err(skip) => {
+            notes.push(skip.to_string());
+            false
+        }
+    };
     // A page or index from a newer Nexus: write nothing at all this run.
     if write && !newer && !index_newer {
-        if source != PageSource::File {
+        if source != PageSource::File || upgraded {
             match save_page(dir, &page, registry) {
                 Ok(()) => wrote = true,
                 Err(e) => notes.push(format!("could not write the recovered page: {e}")),
@@ -781,10 +795,11 @@ mod tests {
         assert_eq!(files_in(&dir), vec!["dashboard.json", "index.json"]);
         let on_disk = read_page_file(&dir.join("dashboard.json"), &reg()).expect("valid page");
         assert_eq!(on_disk, s.page);
+        let n_tpl = crate::pages::templates::dashboard_template_rows().len();
         assert_eq!(
             on_disk.rows.len(),
-            1 + 3 + 1,
-            "title row, 3 paired rows, 1 full row"
+            n_tpl + 1 + 3 + 1,
+            "template rows, title row, 3 paired rows, 1 full row"
         );
         let idx = read_index_file(&dir.join(INDEX_FILE)).expect("valid index");
         assert_eq!(idx.order, vec![PageId("dashboard".into())]);
@@ -861,7 +876,13 @@ mod tests {
             .flat_map(|c| &c.sections)
             .map(|sec| sec.tiles.len())
             .sum();
-        assert_eq!(tiles, legacy.tiles.len());
+        let tpl_tiles: usize = crate::pages::templates::dashboard_template_rows()
+            .iter()
+            .flat_map(|r| &r.columns)
+            .flat_map(|c| &c.sections)
+            .map(|sec| sec.tiles.len())
+            .sum();
+        assert_eq!(tiles, tpl_tiles + legacy.tiles.len());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1072,6 +1093,69 @@ mod tests {
         assert!(save_edited_page(&dir, &s.page, &reg()).is_err());
         assert_eq!(fs::read(dir.join("dashboard.json")).expect("page"), newer);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr5_dashboard_gains_the_template_rows_exactly_once() {
+        use crate::pages::templates::{DASHBOARD_TEMPLATE_REVISION, dashboard_template_rows};
+        let dir = tmp_dir("pr5_upgrade");
+        // A dashboard.json as PR 5 wrote it: migrated Pro rows, no template revision, plus a
+        // user edit.
+        let (mut pr5, _) = crate::pages::migrate::migrate_legacy_page(&legacy_custom());
+        crate::pages::edit::add_title_row(&mut pr5, None, "My row");
+        assert_eq!(pr5.template_revision, 0);
+        fs::create_dir_all(&dir).expect("mkdir");
+        save_page(&dir, &pr5, &reg()).expect("save");
+        save_index(&dir, &PageIndex::with_pages(vec![pr5.id.clone()])).expect("index");
+
+        let n_tpl = dashboard_template_rows().len();
+        let first = startup(&dir, &PageEngine::default(), &reg(), true);
+        assert_eq!(first.kind, StartupKind::Loaded(PageSource::File));
+        assert!(first.wrote, "the upgraded page is saved");
+        assert_eq!(first.page.template_revision, DASHBOARD_TEMPLATE_REVISION);
+        assert_eq!(first.page.rows.len(), pr5.rows.len() + n_tpl);
+        assert_eq!(
+            &first.page.rows[n_tpl..],
+            &pr5.rows[..],
+            "Pro rows and edits kept"
+        );
+        // The previous file is the .bak.
+        let bak = read_page_file(&dir.join("dashboard.json.bak"), &reg()).expect("bak");
+        assert_eq!(bak, pr5);
+
+        // Second start: nothing to do, nothing written.
+        let on_disk = fs::read(dir.join("dashboard.json")).expect("page");
+        let second = startup(&dir, &PageEngine::default(), &reg(), true);
+        assert!(!second.wrote);
+        assert_eq!(second.page, first.page);
+        assert_eq!(fs::read(dir.join("dashboard.json")).expect("page"), on_disk);
+
+        // A fresh migration already holds the template rows.
+        let dir2 = tmp_dir("fresh_has_template");
+        let fresh = startup(&dir2, &PageEngine::new_default_summary(), &reg(), true);
+        assert_eq!(fresh.kind, StartupKind::Migrated);
+        assert_eq!(fresh.page.template_revision, DASHBOARD_TEMPLATE_REVISION);
+        let again = startup(&dir2, &PageEngine::default(), &reg(), true);
+        assert!(!again.wrote);
+        assert_eq!(again.page, fresh.page);
+
+        // Read-only runs (screenshots) upgrade in memory and write nothing.
+        let dir3 = tmp_dir("pr5_upgrade_ro");
+        fs::create_dir_all(&dir3).expect("mkdir");
+        save_page(&dir3, &pr5, &reg()).expect("save");
+        save_index(&dir3, &PageIndex::with_pages(vec![pr5.id.clone()])).expect("index");
+        let before = files_in(&dir3);
+        let ro = startup(&dir3, &PageEngine::default(), &reg(), false);
+        assert_eq!(ro.page.rows.len(), pr5.rows.len() + n_tpl);
+        assert!(!ro.wrote);
+        assert_eq!(files_in(&dir3), before);
+        assert_eq!(
+            read_page_file(&dir3.join("dashboard.json"), &reg()).expect("p"),
+            pr5
+        );
+        for d in [dir, dir2, dir3] {
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

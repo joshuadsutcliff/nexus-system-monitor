@@ -21,6 +21,47 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 /// One concrete sensor and its short label.
 pub type Member = (SensorPath, CompactString);
 
+/// Which Dashboard overview card an `overview` tile draws (style `topic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverviewTopic {
+    Cpu,
+    Memory,
+    Gpu,
+    StorageNetwork,
+}
+
+/// Everything the `gauge` face needs, resolved once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GaugeView {
+    /// Lower end of the ring.
+    pub from: f64,
+    /// Upper end when there is no Total binding: the range maximum, or the sensor's default
+    /// maximum when the range is automatic.
+    pub to: f64,
+    /// The Total binding's first member: its value is the maximum when present.
+    pub total: Option<SensorPath>,
+    /// The sensor color of the first Primary member (binding color or member color).
+    /// `None` = the accent color.
+    pub color: Option<[u8; 3]>,
+    /// Color the ring by level (high is good) instead of the sensor color.
+    pub level_colors: bool,
+    /// Draw the plain-language host summary beside the ring.
+    pub host_summary: bool,
+}
+
+/// Faces drawn by the page renderer itself rather than through a legacy `FaceKind` adapter.
+/// Chosen from the face id and its declared style options at resolve time, so the draw path
+/// does no string matching.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageFaceView {
+    Gauge(GaugeView),
+    Overview(OverviewTopic),
+    /// `table` with view `top5`.
+    TopProcesses,
+    /// `vfdRow` with layout `strip`: members side by side, no card.
+    VfdStrip,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTile {
     /// The page tile id (stable across edits, so tile histories keep their key).
@@ -42,6 +83,8 @@ pub struct ResolvedTile {
     pub subtitle: String,
     /// Selectors that matched no sensor.
     pub missing: Vec<String>,
+    /// Set for faces the page renderer draws itself (see [`PageFaceView`]).
+    pub view: Option<PageFaceView>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +292,11 @@ pub fn resolve_tile(tile: &Tile, d: &Discovery<'_>) -> ResolvedTile {
             }
             all.push(sp.clone());
         }
+        // A user label (rename) names the member of a single-sensor binding.
+        let expanded = match (&b.label, expanded.as_slice()) {
+            (Some(l), [(sp, _)]) => vec![(sp.clone(), CompactString::from(l.as_str()))],
+            _ => expanded,
+        };
         match b.role {
             BindingRole::Primary => members.extend(expanded),
             BindingRole::Total => total.extend(expanded.into_iter().map(|(sp, _)| sp)),
@@ -256,6 +304,7 @@ pub fn resolve_tile(tile: &Tile, d: &Discovery<'_>) -> ResolvedTile {
         }
     }
 
+    let view = page_face_view(tile, total.first().cloned(), &members, &colors, d);
     let legacy = legacy_face(tile).map(|face| {
         let def = TileFaceConfig::default();
         let range = tile.face_config.range.unwrap_or_default();
@@ -315,6 +364,61 @@ pub fn resolve_tile(tile: &Tile, d: &Discovery<'_>) -> ResolvedTile {
         subtitle_path,
         subtitle: String::new(),
         missing,
+        view,
+    }
+}
+
+fn style_str<'a>(tile: &'a Tile, key: &str) -> Option<&'a str> {
+    tile.face_config.style.get(key).and_then(|v| v.as_str())
+}
+
+/// The renderer-drawn view of a tile, from its face id and declared style options.
+fn page_face_view(
+    tile: &Tile,
+    total: Option<SensorPath>,
+    members: &[Member],
+    colors: &HashMap<CompactString, [u8; 3]>,
+    d: &Discovery<'_>,
+) -> Option<PageFaceView> {
+    use super::templates::style;
+    match tile.face.0.as_str() {
+        "gauge" => {
+            let first = members.first().map(|(sp, _)| sp);
+            let auto_max = first
+                .and_then(|sp| d.sensors.iter().find(|s| &s.path == sp))
+                .map(|s| f64::from(s.default_max))
+                .filter(|m| *m > 0.0)
+                .unwrap_or(100.0);
+            let (from, to) = match tile.face_config.range {
+                Some(r) if !r.auto && r.to > r.from => (r.from, r.to),
+                _ => (0.0, auto_max),
+            };
+            let color = first.and_then(|sp| colors.get(sp.as_path_string().as_str()).copied());
+            Some(PageFaceView::Gauge(GaugeView {
+                from,
+                to,
+                total,
+                color,
+                level_colors: style_bool(tile, style::GAUGE_LEVEL_COLORS, false),
+                host_summary: style_str(tile, style::GAUGE_CAPTION)
+                    == Some(style::GAUGE_CAPTION_HOST_SUMMARY),
+            }))
+        }
+        "overview" => Some(PageFaceView::Overview(
+            match style_str(tile, style::OVERVIEW_TOPIC) {
+                Some("memory") => OverviewTopic::Memory,
+                Some("gpu") => OverviewTopic::Gpu,
+                Some("storageNetwork") => OverviewTopic::StorageNetwork,
+                _ => OverviewTopic::Cpu,
+            },
+        )),
+        "table" if style_str(tile, style::TABLE_VIEW) == Some(style::TABLE_VIEW_TOP5) => {
+            Some(PageFaceView::TopProcesses)
+        }
+        "vfdRow" if style_str(tile, style::VFD_LAYOUT) == Some(style::VFD_LAYOUT_STRIP) => {
+            Some(PageFaceView::VfdStrip)
+        }
+        _ => None,
     }
 }
 
@@ -561,6 +665,119 @@ mod tests {
             .filter(|r| matches!(r, ResolvedRow::Tiles(c) if c.len() == 2 && equal_weights(c)))
             .count();
         assert_eq!(paired, 3);
+    }
+
+    #[test]
+    fn dashboard_template_tiles_resolve_to_renderer_views() {
+        use crate::pages::templates::dashboard_template_rows;
+        let page = Page {
+            rows: dashboard_template_rows(),
+            ..Page::default()
+        };
+        let sensors: Vec<SensorDescriptor> = [
+            "cpu/total/utilization",
+            "memory/system/used_percent",
+            "gpu/0/utilization",
+            "health/system/score",
+        ]
+        .iter()
+        .map(|p| d(p))
+        .collect();
+        let g = groups();
+        let disc = Discovery {
+            sensors: &sensors,
+            groups: &g,
+            label: &label,
+        };
+        let view = resolve_page(&page, &disc);
+        let tiles: Vec<&ResolvedTile> = view.tiles().collect();
+        assert_eq!(tiles.len(), 7);
+        // Meter strip: three members named by the binding labels, nothing missing.
+        assert_eq!(tiles[0].view, Some(PageFaceView::VfdStrip));
+        let labels: Vec<&str> = tiles[0].members.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, ["CPU LOAD", "MEMORY USED", "GPU ACTIVE"]);
+        assert!(tiles[0].missing.is_empty());
+        // Health gauge on the health score sensor, fixed 0..100 range, level colors.
+        match &tiles[1].view {
+            Some(PageFaceView::Gauge(g)) => {
+                assert_eq!((g.from, g.to), (0.0, 100.0));
+                assert!(g.level_colors && g.host_summary);
+                assert!(g.total.is_none());
+            }
+            other => panic!("gauge expected, got {other:?}"),
+        }
+        assert_eq!(
+            tiles[1].members[0].0,
+            SensorPath::new("health", "system", "score")
+        );
+        let topics: Vec<_> = tiles[2..6].iter().map(|t| t.view.clone()).collect();
+        assert_eq!(
+            topics,
+            [
+                Some(PageFaceView::Overview(OverviewTopic::Cpu)),
+                Some(PageFaceView::Overview(OverviewTopic::Memory)),
+                Some(PageFaceView::Overview(OverviewTopic::Gpu)),
+                Some(PageFaceView::Overview(OverviewTopic::StorageNetwork)),
+            ]
+        );
+        assert_eq!(tiles[6].view, Some(PageFaceView::TopProcesses));
+        assert!(tiles[6].missing.is_empty());
+    }
+
+    #[test]
+    fn gauge_uses_the_total_binding_and_migrated_faces_keep_no_view() {
+        let tile = Tile {
+            face: FaceId("gauge".into()),
+            bindings: vec![
+                binding(
+                    SensorSelector::Exact {
+                        path: "cpu/core_0/utilization".into(),
+                    },
+                    BindingRole::Primary,
+                    Some(Rgb { r: 1, g: 2, b: 3 }),
+                ),
+                binding(
+                    SensorSelector::Exact {
+                        path: "cpu/total/utilization".into(),
+                    },
+                    BindingRole::Total,
+                    None,
+                ),
+            ],
+            ..Tile::default()
+        };
+        let sensors = fake_sensors();
+        let g = groups();
+        let disc = Discovery {
+            sensors: &sensors,
+            groups: &g,
+            label: &label,
+        };
+        let rt = resolve_tile(&tile, &disc);
+        match rt.view {
+            Some(PageFaceView::Gauge(g)) => {
+                assert_eq!(
+                    g.total,
+                    Some(SensorPath::new("cpu", "total", "utilization"))
+                );
+                assert!(!g.level_colors && !g.host_summary);
+                assert_eq!(
+                    g.color,
+                    Some([1, 2, 3]),
+                    "the binding color reaches the ring"
+                );
+                assert_eq!(
+                    (g.from, g.to),
+                    (0.0, 100.0),
+                    "automatic range: sensor maximum"
+                );
+            }
+            other => panic!("gauge expected, got {other:?}"),
+        }
+        // A plain vfdRow and table (migrated tiles) keep the legacy drawer.
+        let (page, _) = migrate_legacy_page(&PageEngine::new_default_summary());
+        let view = resolve_page(&page, &disc);
+        assert!(view.tiles().all(|t| t.view.is_none()));
     }
 
     #[test]

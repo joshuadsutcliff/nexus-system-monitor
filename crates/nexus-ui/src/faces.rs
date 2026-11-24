@@ -352,6 +352,9 @@ impl SensorPath {
         let inst = self.instance.as_str();
         let met = self.metric.as_str();
 
+        if (cat, inst, met) == ("health", "system", "score") {
+            return Some(health_score_metric(snap));
+        }
         if cat == "cpu" {
             if inst == "total" {
                 return match met {
@@ -554,6 +557,22 @@ fn aggregate_core_cluster(snap: &SystemSnapshot, class: LogicalProcessorClass) -
     )
 }
 
+/// The overall system health score (0 to 100) as a sensor (`health/system/score`). It is
+/// derived from the snapshot by `HealthScoring`, the same score the Dashboard hero showed.
+pub fn health_score_metric(snap: &SystemSnapshot) -> Metric<f64> {
+    Metric::measured(
+        nexus_core::HealthScoring::evaluate_snapshot(snap).overall_score,
+        MetricProvenance {
+            source: SourceId(0),
+            unit_tag: None,
+            sampled_at_ns: snap.sampled_at_ns,
+            window_ns: 0,
+            quality: MetricQuality::Estimated,
+            contributed_by_stale: false,
+        },
+    )
+}
+
 /// Discovers all live and structural sensors from a `SystemSnapshot` for picker UIs and CLI queries.
 pub struct SensorRegistry;
 
@@ -600,6 +619,13 @@ impl SensorRegistry {
                 "Load Average (1m)",
                 "",
                 16,
+                true,
+            ),
+            desc(
+                SensorPath::new("health", "system", "score"),
+                "System Health Score",
+                "",
+                100,
                 true,
             ),
             desc(

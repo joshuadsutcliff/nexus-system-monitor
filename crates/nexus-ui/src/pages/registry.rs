@@ -164,6 +164,33 @@ const ORIENTATION: StyleOption = StyleOption::Choice {
     values: &["vertical", "horizontal"],
 };
 
+// PR 6 options. The first value of a Choice is its default.
+const VFD_LAYOUT: StyleOption = StyleOption::Choice {
+    key: "layout",
+    label: "Layout",
+    values: &["stacked", "strip"],
+};
+const GAUGE_CAPTION: StyleOption = StyleOption::Choice {
+    key: "caption",
+    label: "Caption",
+    values: &["none", "hostSummary"],
+};
+const GAUGE_LEVEL_COLORS: StyleOption = StyleOption::Toggle {
+    key: "levelColors",
+    label: "Color by level",
+    default: false,
+};
+const TABLE_VIEW: StyleOption = StyleOption::Choice {
+    key: "view",
+    label: "Rows",
+    values: &["full", "top5"],
+};
+const OVERVIEW_TOPIC: StyleOption = StyleOption::Choice {
+    key: "topic",
+    label: "Topic",
+    values: &["cpu", "memory", "gpu", "storageNetwork"],
+};
+
 /// The built-in faces, in picker order (spec table).
 pub const BUILTIN_FACES: &[FaceSpec] = &[
     FaceSpec {
@@ -238,7 +265,7 @@ pub const BUILTIN_FACES: &[FaceSpec] = &[
             nestable: true,
             ..NONE_CAPS
         },
-        style_options: &[],
+        style_options: &[GAUGE_CAPTION, GAUGE_LEVEL_COLORS],
         min_size: (100, 100),
     },
     FaceSpec {
@@ -266,7 +293,7 @@ pub const BUILTIN_FACES: &[FaceSpec] = &[
             columns: ColumnsCap::Table,
             ..NONE_CAPS
         },
-        style_options: &[],
+        style_options: &[TABLE_VIEW],
         min_size: (240, 160),
     },
     FaceSpec {
@@ -279,7 +306,7 @@ pub const BUILTIN_FACES: &[FaceSpec] = &[
             nestable: true,
             ..NONE_CAPS
         },
-        style_options: &[],
+        style_options: &[VFD_LAYOUT],
         min_size: (200, 40),
     },
     FaceSpec {
@@ -326,6 +353,16 @@ pub const BUILTIN_FACES: &[FaceSpec] = &[
         caps: NONE_CAPS,
         style_options: &[],
         min_size: (200, 140),
+    },
+    // PR 6: the Dashboard overview cards (processor, memory, graphics and power, storage and
+    // network). Like disk ocean they read fixed sources from the snapshot, so they take no
+    // sensors; the topic is a declared style option.
+    FaceSpec {
+        id: "overview",
+        label: "Overview card",
+        caps: NONE_CAPS,
+        style_options: &[OVERVIEW_TOPIC],
+        min_size: (280, 200),
     },
 ];
 
@@ -395,7 +432,7 @@ mod tests {
         }
         assert!(reg.get("gauge").is_some());
         assert!(reg.get("noSuchFace").is_none());
-        assert_eq!(reg.len(), 13);
+        assert_eq!(reg.len(), 14);
     }
 
     #[test]
@@ -413,7 +450,7 @@ mod tests {
             bool,
             bool,
         );
-        let rows: [Row; 13] = [
+        let rows: [Row; 14] = [
             ("line", true, false, true, true, true, NoCol, false, true),
             ("bar", true, true, false, true, true, NoCol, false, true),
             ("pie", true, true, false, true, false, NoCol, false, true),
@@ -490,6 +527,9 @@ mod tests {
                 NoCol,
                 false,
                 false,
+            ),
+            (
+                "overview", false, false, false, false, false, NoCol, false, false,
             ),
         ];
         let reg = FaceRegistry::builtin();
