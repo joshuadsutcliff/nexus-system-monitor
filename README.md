@@ -1,172 +1,285 @@
 # Nexus System Monitor
 
 <p align="center">
-  <img src="Nexus System Monitor.png" width="128" alt="Nexus System Monitor">
+  <img src="Nexus System Monitor.png" width="128" alt="Nexus System Monitor icon">
 </p>
 
 <p align="center">
-  <a href="https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest"><img src="https://img.shields.io/github/v/release/joshuadsutcliff/nexus-system-monitor?label=latest" alt="Latest Release"></a>
-  <a href="https://github.com/joshuadsutcliff/nexus-system-monitor/actions"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-0A84FF" alt="Platforms"></a>
-  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-2024%20edition-orange" alt="Rust 2024"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License"></a>
+  <strong>A native system monitor, process manager and dashboard builder for macOS, Windows and Linux, written in Rust.</strong>
 </p>
 
-**One system monitor. Every desktop platform. Authoritative telemetry.**
+<p align="center">
+  <a href="https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest"><img src="https://img.shields.io/github/v/release/joshuadsutcliff/nexus-system-monitor?label=latest%20release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0A84FF" alt="Platforms: macOS, Windows, Linux">
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.100.0-orange" alt="Rust 1.100.0"></a>
+</p>
 
-Nexus System Monitor is an 8-crate native Rust (`wgpu` + `egui` + `winit` + `ratatui`) system monitor, process controller, disk space analyzer, wireless and LAN radar, flight recorder, hardware benchmark suite, and skinnable desktop mini-monitor for **macOS**, **Linux**, and **Windows**.
+<p align="center">
+  <img src="docs/screenshots/dashboard-macos.png" alt="The Dashboard on macOS: three VFD meters, a health summary, and the Processor, Memory, Graphics and Silicon Power, and Storage and Network cards">
+</p>
 
-> **Testing or building from source?** Read [TESTING.md](TESTING.md) for platform prerequisites, build commands, and CLI/GUI verification harnesses.
-
----
-
-## Multi-Platform Screenshot Gallery
-
-### macOS (`aarch64-apple-darwin` · Metal)
-
-*Dashboard: Composite health ring, plain-English workload diagnosis, 4 environment pillars, and customizable Pro telemetry tiles*
-![Dashboard on macOS](docs/screenshots/dashboard-macos.png)
-
-*Performance Telemetry Studio: Real-time Total/User/System CPU curves with 4-band non-linear time compression and per-core Efficiency/Performance sparklines*
-![Performance on macOS](docs/screenshots/performance-macos.png)
-
-*Processes & Applications: Human-readable impact badges, inline CPU sparklines, physical footprint bars, and double-verified ProcessKey safety*
-![Processes on macOS](docs/screenshots/processes-macos.png)
-
-*Storage & Disk Space Analyzer: Guided TCC Full Disk Access card, 3D WGSL Ocean Metaballs / 48x26 Defrag Blocks / Tempest Vector Tunnel, squarified treemap, 2-pass SHA-256 duplicate finder, and SQLite snapshot diffs*
-![Disk Space on macOS](docs/screenshots/disk-space-macos.png)
-
-*Apple Silicon Architecture & Thermals: Live libIOReport E-cluster and P-cluster residency, Apple GPU power, Neural Engine state, Media Engine blocks, and AppleSMC die temperature sensors*
-![Apple Silicon on macOS](docs/screenshots/apple-silicon-macos.png)
-
-*System Information & Health: Hardware specification sheet, 5 subsystem VFD health cards, and SQLite health trend trajectory*
-![System Info on macOS](docs/screenshots/system-info-macos.png)
-
-*Wireless Spectrum & LAN Radar: Wi-Fi RF spectrum table, CoreWLAN Location Services privacy unlock guidance, and concurrent TCP/ARP LAN subnet discovery*
-![Wireless & LAN Radar on macOS](docs/screenshots/wireless-macos.png)
-
-*Background Services & Launch Daemons: Live service inventory (`launchd` / `systemd` / Windows SCM) with runtime state filters and dry-run lifecycle controls*
-![Services on macOS](docs/screenshots/services-macos.png)
-
-*Kernel Extensions & System Drivers: SIP & DriverKit unload policy guidance card, interactive CLI copy box, and live `kmutil` + `systemextensionsctl` inventory*
-![Drivers on macOS](docs/screenshots/drivers-macos.png)
-
-*Hardware Benchmark Studio: 4-suite hardware benchmark (SplitMix64 CPU, offscreen Metal/wgpu Compute + Fragment GPU, uncached F_NOCACHE Disk I/O, and HTTPS transfer) anchored to a 100-point reference baseline*
-![Benchmarks on macOS](docs/screenshots/benchmarks-macos.png)
-
-*Measurement Honesty & Sensor Provenance: Real-time audit of every sensor ValueState, quality tier, collector source identifier, and platform permission unlock action*
-![Honesty & Provenance on macOS](docs/screenshots/honesty-macos.png)
-
-*Settings & Appearance: 20 curated themes, interactive HSV color wheel studio, quiet hours, watchdog automation, and ChaCha20-Poly1305 companion remote streaming*
-![Settings on macOS](docs/screenshots/settings-macos.png)
-
-### Linux (`aarch64-unknown-linux-gnu` · Vulkan)
-
-*Linux Dashboard, System Info, and Processes (`/proc` + `/sys` + `statvfs` + `systemd`)*
-![Dashboard on Linux](docs/screenshots/dashboard-linux.png)
-![System Info on Linux](docs/screenshots/system-info-linux.png)
-![Processes on Linux](docs/screenshots/processes-linux.png)
-
-### Windows (`x86_64-pc-windows-gnu` · Win32 + Vulkan)
-
-*Windows Dashboard, System Info, and Independent Native `.nexusskin` Desktop Popout Window*
-![Dashboard on Windows](docs/screenshots/dashboard-windows.png)
-![System Info on Windows](docs/screenshots/system-info-windows.png)
-![Winamp Popout on Windows](docs/screenshots/popout-winamp-windows.png)
+<p align="center">
+  <a href="https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest"><strong>Download the latest release</strong></a>
+</p>
 
 ---
 
-## Design Philosophy & Architecture Decisions
+## Why Nexus
 
-### 1. Apple Human Interface Guidelines (HIG) Progressive Disclosure
-All 18 views follow an inset grouped card hierarchy (`Card Title` -> `1-line plain-English subtitle` -> `Visual Meter / Graph` -> `Action / Detail`). Every screen leads with a human-readable workload summary and color-coded status pills, while low-level engineering data (`CreationToken` integers, `libIOReport` energy channels, `AppleSMC` die sensors, and 20-column tables) remains accessible on demand inside Inspector drawers and column pickers.
-
-### 2. Guided Permission & Feature Unlock Cards
-Whenever OS security boundaries restrict a sensor or directory (macOS Full Disk Access for protected containers, Location Services for Wi-Fi SSID names, App Management for safe Trash uninstallation, Linux `CAP_NET_ADMIN` / `sudo`, or Windows Administrator elevation), Nexus renders an inline guidance card with step-by-step instructions and a one-click button that opens the exact System Settings pane.
-
-### 3. Honesty & Provenance Engine (`nexus-core`)
-Every metric in Nexus carries a typed `Metric<T>` envelope with `ValueState` (`Valid`, `Zero`, `NotYetAvailable`, `Stale`, `Unsupported`, `AccessDenied`, `TransientError`), `MetricQuality` (`Authoritative`, `Derived`, `Estimated`, `Unknown`), sampling window duration, and an interned `SourceId` (for example `darwin.mach.host_processor_info`, `darwin.ioreport.energy_model`, `linux.proc.stat`, or `windows.win32.system_times`). Nexus never fabricates zeros when a sensor requires elevated privileges or a warm delta window.
-
-### 4. PID-Reuse-Safe `ProcessKey` & Double Verification (`nexus-automation`)
-Every process is identified by `ProcessKey { pid, creation_token_us, uid }`. Before `ActionCoordinator` dispatches any signal (`SIGTERM`, `SIGKILL`, `renice`, or `taskkill`), it re-queries the live OS kernel twice around the operation and aborts with `PidReusedOrExited` if the creation timestamp token changed.
-
-### 5. Independent Native `.nexusskin` Desktop Popout Window (`nexus-ui`)
-Launching the Popout Mini-Monitor creates an independent borderless `winit` desktop window sharing the primary `wgpu::Device` and `wgpu::Queue` (`WgpuSetup::Existing`). Users can drag the mini-monitor anywhere on the desktop, minimize or close the main window while the popout stays live at 60 Hz, switch between 5 bundled `.nexusskin` designs (`Console`, `Traces`, `Winamp`, `Windows Media Player`, `Windows 2000 Task Manager`), and pin window level (`TopMost`, `Normal`, `Desktop`).
+- **Build your own dashboard.** The Dashboard is a page made of rows and tiles. Each tile picks one of 14 faces, from line charts and gauges to VFD meters. You can add more pages from templates and share them as `.nexuspage` files.
+- **Every reading says where it came from.** Each metric carries a state, a quality tier and a source ID. When a sensor needs a permission or has no data yet, Nexus shows that instead of a zero.
+- **Process actions check the process first.** Nexus identifies each process by its PID and start time. It checks that key twice before it sends a signal or changes priority, so a reused PID does not get the action.
+- **One app on three desktops.** Native collectors for macOS, Windows and Linux. Release builds for Apple Silicon and Intel Macs, Windows x64 and ARM64, and Linux x64 and ARM64.
+- **GUI and terminal.** The `nexus` command gives you snapshots, process control, a full-screen terminal dashboard and a Prometheus endpoint.
 
 ---
 
-## Workspace Architecture (8 Rust Crates)
+## Themes
 
-| Crate | Responsibility | Safety Policy |
-| :--- | :--- | :--- |
-| [`crates/nexus-core`](crates/nexus-core) | `SystemSnapshot`, `Metric<T>` honesty engine, `CadenceCoordinator`, `HealthScoring`, 4-suite benchmark math, Prometheus `/metrics`, Grafana/Telegraf generators, and RFC-verified ChaCha20-Poly1305 + X25519 companion remote protocol | `#![forbid(unsafe_code)]` |
-| [`crates/nexus-collectors-macos`](crates/nexus-collectors-macos) | Authoritative macOS collector (`mach_host_self`, `proc_pid_rusage`, `libIOReport.dylib` energy/residency, `AppleSMC`, `launchctl`, `diskutil`, `CoreWLAN` / `system_profiler`, `kmutil`) and cross-platform `system_ops` dispatch facade | OS FFI boundary |
-| [`crates/nexus-collectors-linux`](crates/nexus-collectors-linux) | Native Linux collector (`/proc/stat`, `/proc/meminfo`, `/proc/pressure/memory`, `/proc/diskstats`, `/proc/net/dev`, `/proc/[pid]/stat` + `io` + `fd` socket inode attribution, `/sys/class/drm` GPU + `hwmon` power, `/sys/class/thermal`, `systemctl`, XDG autostart) | OS FFI boundary |
-| [`crates/nexus-collectors-windows`](crates/nexus-collectors-windows) | Native Windows collector (`GetSystemTimes`, `NtQuerySystemInformation`, `CallNtPowerInformation`, `GlobalMemoryStatusEx`, `GetTickCount64`, dynamic `nvml.dll` GPU FFI + DXGI/PDH GPU Engine & VRAM fallback, `DeviceIoControl(IOCTL_DISK_PERFORMANCE)` + PDH disk I/O, `GetIfTable2` hardware NIC throughput, PDH ACPI thermal zones, `CreateToolhelp32Snapshot`, `GetProcessTimes`, `GetProcessIoCounters`, `K32GetProcessMemoryInfo`, Registry SCM, Uninstall & Run keys) | OS FFI boundary |
-| [`crates/nexus-disk`](crates/nexus-disk) | Multi-threaded streaming disk scanner, 7-category file classifier, squarified treemap layout, 2-pass FIPS 180-4 SHA-256 duplicate finder, SQLite snapshot & telemetry stores, and `.nexustrace` flight recorder | `#![forbid(unsafe_code)]` |
-| [`crates/nexus-automation`](crates/nexus-automation) | `ActionCoordinator`, wildcard `RulesEngine`, `AutoBalanceService`, `IdleThrottleService`, crash-journaled `GamingModeService`, `QuietHoursService`, `SleepPreventionService`, and webhook `AlertsService` | `#![forbid(unsafe_code)]` |
-| [`crates/nexus-ui`](crates/nexus-ui) | Native `winit` + `wgpu` + `egui` desktop application (`nexus-monitor`), 3 custom WGSL shaders (`naga`-validated), VFD ballistics engine, 20 Crystal-Glass themes, HSV color wheel studio, and independent `.nexusskin` popout window | `#![forbid(unsafe_code)]` |
-| [`crates/nexus-cli`](crates/nexus-cli) | Unified `nexus` / `nexus-cli` command-line interface and full-screen 8-pane `ratatui` + `crossterm` terminal dashboard (`nexus tui`) | `#![forbid(unsafe_code)]` |
+Nexus ships 23 theme presets. They include Nexus Default, Crystal Glass, Clean Light, Dracula, Nord, Solarized Dark, Solarized Light, KDE Breeze Dark and KDE Breeze Light. The KDE System Scheme preset reads the colors in `~/.config/kdeglobals` on Linux. You can also make a custom preset with the color wheel in Settings.
 
----
+<p align="center">
+  <img src="docs/screenshots/theme-presets-macos.png" alt="Six theme presets in a 3 by 2 grid, each showing the top of the Dashboard. Top row: Nexus Default, Clean Light, Cherry Blossom. Bottom row: Neon, Outer Space, Solarized Light">
+</p>
 
-## Building & Packaging
-
-### macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`)
-```bash
-# Run test suite and lint checks
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Build and sign the native macOS application bundle
-./scripts/bundle-macos.sh
-open "target/release/bundle/Nexus System Monitor.app"
-```
-
-### Linux (`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`)
-```bash
-# Ubuntu / Debian dependencies
-sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
-    libxcb-xkb-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libvulkan-dev
-
-# Build portable Linux AppDir + tarball
-./scripts/package-linux.sh
-```
-
-### Windows (`x86_64-pc-windows-msvc` / `x86_64-pc-windows-gnu`)
-```bash
-# Native Windows build or cross-compilation via MinGW-w64
-./scripts/package-windows.sh
-```
+<p align="center">
+  <img src="docs/screenshots/theme-switch.gif" alt="The Settings theme picker. The theme changes to Clean Light, then Neon, then Cherry Blossom">
+</p>
 
 ---
 
-## Unified CLI & Terminal UI (`nexus`)
+## Live graphs and VFD meters
 
-The `nexus` binary provides complete command-line and terminal access to every subsystem:
+Graphs on every data tab scroll in real time. VFD meters show values as lit segments. A VFD row fits narrow tiles: a long title truncates, the value moves below it, and the strip wraps to a second line when the meters get too narrow.
+
+<p align="center">
+  <img src="docs/screenshots/live-graphs.gif" alt="The Processor card graph during a short CPU load spike">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/vfd-meters.gif" alt="VFD meters for CPU Load, Memory Used and GPU Active. The CPU Load meter rises">
+</p>
+
+---
+
+## Composable pages and edit mode
+
+New in 0.10.0. A page has rows, columns, sections and tiles.
+
+- **14 tile faces:** Line chart, Bar, Pie / ring, Big number, Gauge, Grid of mini charts, Table, VFD row, Color grid, Cluster grid, Disk ocean, Disk defrag, Vector tunnel and Overview card.
+- **Edit mode:** Save, Discard, Add Row, Add Title and Configure Page. Undo with Cmd+Z and redo with Cmd+Shift+Z.
+- **Tile drawer:** find sensors with a pattern, for example the read rate of every disk, and give each sensor its own color.
+- **Page templates:** Blank page, Performance, Thermals, Disk and Network.
+- **Export and import:** save a page as a `.nexuspage` file. Import checks the file before it adds the page.
+- **Density:** Comfortable or Compact.
+
+The first time you start 0.10.0, your old dashboard layout moves to a page. A tile whose sensor is gone shows "Missing sensor".
+
+<p align="center">
+  <img src="docs/screenshots/pages-macos.png" alt="A Thermals page made from the Thermals template. The Pages sidebar section lists Dashboard and Thermals">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/page-edit.gif" alt="The Thermals page in edit mode. Add Row adds a row, then Discard removes it">
+</p>
+
+---
+
+## Processes
+
+Click a column header to sort. The table also has a header menu, a column catalog and a Show filter. Switch between List and Tree views. Add a CPU history column, and open a details pane for the selected process.
+
+Send Signal, priority and affinity each have a dialog. The table works from the keyboard. Keyboard actions and Send Signal always ask you to confirm. Before the details pane shows a process, it checks the process start time.
+
+<p align="center">
+  <img src="docs/screenshots/processes-macos.png" alt="Process view controls (search, List, Tree, Application Group, Show filter, Details, Columns) and the first three rows, sorted by memory">
+</p>
+
+---
+
+## Pop-out mini monitors and skins
+
+Open a small monitor in its own borderless window. Pick one of 5 bundled skins (Console, Traces, Winamp, Windows Media Player and Windows Task Manager) and set the window level to TopMost, Normal or Desktop.
+
+<p align="center">
+  <img src="docs/screenshots/popout-winamp-macos.png" width="290" alt="The Winamp skin pop-out mini monitor with skin, window level and opacity controls, showing CPU, GPU, Memory and Thermal">
+</p>
+
+---
+
+## Pro tool views
+
+The sidebar has 18 views. Here are five of them.
+
+| | |
+| :---: | :---: |
+| <img src="docs/screenshots/performance-macos.png" width="400" alt="Performance view"><br>**Performance:** total, user and system CPU curves, per-core activity and memory | <img src="docs/screenshots/apple-silicon-macos.png" width="400" alt="Apple Silicon view"><br>**Apple Silicon** (SoC & Thermals on Windows and Linux): CPU cluster use, GPU, power and temperatures |
+| <img src="docs/screenshots/benchmarks-macos.png" width="400" alt="Benchmarks view"><br>**Benchmarks:** CPU, GPU, disk and internet suites | <img src="docs/screenshots/honesty-macos.png" width="400" alt="Honesty and Provenance view"><br>**Honesty & Provenance:** the state, quality tier and source of every sensor |
+| <img src="docs/screenshots/drivers-macos.png" width="400" alt="Drivers view"><br>**Drivers:** kernel extensions and system drivers |
+
+The other views are Summary (the Dashboard), Processes, Services, Startup Apps, Connections, Wireless & LAN Radar, Disk Space, Power & Freq, System Info, Users, Installed Apps, Flight Recorder and Settings.
+
+---
+
+## Settings
+
+Settings has the theme presets, the color wheel, Density, automation with Quiet Hours and alert thresholds, and the Companion Remote Server.
+
+<p align="center">
+  <img src="docs/screenshots/settings-macos.png" alt="Settings: display and pop-out controls, 23 curated theme presets, quiet hours and alert thresholds, and the Companion Remote Server">
+</p>
+
+---
+
+## Command line and terminal dashboard (`nexus`)
+
+The `nexus` binary ships inside the macOS app and in the NexusCLI archives.
 
 ```bash
-nexus tui                                     # Interactive 8-pane ratatui terminal dashboard
-nexus status                                  # Live telemetry snapshot with provenance & quality tiers
-nexus processes --sort cpu -n 20              # Top processes with CreationToken & physical footprint
-nexus processes --terminate <PID> --dry-run   # Double ProcessKey-verified process action
+nexus tui                                     # Full-screen terminal dashboard
+nexus status                                  # Live snapshot with the source and quality of each metric
+nexus processes --sort cpu -n 20              # Top processes
+nexus processes --terminate <PID> --dry-run   # Preview a process action
 nexus services --running                      # OS services (launchd / systemd / Windows SCM)
-nexus startup                                 # Login items, LaunchAgents, XDG autostart, Registry Run keys
-nexus connections --protocol tcp4             # Active sockets with ProcessKey attribution
-nexus wireless                                # Wi-Fi RF spectrum + concurrent LAN subnet radar
-nexus disk-usage --path . --max-depth 4       # 7-category parallel disk scan + GPU shader blob prep
-nexus disk duplicates .                       # 2-pass SHA-256 exact duplicate finder
-nexus health                                  # Composite 0-100 system health score & bottleneck diagnosis
-nexus alerts status                           # Evaluate threshold alerts against live telemetry
-nexus rules status                            # Evaluate process watchdog & auto-balance rules
-nexus benchmark --suite all --duration-secs 5 # CPU, headless wgpu GPU, uncached Disk, and HTTP transfer suite
-nexus trace record --seconds 5                # Record portable .nexustrace flight capture
-nexus prometheus --port 9182                  # Serve honesty-preserving Prometheus /metrics endpoint
-nexus remote --port 51843                     # Run ChaCha20-Poly1305 encrypted companion remote server
-nexus doctor                                  # Full honesty, provenance, WGSL shader, and .nexusskin audit
+nexus startup                                 # Login items and autostart entries
+nexus connections --protocol tcp4             # Active sockets with the owning process
+nexus wireless                                # Wi-Fi scan and LAN device radar
+nexus disk-usage --path . --max-depth 4       # Disk usage by file category
+nexus disk duplicates .                       # Exact duplicate files (SHA-256)
+nexus health                                  # Health score from 0 to 100, with the bottleneck
+nexus alerts status                           # Check alert thresholds now
+nexus rules status                            # Check automation rules now
+nexus benchmark --suite all --duration-secs 5 # CPU, GPU, disk and internet benchmark
+nexus trace record --seconds 5                # Record a .nexustrace capture
+nexus prometheus --port 9182                  # Serve a Prometheus /metrics endpoint
+nexus remote --port 51843                     # Run the encrypted companion remote server
+nexus doctor                                  # Audit sensors, shaders and skins
 ```
+
+Run `nexus --help` for the full list. After a DMG install on macOS, the binary is at `/Applications/Nexus System Monitor.app/Contents/MacOS/nexus`. To type it as `nexus`, add that folder to your `PATH` or use a NexusCLI archive.
 
 ---
 
-## License
+## Updates
+
+Nexus can check for, download and install updates from inside the app with **Check for Updates...**. The update feed is signed with minisign. The app checks the signature of the feed and of the download before it installs anything. Portable updates replace only the files that Nexus shipped.
+
+---
+
+## Other platforms
+
+Nexus ships builds for Windows and Linux in every [release](https://github.com/joshuadsutcliff/nexus-system-monitor/releases). The screenshots on this page are from macOS 0.10.0. The Windows and Linux builds of 0.10.0 are not hand-tested on hardware.
+
+---
+
+## Install
+
+Download from the [latest release](https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest). The 0.10.0 file names are:
+
+| Platform | App | Portable | CLI only |
+| :--- | :--- | :--- | :--- |
+| macOS, Apple Silicon | `NexusMonitor-MacOS-0.10.0.dmg` | `NexusMonitor-MacOS-Portable-0.10.0.tar.gz` | `NexusCLI-MacOS-0.10.0.tar.gz` |
+| macOS, Intel | `NexusMonitor-MacOS-Intel-0.10.0.dmg` | `NexusMonitor-MacOS-Intel-Portable-0.10.0.tar.gz` | `NexusCLI-MacOS-Intel-0.10.0.tar.gz` |
+| Windows x64 | `NexusMonitor-Windows-Installer-0.10.0.exe` | `NexusMonitor-Windows-Portable-0.10.0.zip` | `NexusCLI-Windows-0.10.0.zip` |
+| Windows ARM64 | `NexusMonitor-Windows-ARM-Installer-0.10.0.exe` | `NexusMonitor-Windows-ARM-Portable-0.10.0.zip` | `NexusCLI-Windows-ARM-0.10.0.zip` |
+| Linux x64 | `NexusMonitor-Linux-0.10.0.AppImage`, `NexusMonitor-Linux-0.10.0.deb` | `NexusMonitor-Linux-Portable-0.10.0.tar.gz` | `NexusCLI-Linux-0.10.0.tar.gz` |
+| Linux ARM64 | | `NexusMonitor-Linux-ARM-Portable-0.10.0.tar.gz` | `NexusCLI-Linux-ARM-0.10.0.tar.gz` |
+
+**macOS:** the app is signed with a Developer ID and notarized by Apple. Open the DMG and drag the app to Applications.
+
+**Windows:** the installers are **not code-signed**. Windows SmartScreen shows a warning when you run one. Click **More info**, then **Run anyway**. The release also has a minisign `.minisig` signature file for each Windows installer and portable zip.
+
+**Linux:** for the AppImage, run `chmod +x NexusMonitor-Linux-0.10.0.AppImage` and then start it. On Debian or Ubuntu, you can run `sudo apt install ./NexusMonitor-Linux-0.10.0.deb`.
+
+### Build from source
+
+`rust-toolchain.toml` pins the toolchain to Rust 1.100.0. If `rustup` does not install it for you, run `rustup toolchain install 1.100.0`.
+
+```bash
+git clone https://github.com/joshuadsutcliff/nexus-system-monitor.git
+cd nexus-system-monitor
+cargo build --release -p nexus-ui --bin nexus-monitor -p nexus-cli --bin nexus
+./target/release/nexus-monitor
+```
+
+On Debian or Ubuntu, install these packages first (the release workflow uses this list):
+
+```bash
+sudo apt-get install -y build-essential pkg-config libxcb-render0-dev libxcb-shape0-dev \
+    libxcb-xfixes0-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+    libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libvulkan-dev
+```
+
+Packaging scripts:
+
+```bash
+./scripts/bundle-macos.sh      # macOS .app bundle (ad-hoc signed) in target/release/bundle/
+./scripts/package-linux.sh     # Linux portable AppDir and tarball
+./scripts/package-windows.sh   # Windows build and package
+```
+
+Format, lint and test checks (CI runs these):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+[TESTING.md](TESTING.md) has more CLI checks and the screenshot harness.
+
+---
+
+## Requirements
+
+| Platform | Minimum |
+| :--- | :--- |
+| macOS | macOS 13.0, Apple Silicon or Intel |
+| Windows | Windows 10 version 1809 (build 17763) or later, x64 or ARM64 |
+| Linux (`.deb`) | `libc6`, `libx11-6`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libwayland-client0`, `libvulkan1` |
+
+Some sensors need a permission. Nexus then shows a card that names the permission and links to the right settings page. Examples are Full Disk Access and Location Services (for Wi-Fi names) on macOS.
+
+---
+
+## Keyboard shortcuts
+
+On Windows and Linux, use Ctrl where this table says Cmd.
+
+| Keys | Where | Action |
+| :--- | :--- | :--- |
+| Cmd+K | Anywhere | Open or close the command palette |
+| F12 | Anywhere | Turn the full-screen screensaver on or off |
+| Esc | Anywhere | Close the command palette or the screensaver |
+| Cmd+Z | Page edit mode | Undo |
+| Cmd+Shift+Z | Page edit mode | Redo |
+| Up / Down | Processes | Move the selection |
+| Cmd+A | Processes | Select all |
+| Enter | Processes | Inspect the selected process |
+| Delete (or Backspace on macOS) | Processes | Quit the selected process, after you confirm |
+| Shift+Delete (or Shift+Backspace on macOS) | Processes | Force quit, after you confirm |
+| Esc | Processes | Clear the selection |
+
+---
+
+## Known limits
+
+- **Windows installers are not code-signed.** Expect a SmartScreen warning.
+- **The Linux and Windows builds of 0.10.0 were not hand-tested on hardware.** The release workflow builds and packages them. Please report problems.
+- **Some sensors need permissions** (see Requirements). Without them, Nexus marks the sensor as unavailable and shows no value.
+- **Wi-Fi network names on macOS** stay hidden until you grant Location Services.
+
+---
+
+## Contribute
+
+Bug reports and pull requests are welcome. Open an [issue](https://github.com/joshuadsutcliff/nexus-system-monitor/issues) with your platform, the Nexus version and the output of `nexus doctor`. Before you open a pull request, run the format, lint and test commands above. [CHANGELOG.md](CHANGELOG.md) lists the changes in each release.
+
+---
+
+## License and credits
 
 Released under the [MIT License](LICENSE).
+
+Nexus is built with [egui](https://github.com/emilk/egui), [wgpu](https://github.com/gfx-rs/wgpu), [winit](https://github.com/rust-windowing/winit), [ratatui](https://github.com/ratatui/ratatui) and [minisign-verify](https://github.com/jedisct1/rust-minisign-verify). The KDE Breeze theme colors come from the published Breeze color scheme files (LGPL-2.0-or-later, KDE contributors).
