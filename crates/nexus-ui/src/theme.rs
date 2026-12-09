@@ -855,6 +855,7 @@ pub struct ThemeEngine {
     pub visual_bloom_level: u32,
     pub smooth_graph_curves: bool,
     pub high_frequency_visuals: bool,
+    pub smooth_graph_scrolling: bool,
     pub text_size_percent: u16,
     pub density: Density,
     pub system_is_dark: bool,
@@ -864,7 +865,7 @@ pub struct ThemeEngine {
     pub active_skin_id: CompactString,
     pub luminance_analyzer: WallpaperLuminanceAnalyzer,
     pub skins: Vec<PopoutSkin>,
-    pub font_system: cosmic_text::FontSystem,
+    font_system: std::sync::OnceLock<cosmic_text::FontSystem>,
     kde_user_scheme: std::sync::OnceLock<kde::KdeScheme>,
 }
 
@@ -876,12 +877,6 @@ impl Default for ThemeEngine {
 
 impl ThemeEngine {
     pub fn new() -> Self {
-        let (michroma_bytes, led_bytes) = load_standalone_fonts(None);
-        let mut db = cosmic_text::fontdb::Database::new();
-        db.load_font_data(michroma_bytes);
-        db.load_font_data(led_bytes);
-        let font_system = cosmic_text::FontSystem::new_with_locale_and_db("en-US".to_string(), db);
-
         let skins = load_standalone_skins(None).unwrap_or_default();
 
         Self {
@@ -895,6 +890,7 @@ impl ThemeEngine {
             visual_bloom_level: 7,
             smooth_graph_curves: true,
             high_frequency_visuals: true,
+            smooth_graph_scrolling: false,
             text_size_percent: 100,
             density: Density::default(),
             system_is_dark: detect_system_dark_mode(),
@@ -904,9 +900,20 @@ impl ThemeEngine {
             active_skin_id: CompactString::const_new("com.nexus.console"),
             luminance_analyzer: WallpaperLuminanceAnalyzer::new(),
             skins,
-            font_system,
+            font_system: std::sync::OnceLock::new(),
             kde_user_scheme: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Lazily initializes the standalone `cosmic-text` font database on first access.
+    pub fn font_system(&self) -> &cosmic_text::FontSystem {
+        self.font_system.get_or_init(|| {
+            let (michroma_bytes, led_bytes) = load_standalone_fonts(None);
+            let mut db = cosmic_text::fontdb::Database::new();
+            db.load_font_data(michroma_bytes);
+            db.load_font_data(led_bytes);
+            cosmic_text::FontSystem::new_with_locale_and_db("en-US".to_string(), db)
+        })
     }
 
     /// KDE roles for the active preset, or `None` when a non-KDE or custom preset is active.
@@ -1074,12 +1081,16 @@ impl ThemeEngine {
                 .and_then(|f| f.design.as_deref())
                 .is_some_and(|d| d.eq_ignore_ascii_case("monospaced"));
 
+            let cols = meters.and_then(|m| m.columns).unwrap_or(2).clamp(1, 3);
+            let rows = quads.len().div_ceil(cols as usize).max(1) as f32;
+            let height = (60.0 + rows * 52.0).max(180.0);
+
             ResolvedPopoutView {
                 skin_id: s.id.clone(),
                 skin_name: s.name.clone(),
                 mode: self.popout_mode,
-                width: 289.0,
-                height: 263.0,
+                width: 324.0,
+                height,
                 effective_opacity,
                 flat_segments: flat,
                 positional_palette: pos,
@@ -1087,7 +1098,7 @@ impl ThemeEngine {
                 meter_style: meters
                     .and_then(|m| m.style.clone())
                     .unwrap_or_else(|| CompactString::const_new("rows")),
-                columns: meters.and_then(|m| m.columns).unwrap_or(2).clamp(1, 3),
+                columns: cols,
                 corner_radius: metrics.and_then(|m| m.corner_radius).unwrap_or(8.0),
                 window_bg_rgba: fill_primary_rgba(surf.and_then(|x| x.window.as_ref()), def_win),
                 window_stroke_rgba: surf
@@ -1112,8 +1123,8 @@ impl ThemeEngine {
                 skin_id: CompactString::const_new("com.nexus.console"),
                 skin_name: CompactString::const_new("Default"),
                 mode: self.popout_mode,
-                width: 289.0,
-                height: 263.0,
+                width: 324.0,
+                height: 180.0,
                 effective_opacity,
                 flat_segments: force_flat,
                 positional_palette: false,

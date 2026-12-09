@@ -341,7 +341,7 @@ jobs:
           echo "CODESIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
           echo "SIGNING_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
-      - name: Build .dmg and .tar.gz packages
+      - name: Stage and sign macOS .app bundles
         run: |
           V="${{ steps.ver.outputs.VERSION }}"
           mkdir -p dist/out dist/cli-arm64 dist/cli-x64
@@ -356,8 +356,8 @@ jobs:
           cp README.md LICENSE dist/cli-x64/
           chmod +x dist/cli-x64/nexus dist/cli-x64/nexus-cli
 
-          # Sign the standalone CLI binaries before they are archived, with the
-          # same Developer ID, secure timestamp and hardened runtime as the app.
+          # Sign the standalone CLI binaries before they are archived or embedded,
+          # with the same Developer ID, secure timestamp and hardened runtime as the app.
           if [[ -z "${CODESIGN_IDENTITY:-}" ]]; then
             echo "::error::CODESIGN_IDENTITY is empty; refusing to ship unsigned CLI binaries"
             exit 1
@@ -367,10 +367,34 @@ jobs:
             codesign --verify --strict --verbose=2 "$BIN"
           done
 
-          bash installer/macos/create-app-bundle.sh osx-arm64 "$V" dist/out dist/cli-arm64/nexus target/aarch64-apple-darwin/release
-          bash installer/macos/create-app-bundle.sh osx-x64   "$V" dist/out dist/cli-x64/nexus   target/x86_64-apple-darwin/release
+          bash installer/macos/create-app-bundle.sh --stage-app-only osx-arm64 "$V" dist/out dist/cli-arm64/nexus target/aarch64-apple-darwin/release
+          bash installer/macos/create-app-bundle.sh --stage-app-only osx-x64   "$V" dist/out dist/cli-x64/nexus   target/x86_64-apple-darwin/release
 
-          tar -czf "dist/out/NexusCLI-MacOS-${V}.tar.gz" -C dist/cli-arm64 .
+      - name: Notarize and staple .app bundles
+        if: env.MACOS_CERT_P12_BASE64 != '' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != ''
+        run: |
+          set -euo pipefail
+          for RID in osx-arm64 osx-x64; do
+            APP="dist/out/stage-${RID}/Nexus System Monitor.app"
+            ZIP="$RUNNER_TEMP/app-${RID}.zip"
+            rm -f "$ZIP"
+            ditto -c -k --keepParent "$APP" "$ZIP"
+            bash installer/macos/notarize.sh "$ZIP" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD"
+            rm -f "$ZIP"
+            xcrun stapler staple "$APP"
+            xcrun stapler validate "$APP"
+          done
+
+      - name: Build .dmg and .tar.gz packages from stapled .app
+        run: |
+          V="${{ steps.ver.outputs.VERSION }}"
+          bash installer/macos/create-app-bundle.sh --package-from-stage osx-arm64 "$V" dist/out dist/cli-arm64/nexus target/aarch64-apple-darwin/release
+          bash installer/macos/create-app-bundle.sh --package-from-stage osx-x64   "$V" dist/out dist/cli-x64/nexus   target/x86_64-apple-darwin/release
+
+          tar -czf "dist/out/NexusCLI-MacOS-arm64-${V}.tar.gz" -C dist/cli-arm64 .
           tar -czf "dist/out/NexusCLI-MacOS-Intel-${V}.tar.gz" -C dist/cli-x64 .
 
       # Sign the DMG container itself (spctl -t open needs it). Done here, not in
@@ -381,51 +405,31 @@ jobs:
         run: |
           set -euo pipefail
           V="${{ steps.ver.outputs.VERSION }}"
-          for DMG in "dist/out/NexusMonitor-MacOS-${V}.dmg" "dist/out/NexusMonitor-MacOS-Intel-${V}.dmg"; do
+          for DMG in "dist/out/NexusMonitor-MacOS-arm64-${V}.dmg" "dist/out/NexusMonitor-MacOS-Intel-${V}.dmg"; do
             codesign --force --sign "$CODESIGN_IDENTITY" --timestamp "$DMG"
           done
 
-      - name: Notarize and staple DMGs
+      - name: Notarize, staple, and validate DMGs
         if: env.MACOS_CERT_P12_BASE64 != '' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != ''
         run: |
           set -euo pipefail
           V="${{ steps.ver.outputs.VERSION }}"
-          for DMG in "dist/out/NexusMonitor-MacOS-${V}.dmg" "dist/out/NexusMonitor-MacOS-Intel-${V}.dmg"; do
+          for DMG in "dist/out/NexusMonitor-MacOS-arm64-${V}.dmg" "dist/out/NexusMonitor-MacOS-Intel-${V}.dmg"; do
             bash installer/macos/notarize.sh "$DMG" \
               --apple-id "$APPLE_ID" \
               --team-id "$APPLE_TEAM_ID" \
               --password "$APPLE_APP_PASSWORD"
             xcrun stapler staple "$DMG"
-          done
+            xcrun stapler validate "$DMG"
 
-      # The portable tar.gz (the in-app updater payload) is built before
-      # notarization, so it holds an un-stapled app. Rebuild it from the
-      # notarized DMG: extract the .app, submit it as its own zip so it has
-      # its own ticket, staple the .app, then overwrite the same tar.gz name.
-      - name: Rebuild portable tar.gz from notarized, stapled app
-        if: env.MACOS_CERT_P12_BASE64 != '' && env.APPLE_ID != '' && env.APPLE_APP_PASSWORD != '' && env.APPLE_TEAM_ID != ''
-        run: |
-          set -euo pipefail
-          V="${{ steps.ver.outputs.VERSION }}"
-          APP="Nexus System Monitor.app"
-          for LABEL in MacOS MacOS-Intel; do
-            DMG="dist/out/NexusMonitor-${LABEL}-${V}.dmg"
-            TARBALL="dist/out/NexusMonitor-${LABEL}-Portable-${V}.tar.gz"
-            WORK="$(mktemp -d)"
-            MNT="$WORK/mnt"
-            mkdir -p "$MNT" "$WORK/app"
+            MNT="$(mktemp -d)"
             hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
-            ditto "$MNT/$APP" "$WORK/app/$APP"
+            test -L "$MNT/nexus"
+            xcrun stapler validate "$MNT/Nexus System Monitor.app"
+            test ! -e "$MNT/Nexus System Monitor.app/Contents/MacOS/nexus-cli"
+            test ! -e "$MNT/Nexus System Monitor.app/Contents/Resources/nexus-icon.icns"
             hdiutil detach "$MNT"
-            ditto -c -k --keepParent "$WORK/app/$APP" "$WORK/app.zip"
-            bash installer/macos/notarize.sh "$WORK/app.zip" \
-              --apple-id "$APPLE_ID" \
-              --team-id "$APPLE_TEAM_ID" \
-              --password "$APPLE_APP_PASSWORD"
-            xcrun stapler staple "$WORK/app/$APP"
-            rm -f "$TARBALL"
-            COPYFILE_DISABLE=1 tar -czf "$TARBALL" -C "$WORK/app" "$APP"
-            rm -rf "$WORK"
+            rmdir "$MNT"
           done
 
       # Notarize the CLI binaries that ship in the NexusCLI tarballs. A bare

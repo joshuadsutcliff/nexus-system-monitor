@@ -10,9 +10,9 @@ SKINS_DIR="${RESOURCES_DIR}/Skins"
 ICON_SRC="${REPO_ROOT}/crates/nexus-ui/assets/AppIcon.png"
 ICONSET_DIR="${REPO_ROOT}/target/release/bundle/AppIcon.iconset"
 
-echo "==> Building release binaries (nexus-monitor, nexus, nexus-cli)..."
+echo "==> Building release binaries (nexus-monitor, nexus)..."
 cd "${REPO_ROOT}"
-cargo build --release -p nexus-ui --bin nexus-monitor -p nexus-cli --bin nexus --bin nexus-cli
+cargo build --release -p nexus-ui --bin nexus-monitor -p nexus-cli --bin nexus
 
 echo "==> Assembling macOS application bundle at: ${BUNDLE_DIR}"
 rm -rf "${BUNDLE_DIR}" "${ICONSET_DIR}"
@@ -20,8 +20,7 @@ mkdir -p "${MACOS_DIR}" "${SKINS_DIR}" "${ICONSET_DIR}"
 
 cp "${REPO_ROOT}/target/release/nexus-monitor" "${MACOS_DIR}/nexus-monitor"
 cp "${REPO_ROOT}/target/release/nexus" "${MACOS_DIR}/nexus"
-cp "${REPO_ROOT}/target/release/nexus-cli" "${MACOS_DIR}/nexus-cli"
-chmod +x "${MACOS_DIR}/nexus-monitor" "${MACOS_DIR}/nexus" "${MACOS_DIR}/nexus-cli"
+chmod +x "${MACOS_DIR}/nexus-monitor" "${MACOS_DIR}/nexus"
 
 cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/Michroma-Regular.ttf" "${RESOURCES_DIR}/Michroma-Regular.ttf"
 cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/LED Dot-Matrix.ttf" "${RESOURCES_DIR}/LED Dot-Matrix.ttf"
@@ -84,7 +83,6 @@ EOF
 
 echo "==> Clearing quarantine/extended attributes and ad-hoc signing bundle..."
 xattr -cr "${BUNDLE_DIR}"
-codesign --force -s - "${MACOS_DIR}/nexus-cli"
 codesign --force -s - "${MACOS_DIR}/nexus"
 codesign --force -s - "${MACOS_DIR}/nexus-monitor"
 codesign --force --deep -s - "${BUNDLE_DIR}"

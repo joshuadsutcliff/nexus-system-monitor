@@ -26,6 +26,20 @@ pub fn push_bounded(buf: &mut VecDeque<f64>, value: f64, cap: usize) {
     });
 }
 
+/// Pushes an `f32` value and drops the oldest one when the buffer is over `cap`.
+/// Values that are not finite store as 0. Negative values store as 0.
+pub fn push_bounded_f32(buf: &mut VecDeque<f32>, value: f64, cap: usize) {
+    let cap = cap.max(1);
+    while buf.len() >= cap {
+        buf.pop_front();
+    }
+    buf.push_back(if value.is_finite() {
+        value.max(0.0) as f32
+    } else {
+        0.0
+    });
+}
+
 /// Removes every entry whose key is not in `live`. Returns how many it removed.
 pub fn evict_missing<K: Eq + Hash, V>(map: &mut HashMap<K, V>, live: &HashSet<K>) -> usize {
     let before = map.len();

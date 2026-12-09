@@ -2,14 +2,19 @@ use crate::TaskManagerApp;
 use crate::assets::{UI_APP_ICON_PNG, load_standalone_fonts};
 use crate::confirm::ProcAction;
 use crate::desktop_views::{
-    AutomationRuntimeState, ColorWheelState, DiskSubTab, GuiView, PlatformDataCache,
+    AutomationRuntimeState, ColorWheelState, DiskSubTab, GuiView, PlatformDataCache, SettingsTab,
+    SlimBannerSpec, SysInfoCategory, draw_clickable_vfd_bar, draw_colors_themes_button,
     draw_configure_columns_panel, draw_connections_view, draw_disk_space_extra_tabs,
-    draw_drivers_view, draw_hig_command_box, draw_inline_hbar, draw_inline_sparkline,
-    draw_installed_apps_view, draw_multi_series_history_canvas, draw_permission_guidance_card,
-    draw_power_and_freq_view, draw_services_view, draw_settings_view, draw_single_vfd_bar,
-    draw_startup_view, draw_system_info_and_health_view, draw_users_view, draw_wireless_radar_view,
-    format_bytes, format_metric_bytes, hig_amber, hig_blue, hig_card, hig_card_header, hig_gray,
-    hig_green, hig_purple, hig_red, hig_status_pill, hig_view_header, metric_mib,
+    draw_disk_top_entries_list, draw_drivers_view, draw_hig_command_box, draw_inline_hbar,
+    draw_inline_sparkline, draw_installed_apps_view, draw_mini_sparkline_f32,
+    draw_multi_series_history_canvas, draw_multi_series_history_canvas_with_units,
+    draw_power_and_freq_view, draw_power_rail_row, draw_services_view, draw_settings_view,
+    draw_single_vfd_bar, draw_slim_permission_banner, draw_startup_view,
+    draw_system_info_and_health_view, draw_users_view, draw_wireless_radar_view, format_bytes,
+    format_metric_bytes, format_unix_timestamp_utc, health_level_hig_color, hig_amber, hig_blue,
+    hig_card, hig_card_header, hig_card_header_with_pill, hig_columns_2_equal,
+    hig_columns_2_equal_idx, hig_gray, hig_green, hig_purple, hig_red, hig_status_pill,
+    hig_view_header, metric_mib, open_macos_privacy_pane, provenance_badge_label, settings_row,
     srgb_rgba_to_color32, srgb_to_color32, trigger_wireless_scans,
 };
 use crate::faces::{
@@ -32,8 +37,8 @@ use crate::theme::spacing::{
     ROW_HEIGHT, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION,
     TEXT_TITLE,
 };
-use crate::theme::{CrystalGlassPreset, ResolvedPopoutView, ThemePresetMetadata};
-use crate::views::{Destination, ProcessGroupingMode};
+use crate::theme::{CrystalGlassPreset, Density, ResolvedPopoutView, ThemePresetMetadata};
+use crate::views::{Destination, PerfSubTab, ProcessGroupingMode, ProcessTableRowView};
 use compact_str::CompactString;
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect,
@@ -55,9 +60,9 @@ use nexus_core::{
     CadenceCoordinator, CadenceLease, DEFAULT_BENCHMARK_DURATION_SECS, DEFAULT_NEXUS_BASELINE,
     DisplayMode, DomainMask, HealthLevel, HealthScoring, HostPlatform, LanRadarReport,
     LogicalProcessorClass, Metric, MetricQuality, MetricReading, PopoutMode, ProcessKey,
-    RemoteServerHandle, SnapshotHub, SystemHardwareSummary, SystemSnapshot, ValueState,
-    VfdTextColor, WirelessScanReport, benchmark_ratios, nexus_score, run_cpu_suite,
-    six_character_ratio,
+    ProcessSnapshot, ProviderHealthState, RemoteServerHandle, SnapshotHub, SystemHardwareSummary,
+    SystemSnapshot, ValueState, VfdTextColor, WirelessScanReport, benchmark_ratios,
+    format_perf_levels, nexus_score, run_cpu_suite, six_character_ratio,
 };
 use nexus_disk::{
     BenchmarkCategory, BenchmarkHistoryStore, CategoryTotal, DiskCategory, DiskNode,
@@ -67,7 +72,7 @@ use nexus_disk::{
     default_benchmark_history_path, default_disk_snapshots_db_path, default_traces_dir,
     entry_at_normalized, run_disk_benchmark, scan_directory_streaming,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
@@ -514,10 +519,68 @@ impl BenchmarkUiState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BenchmarkSubTab {
+    #[default]
+    OverallScore,
+    Cpu,
+    Gpu,
+    Disk,
+    Internet,
+}
+
+impl BenchmarkSubTab {
+    pub const ALL: [Self; 5] = [
+        Self::OverallScore,
+        Self::Cpu,
+        Self::Gpu,
+        Self::Disk,
+        Self::Internet,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OverallScore => "Overall Score",
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::Disk => "Disk",
+            Self::Internet => "Internet",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::OverallScore => "Composite 100-point Nexus baseline across CPU, GPU, and uncached Disk.",
+            Self::Cpu => "SplitMix64 throughput (5s single-core + 5s multi-core).",
+            Self::Gpu => "Offscreen Metal / wgpu compute and graphics shader throughput.",
+            Self::Disk => "Uncached sequential I/O (F_NOCACHE + F_FULLFSYNC).",
+            Self::Internet => "Live HTTPS transfer throughput (download & upload).",
+        }
+    }
+
+    pub const fn category(self) -> Option<BenchmarkCategory> {
+        match self {
+            Self::OverallScore => None,
+            Self::Cpu => Some(BenchmarkCategory::CPU),
+            Self::Gpu => Some(BenchmarkCategory::GPU),
+            Self::Disk => Some(BenchmarkCategory::Disk),
+            Self::Internet => Some(BenchmarkCategory::Internet),
+        }
+    }
+
+    pub fn suites(self) -> Vec<BenchmarkCategory> {
+        match self.category() {
+            Some(c) => vec![c],
+            None => BenchmarkCategory::ALL.to_vec(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct LaunchHarnessOptions {
     preset_query: Option<String>,
     popout_skin_id: Option<String>,
+    popout_settings: bool,
     text_scale: Option<u16>,
     /// `--density comfortable|compact`: the density for this run (not saved).
     density: Option<crate::theme::Density>,
@@ -540,6 +603,7 @@ impl LaunchHarnessOptions {
     fn is_test_mode(&self) -> bool {
         self.preset_query.is_some()
             || self.popout_skin_id.is_some()
+            || self.popout_settings
             || self.text_scale.is_some()
             || self.density.is_some()
             || self.screensaver
@@ -614,6 +678,8 @@ enum PageFileOp {
         bytes: Vec<u8>,
     },
     Import,
+    /// Export System Info report as UTF-8 `.txt`.
+    SysInfoExport { content: String },
 }
 
 /// An open native file dialog (rfd) for page export or import. rfd's guidance for windowed
@@ -761,6 +827,20 @@ fn sidebar_nav_row(
         .interact(egui::Sense::click())
 }
 
+#[derive(Clone, PartialEq)]
+struct CachedThemeSignature {
+    display_mode: DisplayMode,
+    glass_preset: CrystalGlassPreset,
+    custom_preset: Option<ThemePresetMetadata>,
+    use_crystal_glass_backdrop: bool,
+    display_saturation_bits: u32,
+    system_is_dark: bool,
+    density: Density,
+    text_size_percent: u16,
+    glass_alpha: u8,
+    accent: Color32,
+}
+
 struct GuiApp {
     window: Option<Arc<Window>>,
     window_visible: bool,
@@ -773,12 +853,15 @@ struct GuiApp {
     painter: Painter,
     target_format: wgpu::TextureFormat,
     tokio_rt: tokio::runtime::Runtime,
+    event_proxy: EventLoopProxy<UserEvent>,
 
     tray: Option<TrayMenuState>,
     _ipc_guard: Option<SingleInstanceGuard>,
     prefs_path: PathBuf,
     preferred_interval_ms: u64,
     show_popout_overlay: bool,
+    popout_settings_open: bool,
+    elevation_notice_dismissed: bool,
     popout_hovered: bool,
     popout_window: Option<Arc<Window>>,
     popout_egui_ctx: egui::Context,
@@ -797,22 +880,45 @@ struct GuiApp {
 
     app: TaskManagerApp,
     active_view: GuiView,
+    perf_subtab: PerfSubTab,
+    scroll_to_perf_subtab: bool,
+    sysinfo_category: SysInfoCategory,
+    selected_pid: Option<i32>,
+    scroll_to_selected_pid: bool,
+    settings_tab: SettingsTab,
     snapshot: Arc<SystemSnapshot>,
     ui_inbox: tokio::sync::watch::Receiver<Arc<SystemSnapshot>>,
     _cadence_lease: CadenceLease,
     cadence_coord: CadenceCoordinator,
+    last_lease_state: (Duration, DomainMask),
+    cached_theme_state: Option<(CachedThemeSignature, ThemePresetMetadata, Color32)>,
 
     // Multi-Series Performance Telemetry History
     perf_cpu_user_history: CompressedHistoryGraph,
     perf_cpu_sys_history: CompressedHistoryGraph,
     perf_mem_history: CompressedHistoryGraph,
     perf_gpu_history: CompressedHistoryGraph,
+    perf_npu_history: CompressedHistoryGraph,
     perf_pkg_watts_history: CompressedHistoryGraph,
+    perf_cpu_watts_history: CompressedHistoryGraph,
+    perf_gpu_watts_history: CompressedHistoryGraph,
+    perf_ane_watts_history: CompressedHistoryGraph,
+    perf_dram_watts_history: CompressedHistoryGraph,
+    perf_thermal_history: CompressedHistoryGraph,
     perf_disk_read_history: CompressedHistoryGraph,
     perf_disk_write_history: CompressedHistoryGraph,
     perf_net_down_history: CompressedHistoryGraph,
     perf_net_up_history: CompressedHistoryGraph,
-    perf_core_sparklines: Vec<std::collections::VecDeque<f64>>,
+    perf_core_sparklines: Vec<VecDeque<f64>>,
+    // 60-sample mini sparkline buffers for the Performance master rail
+    perf_cpu_sparkline: VecDeque<f32>,
+    perf_mem_sparkline: VecDeque<f32>,
+    perf_disk_sparkline: VecDeque<f32>,
+    perf_net_sparkline: VecDeque<f32>,
+    perf_gpu_sparkline: VecDeque<f32>,
+    perf_npu_sparkline: VecDeque<f32>,
+    perf_energy_sparkline: VecDeque<f32>,
+    perf_thermal_sparkline: VecDeque<f32>,
 
     // Dashboard page edit mode (Edit Page spec, "Edit mode state machine") & tile histories
     page_editor: crate::pages::edit::PageEditor<EditIntent>,
@@ -845,6 +951,8 @@ struct GuiApp {
     /// The health report of the snapshot with this `sampled_at_ns`, scored once per tick
     /// (toolbar chip, health gauge and host summary share it).
     health_cache: Option<(u64, Arc<nexus_core::SystemHealthReport>)>,
+    /// Top-5 CPU process indices cached once per snapshot (`(sampled_at_ns, [idx; 5], count)`).
+    top_cpu_cache: Option<(u64, [usize; 5], usize)>,
     picker_search: String,
     /// Discovered sensors, kinds and lowercased search keys for the tile drawer picker. Built
     /// once per discovery change or tile, never per frame.
@@ -870,7 +978,7 @@ struct GuiApp {
     remote_advertise_bonjour: bool,
 
     // Flight Recorder & DB
-    flight_recorder: Vec<Arc<SystemSnapshot>>,
+    flight_recorder: VecDeque<Arc<SystemSnapshot>>,
     scrub_index: Option<usize>,
     snapshot_db: SnapshotDatabase,
     baseline_snapshot: Option<Arc<SystemSnapshot>>,
@@ -943,6 +1051,8 @@ struct GuiApp {
     edr_headroom: f32,
     bench_state: Arc<Mutex<BenchmarkUiState>>,
     bench_cancel: Arc<AtomicBool>,
+    bench_history_filter: Option<BenchmarkCategory>,
+    benchmark_subtab: BenchmarkSubTab,
 
     start_instant: Instant,
     last_frame_instant: Instant,
@@ -983,15 +1093,14 @@ impl GuiApp {
         std::thread::sleep(Duration::from_millis(120));
         let initial_snap = Arc::new(collector.collect());
 
+        let initial_domains = DomainMask::CPU_MEM_GPU
+            | DomainMask::SOC_POWER
+            | DomainMask::THERMALS
+            | DomainMask::DISK_NET_IO
+            | DomainMask::PROCESSES;
+        let initial_interval = Duration::from_millis(preferred_interval_ms);
         let cadence_coord = CadenceCoordinator::new();
-        let cadence_lease = cadence_coord.acquire_lease(
-            Duration::from_millis(preferred_interval_ms),
-            DomainMask::CPU_MEM_GPU
-                | DomainMask::SOC_POWER
-                | DomainMask::THERMALS
-                | DomainMask::DISK_NET_IO
-                | DomainMask::PROCESSES,
-        );
+        let cadence_lease = cadence_coord.acquire_lease(initial_interval, initial_domains);
         let (publisher, hub) = SnapshotHub::new(Arc::clone(&initial_snap));
         let mut sched_rx = cadence_coord.subscribe_schedule();
 
@@ -1000,10 +1109,15 @@ impl GuiApp {
         let col_proxy = proxy.clone();
         std::thread::spawn(move || {
             loop {
-                let (opt_interval, _domains) = *sched_rx.borrow_and_update();
+                let (opt_interval, domains) = *sched_rx.borrow_and_update();
                 let sleep_dur = opt_interval.unwrap_or(Duration::from_millis(1000));
                 std::thread::sleep(sleep_dur.max(Duration::from_millis(100)));
-                let next_snap = Arc::new(bg_collector.collect());
+                let effective_domains = if domains.is_empty() {
+                    DomainMask::CPU_MEM_GPU
+                } else {
+                    domains
+                };
+                let next_snap = Arc::new(bg_collector.collect_with_domains(effective_domains));
                 publisher.publish(next_snap);
                 let _ = col_proxy.send_event(UserEvent::SnapshotReady);
             }
@@ -1252,9 +1366,6 @@ impl GuiApp {
                 rec.valid_restores.len(),
                 rec.discarded_stale_count
             ),
-            _ if cfg!(debug_assertions) => {
-                "Ready. Double-verified ProcessKey & Single-Instance Lock active.".to_string()
-            }
             _ => String::new(),
         };
 
@@ -1343,11 +1454,14 @@ impl GuiApp {
             painter,
             target_format: wgpu::TextureFormat::Bgra8Unorm,
             tokio_rt,
+            event_proxy: proxy,
             tray: None,
             _ipc_guard: ipc_guard,
             prefs_path,
             preferred_interval_ms,
             show_popout_overlay: popout_forced || saved_prefs.popout_mode != PopoutMode::Off,
+            popout_settings_open: harness.popout_settings,
+            elevation_notice_dismissed: false,
             popout_hovered: false,
             popout_window: None,
             popout_egui_ctx,
@@ -1365,20 +1479,42 @@ impl GuiApp {
             new_rule_cpu_threshold: 5.0,
             app,
             active_view: initial_view,
+            perf_subtab: PerfSubTab::default(),
+            scroll_to_perf_subtab: false,
+            sysinfo_category: SysInfoCategory::default(),
+            selected_pid: None,
+            scroll_to_selected_pid: false,
+            settings_tab: SettingsTab::default(),
             snapshot: Arc::clone(&initial_snap),
             ui_inbox: hub.ui_inbox,
             _cadence_lease: cadence_lease,
             cadence_coord,
+            last_lease_state: (initial_interval, initial_domains),
+            cached_theme_state: None,
             perf_cpu_user_history: CompressedHistoryGraph::new(256),
             perf_cpu_sys_history: CompressedHistoryGraph::new(256),
             perf_mem_history: CompressedHistoryGraph::new(256),
             perf_gpu_history: CompressedHistoryGraph::new(256),
+            perf_npu_history: CompressedHistoryGraph::new(256),
             perf_pkg_watts_history: CompressedHistoryGraph::new(256),
+            perf_cpu_watts_history: CompressedHistoryGraph::new(256),
+            perf_gpu_watts_history: CompressedHistoryGraph::new(256),
+            perf_ane_watts_history: CompressedHistoryGraph::new(256),
+            perf_dram_watts_history: CompressedHistoryGraph::new(256),
+            perf_thermal_history: CompressedHistoryGraph::new(256),
             perf_disk_read_history: CompressedHistoryGraph::new(256),
             perf_disk_write_history: CompressedHistoryGraph::new(256),
             perf_net_down_history: CompressedHistoryGraph::new(256),
             perf_net_up_history: CompressedHistoryGraph::new(256),
             perf_core_sparklines: Vec::new(),
+            perf_cpu_sparkline: VecDeque::with_capacity(60),
+            perf_mem_sparkline: VecDeque::with_capacity(60),
+            perf_disk_sparkline: VecDeque::with_capacity(60),
+            perf_net_sparkline: VecDeque::with_capacity(60),
+            perf_gpu_sparkline: VecDeque::with_capacity(60),
+            perf_npu_sparkline: VecDeque::with_capacity(60),
+            perf_energy_sparkline: VecDeque::with_capacity(60),
+            perf_thermal_sparkline: VecDeque::with_capacity(60),
             page_editor: crate::pages::edit::PageEditor::default(),
             page_drawer: None,
             selected_row: None,
@@ -1394,6 +1530,7 @@ impl GuiApp {
             tile_histories: HashMap::new(),
             sensor_histories: HashMap::new(),
             health_cache: None,
+            top_cpu_cache: None,
             picker_search: String::new(),
             picker_cache: None,
             page_save_warning: None,
@@ -1410,7 +1547,7 @@ impl GuiApp {
             remote_server: None,
             remote_allow_cgnat: false,
             remote_advertise_bonjour: true,
-            flight_recorder: vec![initial_snap.clone()],
+            flight_recorder: VecDeque::from([initial_snap.clone()]),
             scrub_index: None,
             snapshot_db,
             baseline_snapshot: Some(initial_snap),
@@ -1485,6 +1622,8 @@ impl GuiApp {
             edr_headroom: 1.5,
             bench_state: Arc::new(Mutex::new(BenchmarkUiState::load())),
             bench_cancel: Arc::new(AtomicBool::new(false)),
+            bench_history_filter: None,
+            benchmark_subtab: BenchmarkSubTab::default(),
             start_instant: Instant::now(),
             last_frame_instant: Instant::now(),
             frame_count: 0,
@@ -1858,6 +1997,7 @@ impl GuiApp {
 
     fn activate_main_window(&mut self) {
         self.window_visible = true;
+        self.sync_cadence_lease();
         if let Some(w) = &self.window {
             w.set_minimized(false);
             w.set_visible(true);
@@ -1907,8 +2047,13 @@ impl GuiApp {
                 .app
                 .theme
                 .resolve_popout(self.popout_hovered, self.gaming_mode.active);
-            let w = resolved.width.max(240.0);
-            let h = resolved.height.max(180.0);
+            let cols = (resolved.columns as usize).clamp(1, 2);
+            let rows = resolved.quadrants.len().div_ceil(cols).max(1) as f32;
+            let settings_h = if self.popout_settings_open { 92.0 } else { 0.0 };
+            let w = resolved.width.max(324.0);
+            let h = (64.0 + rows * 52.0 + settings_h)
+                .max(resolved.height + settings_h)
+                .max(180.0);
             let target_size = (w as u32, h as u32);
             let level = match self.app.theme.popout_mode {
                 PopoutMode::TopMost => WindowLevel::AlwaysOnTop,
@@ -2232,6 +2377,20 @@ impl GuiApp {
         self.spawn_page_file_dialog(PageFileOp::Import, dialog.pick_file());
     }
 
+    fn start_sysinfo_export(&mut self, content: String, filename: &str) {
+        if self.page_file_dialog.is_some() {
+            return;
+        }
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Export System Information Report")
+            .set_file_name(filename)
+            .add_filter("Text files", &["txt"]);
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        self.spawn_page_file_dialog(PageFileOp::SysInfoExport { content }, dialog.save_file());
+    }
+
     fn page_rfd_dialog(&self, title: &str) -> rfd::AsyncFileDialog {
         let mut dialog = rfd::AsyncFileDialog::new()
             .set_title(title)
@@ -2294,6 +2453,32 @@ impl GuiApp {
             },
             PageFileOp::Import => {
                 self.request_import_file(&path);
+            }
+            PageFileOp::SysInfoExport { content } => {
+                let final_path = if path.extension().is_none() {
+                    path.with_extension("txt")
+                } else {
+                    path
+                };
+                match std::fs::write(&final_path, content.as_bytes()) {
+                    Ok(()) => {
+                        let name = final_path
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        self.platform_cache.sysinfo_export_status = Some((
+                            format!("Exported {name}"),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                    Err(e) => {
+                        self.platform_cache.sysinfo_export_status = Some((
+                            format!("Export failed: {e}"),
+                            true,
+                            Instant::now(),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2559,6 +2744,81 @@ impl GuiApp {
         };
     }
 
+    fn desired_cadence(&self) -> (Duration, DomainMask) {
+        if self.gaming_mode.active {
+            return (
+                Duration::from_millis(2000),
+                DomainMask::CPU_MEM_GPU | DomainMask::PROCESSES,
+            );
+        }
+        let interval = Duration::from_millis(self.preferred_interval_ms);
+        let mut domains = DomainMask::CPU_MEM_GPU;
+        if self.trace_recorder.is_recording() || self.remote_server.is_some() {
+            domains |= DomainMask::SOC_POWER
+                | DomainMask::THERMALS
+                | DomainMask::DISK_NET_IO
+                | DomainMask::PROCESSES;
+        }
+        if self.show_popout_overlay {
+            domains |= DomainMask::SOC_POWER | DomainMask::THERMALS;
+        }
+        if !self.rules_engine.rules.is_empty()
+            || self.autobalance.enabled
+            || self.idle_throttle.enabled
+        {
+            domains |= DomainMask::PROCESSES;
+        }
+        if self.window_visible {
+            match self.active_view {
+                GuiView::Dest(Destination::Summary | Destination::FlightRecorder) => {
+                    domains |= DomainMask::SOC_POWER
+                        | DomainMask::THERMALS
+                        | DomainMask::DISK_NET_IO
+                        | DomainMask::PROCESSES;
+                }
+                GuiView::Dest(Destination::Performance) => {
+                    domains |= match self.perf_subtab {
+                        PerfSubTab::Cpu | PerfSubTab::Memory | PerfSubTab::Gpu => {
+                            DomainMask::empty()
+                        }
+                        PerfSubTab::Disks | PerfSubTab::Network => DomainMask::DISK_NET_IO,
+                        PerfSubTab::Energy | PerfSubTab::Npu => DomainMask::SOC_POWER,
+                        PerfSubTab::Thermals => DomainMask::THERMALS,
+                    };
+                }
+                GuiView::Dest(Destination::Processes | Destination::InstalledApps) => {
+                    domains |= DomainMask::PROCESSES;
+                }
+                GuiView::Dest(Destination::AppleSilicon | Destination::PowerAndFreq) => {
+                    domains |= DomainMask::SOC_POWER | DomainMask::THERMALS;
+                }
+                GuiView::Dest(Destination::DiskSpace | Destination::Connections)
+                | GuiView::WirelessRadar => {
+                    domains |= DomainMask::DISK_NET_IO;
+                }
+                GuiView::Dest(
+                    Destination::SystemInfo
+                    | Destination::Startup
+                    | Destination::Users
+                    | Destination::Services
+                    | Destination::Drivers
+                    | Destination::Benchmarks
+                    | Destination::Settings,
+                )
+                | GuiView::Honesty => {}
+            }
+        }
+        (interval, domains)
+    }
+
+    fn sync_cadence_lease(&mut self) {
+        let next = self.desired_cadence();
+        if next != self.last_lease_state {
+            self._cadence_lease.update(next.0, next.1);
+            self.last_lease_state = next;
+        }
+    }
+
     fn toggle_gaming_mode(&mut self) {
         if self.gaming_mode.active {
             let restored = self
@@ -2567,14 +2827,7 @@ impl GuiApp {
                 .unwrap_or_default();
             self.app
                 .set_gaming_mode_throttle(self.gaming_mode.visual_throttle());
-            self._cadence_lease.update(
-                Duration::from_millis(self.preferred_interval_ms),
-                DomainMask::CPU_MEM_GPU
-                    | DomainMask::SOC_POWER
-                    | DomainMask::THERMALS
-                    | DomainMask::DISK_NET_IO
-                    | DomainMask::PROCESSES,
-            );
+            self.sync_cadence_lease();
             self.action_status = format!(
                 "Gaming Mode OFF: Restored {} verified ProcessKey receipts.",
                 restored.len()
@@ -2586,10 +2839,7 @@ impl GuiApp {
             let _ = self.gaming_mode.activate(None, receipts.clone());
             self.app
                 .set_gaming_mode_throttle(self.gaming_mode.visual_throttle());
-            self._cadence_lease.update(
-                Duration::from_millis(2000),
-                DomainMask::CPU_MEM_GPU | DomainMask::PROCESSES,
-            );
+            self.sync_cadence_lease();
             self.action_status = format!(
                 "Gaming Mode ON: Journaled {} receipts, visualFrameRate=0, shaders paused.",
                 receipts.len()
@@ -2674,11 +2924,53 @@ impl GuiApp {
             &snap.system.gpu_utilization_percent,
         );
         push_graph_metric(
+            &mut self.perf_npu_history,
+            pre_sec,
+            sec,
+            seed_two_points,
+            &snap.hardware_telemetry.soc_power.ane_active_residency_percent,
+        );
+        push_graph_metric(
             &mut self.perf_pkg_watts_history,
             pre_sec,
             sec,
             seed_two_points,
             &snap.hardware_telemetry.soc_power.package_watts,
+        );
+        push_graph_metric(
+            &mut self.perf_cpu_watts_history,
+            pre_sec,
+            sec,
+            seed_two_points,
+            &snap.hardware_telemetry.soc_power.cpu_watts,
+        );
+        push_graph_metric(
+            &mut self.perf_gpu_watts_history,
+            pre_sec,
+            sec,
+            seed_two_points,
+            &snap.hardware_telemetry.soc_power.gpu_watts,
+        );
+        push_graph_metric(
+            &mut self.perf_ane_watts_history,
+            pre_sec,
+            sec,
+            seed_two_points,
+            &snap.hardware_telemetry.soc_power.ane_watts,
+        );
+        push_graph_metric(
+            &mut self.perf_dram_watts_history,
+            pre_sec,
+            sec,
+            seed_two_points,
+            &snap.hardware_telemetry.soc_power.dram_watts,
+        );
+        push_graph_metric(
+            &mut self.perf_thermal_history,
+            pre_sec,
+            sec,
+            seed_two_points,
+            &snap.hardware_telemetry.thermals.max_die_celsius,
         );
 
         let disk_read_mbs = sum_measured_metrics(snap.disks.iter().map(|d| &d.read_bytes_per_sec))
@@ -2718,6 +3010,59 @@ impl GuiApp {
             sec,
             seed_two_points,
             net_up_mbps,
+        );
+
+        let push_spark_f32 = |deque: &mut VecDeque<f32>, val: Option<f64>| {
+            let Some(v) = val.filter(|v| v.is_finite()) else {
+                return;
+            };
+            let sample = v.max(0.0) as f32;
+            let repeats = if seed_two_points && deque.is_empty() {
+                2
+            } else {
+                1
+            };
+            for _ in 0..repeats {
+                if deque.len() >= 60 {
+                    deque.pop_front();
+                }
+                deque.push_back(sample);
+            }
+        };
+
+        push_spark_f32(&mut self.perf_cpu_sparkline, measured_opt(&snap.system.cpu_percent));
+        push_spark_f32(
+            &mut self.perf_mem_sparkline,
+            measured_opt(&snap.system.mem_used_percent),
+        );
+        let disk_total_mbs = match (disk_read_mbs, disk_write_mbs) {
+            (Some(r), Some(w)) => Some(r + w),
+            (Some(r), None) => Some(r),
+            (None, Some(w)) => Some(w),
+            (None, None) => None,
+        };
+        push_spark_f32(&mut self.perf_disk_sparkline, disk_total_mbs);
+        let net_total_mbps = match (net_down_mbps, net_up_mbps) {
+            (Some(d), Some(u)) => Some(d + u),
+            (Some(d), None) => Some(d),
+            (None, Some(u)) => Some(u),
+            (None, None) => None,
+        };
+        push_spark_f32(&mut self.perf_net_sparkline, net_total_mbps);
+        push_spark_f32(
+            &mut self.perf_gpu_sparkline,
+            measured_opt(&snap.system.gpu_utilization_percent),
+        );
+        let npu_val = measured_opt(&snap.hardware_telemetry.soc_power.ane_active_residency_percent)
+            .or_else(|| measured_opt(&snap.hardware_telemetry.soc_power.ane_watts));
+        push_spark_f32(&mut self.perf_npu_sparkline, npu_val);
+        push_spark_f32(
+            &mut self.perf_energy_sparkline,
+            measured_opt(&snap.hardware_telemetry.soc_power.package_watts),
+        );
+        push_spark_f32(
+            &mut self.perf_thermal_sparkline,
+            measured_opt(&snap.hardware_telemetry.thermals.max_die_celsius),
         );
 
         for core in &snap.system.cores {
@@ -2786,32 +3131,54 @@ impl GuiApp {
     }
 
     fn update_live_process_and_health_caches(&mut self, snap: &SystemSnapshot) {
-        let live_keys: std::collections::HashSet<ProcessKey> =
-            snap.processes.iter().map(|p| p.key).collect();
-        crate::process_details::evict_missing(
-            &mut self.platform_cache.process_sparklines,
-            &live_keys,
-        );
-        self.proc_details.retain_live(&live_keys);
-        for p in &snap.processes {
-            let cpu_val = match p.cpu_percent.reading {
-                MetricReading::Measured { value, .. } if value.is_finite() => value,
-                _ => 0.0,
-            };
-            let mem_mib = metric_mib(&p.phys_footprint_bytes);
-            self.platform_cache
-                .process_sparklines
-                .entry(p.key)
-                .or_default()
-                .push(cpu_val, mem_mib);
+        let track_sparklines = self.active_view == GuiView::Dest(Destination::Processes)
+            || self.selected_pid.is_some()
+            || (self.active_view == GuiView::Dest(Destination::Summary)
+                && self.page_view.tiles().any(|t| {
+                    t.legacy
+                        .as_ref()
+                        .is_some_and(|lt| lt.face == FaceKind::ProcessTable)
+                }));
+        if track_sparklines {
+            let live_keys: std::collections::HashSet<ProcessKey> =
+                snap.processes.iter().map(|p| p.key).collect();
+            crate::process_details::evict_missing(
+                &mut self.platform_cache.process_sparklines,
+                &live_keys,
+            );
+            self.proc_details.retain_live(&live_keys);
+            for p in &snap.processes {
+                let cpu_val = match p.cpu_percent.reading {
+                    MetricReading::Measured { value, .. } if value.is_finite() => value,
+                    _ => 0.0,
+                };
+                let mem_mib = metric_mib(&p.phys_footprint_bytes);
+                self.platform_cache
+                    .process_sparklines
+                    .entry(p.key)
+                    .or_default()
+                    .push(cpu_val, mem_mib);
+            }
+        } else if !self.platform_cache.process_sparklines.is_empty() {
+            self.platform_cache.process_sparklines.clear();
+            self.platform_cache.process_sparklines.shrink_to_fit();
         }
+
+        let top_indices = top_cpu_indices(&snap.processes, 5);
+        let mut buf = [0usize; 5];
+        let cnt = top_indices.len().min(5);
+        buf[..cnt].copy_from_slice(&top_indices[..cnt]);
+        self.top_cpu_cache = Some((snap.sampled_at_ns, buf, cnt));
+
         let report = Arc::new(HealthScoring::evaluate_snapshot(snap));
         let health_score = report.overall_score;
         self.health_cache = Some((snap.sampled_at_ns, report));
         self.platform_cache
             .health_tracker
             .record(snap.sampled_at_ns, health_score);
-        self.platform_cache.update_app_live_usage(snap);
+        if self.active_view == GuiView::Dest(Destination::InstalledApps) {
+            self.platform_cache.update_app_live_usage(snap);
+        }
     }
 
     fn ingest_latest_snapshot(&mut self) {
@@ -2850,10 +3217,11 @@ impl GuiApp {
             if let Some(srv) = &self.remote_server {
                 srv.broadcast_snapshot(&newest);
             }
-            if self.flight_recorder.len() >= 64 {
-                self.flight_recorder.remove(0);
+            const FLIGHT_RECORDER_CAP: usize = 24;
+            while self.flight_recorder.len() >= FLIGHT_RECORDER_CAP {
+                self.flight_recorder.pop_front();
             }
-            self.flight_recorder.push(Arc::clone(&newest));
+            self.flight_recorder.push_back(Arc::clone(&newest));
             if self.trace_recorder.is_recording() {
                 self.trace_recorder.record_snapshot(&newest);
             }
@@ -2929,121 +3297,148 @@ impl GuiApp {
         }
 
         // Apply DisplayMode window background, Crystal-Glass adaptive surfaces & specular borders
-        let meta = self.app.theme.active_preset_metadata();
-        let is_dark = meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
-        let mut visuals = if is_dark {
-            egui::Visuals::dark()
+        // Cached by theme signature so idle/live frames skip rebuilding egui::Visuals and styles.
+        let glass_alpha = if self.app.theme.use_crystal_glass_backdrop {
+            (self.app.theme.luminance_analyzer.current_opacity_floor * 255.0).clamp(120.0, 250.0)
+                as u8
         } else {
-            egui::Visuals::light()
+            255
         };
-        let win_bg = if let Some(bg) = self.app.theme.display_mode.window_background_srgb() {
-            srgb_rgba_to_color32(bg)
+        let theme_sig = CachedThemeSignature {
+            display_mode: self.app.theme.display_mode,
+            glass_preset: self.app.theme.glass_preset,
+            custom_preset: self.app.theme.custom_preset.clone(),
+            use_crystal_glass_backdrop: self.app.theme.use_crystal_glass_backdrop,
+            display_saturation_bits: self.app.theme.display_saturation.to_bits(),
+            system_is_dark: self.app.theme.system_is_dark,
+            density: self.app.theme.density,
+            text_size_percent: self.app.theme.text_size_percent,
+            glass_alpha,
+            accent,
+        };
+        let (meta, win_bg) = if let Some((cached_sig, cached_meta, cached_win_bg)) =
+            &self.cached_theme_state
+            && *cached_sig == theme_sig
+        {
+            (cached_meta.clone(), *cached_win_bg)
         } else {
-            let alpha = if self.app.theme.use_crystal_glass_backdrop && meta.is_glass_enabled {
-                (self.app.theme.luminance_analyzer.current_opacity_floor * 255.0)
-                    .clamp(120.0, 250.0) as u8
+            let meta = self.app.theme.active_preset_metadata();
+            let is_dark = meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
+            let mut visuals = if is_dark {
+                egui::Visuals::dark()
             } else {
-                255
+                egui::Visuals::light()
             };
-            let bg = self.app.theme.apply_display_saturation(meta.window_bg_srgb);
-            Color32::from_rgba_unmultiplied(
-                (bg[0] * 255.0) as u8,
-                (bg[1] * 255.0) as u8,
-                (bg[2] * 255.0) as u8,
-                alpha,
-            )
-        };
-        let surf_rgb = self
-            .app
-            .theme
-            .apply_display_saturation(meta.surface_bg_srgb);
-        let surf_col = srgb_to_color32(surf_rgb);
-        let faint_col =
-            Color32::from_rgba_unmultiplied(surf_col.r(), surf_col.g(), surf_col.b(), 215);
-        let hover_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42);
-        let active_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72);
-        visuals.panel_fill = win_bg;
-        visuals.window_fill = win_bg;
-        visuals.extreme_bg_color = surf_col;
-        visuals.faint_bg_color = faint_col;
-        visuals.code_bg_color = surf_col;
-        visuals.widgets.noninteractive.bg_fill = surf_col;
-        visuals.widgets.inactive.bg_fill = surf_col;
-        visuals.widgets.hovered.bg_fill = hover_col;
-        visuals.widgets.active.bg_fill = active_col;
-        visuals.widgets.open.bg_fill = surf_col;
-        visuals.selection.bg_fill =
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64);
-        visuals.selection.stroke = Stroke::new(1.0, accent);
-        let text_acc = srgb_to_color32(
-            self.app
+            let win_bg = if let Some(bg) = self.app.theme.display_mode.window_background_srgb() {
+                srgb_rgba_to_color32(bg)
+            } else {
+                let alpha = if meta.is_glass_enabled { glass_alpha } else { 255 };
+                let bg = self.app.theme.apply_display_saturation(meta.window_bg_srgb);
+                Color32::from_rgba_unmultiplied(
+                    (bg[0] * 255.0) as u8,
+                    (bg[1] * 255.0) as u8,
+                    (bg[2] * 255.0) as u8,
+                    alpha,
+                )
+            };
+            let surf_rgb = self
+                .app
                 .theme
-                .apply_display_saturation(meta.text_accent_srgb),
-        );
-        visuals.hyperlink_color = text_acc;
-        if meta.is_specular_enabled {
-            let spec_alpha = (meta.specular_intensity.clamp(0.1, 1.0) * 140.0) as u8;
-            let border_col = if is_dark {
-                Color32::from_rgba_unmultiplied(255, 255, 255, spec_alpha)
+                .apply_display_saturation(meta.surface_bg_srgb);
+            let surf_col = srgb_to_color32(surf_rgb);
+            let control_fill = stepped_control_fill(surf_col, is_dark);
+            let faint_col =
+                Color32::from_rgba_unmultiplied(surf_col.r(), surf_col.g(), surf_col.b(), 215);
+            let hover_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42);
+            let active_col =
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72);
+            visuals.panel_fill = win_bg;
+            visuals.window_fill = win_bg;
+            visuals.extreme_bg_color = surf_col;
+            visuals.faint_bg_color = faint_col;
+            visuals.code_bg_color = surf_col;
+            visuals.widgets.noninteractive.bg_fill = surf_col;
+            visuals.widgets.inactive.bg_fill = control_fill;
+            visuals.widgets.inactive.weak_bg_fill = control_fill;
+            visuals.slider_trailing_fill = true;
+            visuals.widgets.hovered.bg_fill = hover_col;
+            visuals.widgets.active.bg_fill = active_col;
+            visuals.widgets.open.bg_fill = control_fill;
+            visuals.selection.bg_fill =
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64);
+            visuals.selection.stroke = Stroke::new(1.0, accent);
+            let text_acc = srgb_to_color32(
+                self.app
+                    .theme
+                    .apply_display_saturation(meta.text_accent_srgb),
+            );
+            visuals.hyperlink_color = text_acc;
+            if meta.is_specular_enabled {
+                let spec_alpha = (meta.specular_intensity.clamp(0.1, 1.0) * 140.0) as u8;
+                let border_col = if is_dark {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, spec_alpha)
+                } else {
+                    Color32::from_rgba_unmultiplied(15, 23, 42, spec_alpha / 2)
+                };
+                visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border_col);
+            }
+            let (primary_fg, strong_fg, weak_fg) = if is_dark {
+                (
+                    Color32::from_rgb(241, 245, 249),
+                    Color32::from_rgb(255, 255, 255),
+                    Color32::from_rgb(194, 206, 222),
+                )
             } else {
-                Color32::from_rgba_unmultiplied(15, 23, 42, spec_alpha / 2)
+                (
+                    Color32::from_rgb(15, 23, 42),
+                    Color32::from_rgb(9, 14, 26),
+                    Color32::from_rgb(51, 65, 85),
+                )
             };
-            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border_col);
-        }
-        let (primary_fg, strong_fg, weak_fg) = if is_dark {
-            (
-                Color32::from_rgb(241, 245, 249),
-                Color32::from_rgb(255, 255, 255),
-                Color32::from_rgb(194, 206, 222),
-            )
-        } else {
-            (
-                Color32::from_rgb(15, 23, 42),
-                Color32::from_rgb(9, 14, 26),
-                Color32::from_rgb(51, 65, 85),
-            )
-        };
-        visuals.override_text_color = None;
-        visuals.weak_text_color = Some(weak_fg);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, primary_fg);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, primary_fg);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, strong_fg);
-        visuals.widgets.active.fg_stroke = Stroke::new(2.0, strong_fg);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0, primary_fg);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(
-            1.0,
-            if is_dark {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+            visuals.override_text_color = None;
+            visuals.weak_text_color = Some(weak_fg);
+            visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, primary_fg);
+            visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, primary_fg);
+            visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, strong_fg);
+            visuals.widgets.active.fg_stroke = Stroke::new(2.0, strong_fg);
+            visuals.widgets.open.fg_stroke = Stroke::new(1.0, primary_fg);
+            visuals.widgets.inactive.bg_stroke = Stroke::new(
+                1.0,
+                if is_dark {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+                } else {
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 32)
+                },
+            );
+            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
+            visuals.widgets.active.bg_stroke = Stroke::new(1.5, accent);
+            let kde_scheme = self.app.theme.kde_scheme();
+            crate::desktop_views::apply_kde_scheme_to_visuals(&mut visuals, kde_scheme.as_ref());
+            crate::desktop_views::publish_kde_scheme(ui.ctx(), kde_scheme);
+            ui.ctx().set_theme(if is_dark {
+                egui::Theme::Dark
             } else {
-                Color32::from_rgba_unmultiplied(15, 23, 42, 32)
-            },
-        );
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, accent);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.5, accent);
-        let kde_scheme = self.app.theme.kde_scheme();
-        crate::desktop_views::apply_kde_scheme_to_visuals(&mut visuals, kde_scheme.as_ref());
-        crate::desktop_views::publish_kde_scheme(ui.ctx(), kde_scheme);
-        ui.ctx().set_theme(if is_dark {
-            egui::Theme::Dark
-        } else {
-            egui::Theme::Light
-        });
-        let density = self.app.theme.density;
-        ui.ctx().all_styles_mut(|style| {
-            crate::theme::spacing::apply_to_style(style, density);
-            style.spacing.scroll.dormant_handle_opacity = 0.45;
-            style.spacing.scroll.dormant_background_opacity = 0.15;
-            style.visuals = visuals.clone();
-        });
-        ui.set_style(ui.ctx().global_style());
-        ui.ctx().set_zoom_factor(
-            (f32::from(self.app.theme.text_size_percent) / 100.0)
-                * meta.font_size_multiplier.clamp(0.75, 2.0),
-        );
+                egui::Theme::Light
+            });
+            let density = self.app.theme.density;
+            ui.ctx().all_styles_mut(|style| {
+                crate::theme::spacing::apply_to_style(style, density);
+                style.spacing.scroll.dormant_handle_opacity = 0.45;
+                style.spacing.scroll.dormant_background_opacity = 0.15;
+                style.visuals = visuals.clone();
+            });
+            ui.set_style(ui.ctx().global_style());
+            ui.ctx().set_zoom_factor(
+                (f32::from(self.app.theme.text_size_percent) / 100.0)
+                    * meta.font_size_multiplier.clamp(0.75, 2.0),
+            );
+            self.cached_theme_state = Some((theme_sig, meta.clone(), win_bg));
+            (meta, win_bg)
+        };
 
         let health_summary = self.health_report();
 
-        // Clean Apple HIG Top Toolbar: title, health chip, command palette, overflow menu.
+        // Clean Apple HIG Top Toolbar: title, health chip, command palette, more features menu.
         egui::Panel::top("nexus_top_toolbar")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
@@ -3058,13 +3453,14 @@ impl GuiApp {
                             .strong()
                             .color(ui.visuals().strong_text_color()),
                     );
-                    let (h_word, h_col) = match health_summary.overall_level {
-                        HealthLevel::Excellent => ("Optimal", hig_green(ui)),
-                        HealthLevel::Good => ("Good", hig_green(ui)),
-                        HealthLevel::Fair => ("Fair", hig_amber(ui)),
-                        HealthLevel::Poor => ("Degraded", hig_red(ui)),
-                        HealthLevel::Critical => ("Critical", hig_red(ui)),
+                    let h_word = match health_summary.overall_level {
+                        HealthLevel::Excellent => "Optimal",
+                        HealthLevel::Good => "Good",
+                        HealthLevel::Fair => "Fair",
+                        HealthLevel::Poor => "Degraded",
+                        HealthLevel::Critical => "Critical",
                     };
+                    let h_col = health_level_hig_color(ui, health_summary.overall_level);
                     hig_status_pill(
                         ui,
                         &format!("Health: {:.0} · {h_word}", health_summary.overall_score),
@@ -3072,9 +3468,8 @@ impl GuiApp {
                     );
                     ui.add_space(SPACE_SM);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Overflow menu (rightmost). Gaming, Popout, F12 and text zoom live here;
-                        // Display, VFD, Rate and popout skin live in Settings.
-                        ui.menu_button("···", |ui| {
+                        // Overflow menu (rightmost): quick toggles only.
+                        ui.menu_button("More Features", |ui| {
                             let gm_label = if self.gaming_mode.active {
                                 "Gaming Mode: ON"
                             } else {
@@ -3118,16 +3513,6 @@ impl GuiApp {
                                 ui.close();
                             }
                             if ui
-                                .button("Run Benchmark")
-                                .on_hover_text(
-                                    "Open Hardware Benchmark Studio to measure CPU, GPU, Disk, and Network",
-                                )
-                                .clicked()
-                            {
-                                self.active_view = GuiView::Dest(Destination::Benchmarks);
-                                ui.close();
-                            }
-                            if ui
                                 .button("Fullscreen Screensaver (F12)")
                                 .on_hover_text(
                                     "Launch fullscreen 3D Vector Tunnel telemetry screensaver (F12)",
@@ -3158,33 +3543,11 @@ impl GuiApp {
                                 );
                                 prefs_dirty = true;
                             }
-                            ui.menu_button("Theme Preset", |ui| {
-                                for preset in CrystalGlassPreset::ALL {
-                                    let pmeta = preset.metadata();
-                                    let selected = self.app.theme.glass_preset == preset
-                                        && self.app.theme.custom_preset.is_none();
-                                    if ui.selectable_label(selected, pmeta.name.as_str()).clicked() {
-                                        self.app.theme.glass_preset = preset;
-                                        self.app.theme.custom_preset = None;
-                                        self.color_wheel.sync_from_meta(&pmeta);
-                                        prefs_dirty = true;
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            if ui
-                                .button("Settings: Display, VFD, Rate, Popout…")
-                                .clicked()
-                            {
-                                self.active_view = GuiView::Dest(Destination::Settings);
-                                self.platform_cache
-                                    .ensure_loaded_sync_for_view(self.active_view);
-                                ui.close();
-                            }
                         })
                         .response
-                        .on_hover_text("More: gaming mode, popout, memory, benchmark, screensaver, text zoom, theme, settings");
+                        .on_hover_text(
+                            "More Features: gaming mode, popout, optimize memory, screensaver, text zoom",
+                        );
                         if ui
                             .button("Cmd+K")
                             .on_hover_text(
@@ -3199,7 +3562,7 @@ impl GuiApp {
                 });
             });
 
-        // Bottom Status Bar
+        // Quiet Bottom Health Strip
         let rt_state = self
             .auto_runtime_shared
             .lock()
@@ -3213,47 +3576,12 @@ impl GuiApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let status_text = if cfg!(debug_assertions) {
-                        format!(
-                            "Gen #{} · Procs: {} ({} exited) · CPU: {} · Mem: {} · Pkg: {} · Die: {} · Alerts: {} · {}",
-                            self.snapshot.generation,
-                            self.snapshot.processes.len(),
-                            self.snapshot.exited_processes.len(),
-                            self.snapshot.system.cpu_percent.format_with_unit(1, "%"),
-                            self.snapshot.system.mem_used_percent.format_with_unit(1, "%"),
-                            self.snapshot
-                                .hardware_telemetry
-                                .soc_power
-                                .package_watts
-                                .format_with_unit(1, "W"),
-                            self.snapshot
-                                .hardware_telemetry
-                                .thermals
-                                .max_die_celsius
-                                .format_with_unit(1, "C"),
-                            rt_state.recent_alerts.len(),
-                            self.action_status
-                        )
-                    } else {
-                        // Release: only what the user acts on. Transient action messages
-                        // (Gaming Mode, crash recovery) append when present.
-                        let mut line = format!(
-                            "Alerts: {} · CPU: {} · Mem: {} · Temp: {}",
-                            rt_state.recent_alerts.len(),
-                            self.snapshot.system.cpu_percent.format_with_unit(1, "%"),
-                            self.snapshot.system.mem_used_percent.format_with_unit(1, "%"),
-                            self.snapshot
-                                .hardware_telemetry
-                                .thermals
-                                .max_die_celsius
-                                .format_with_unit(1, "C"),
-                        );
-                        if !self.action_status.is_empty() {
-                            line.push_str(" · ");
-                            line.push_str(&self.action_status);
-                        }
-                        line
-                    };
+                    let status_text = format_status_bar_text(
+                        &self.snapshot,
+                        self.platform_cache.primary_ip.as_deref(),
+                        rt_state.recent_alerts.len(),
+                        &self.action_status,
+                    );
                     ui.label(
                         RichText::new(status_text)
                             .font(FontId::proportional(TEXT_BODY))
@@ -3262,7 +3590,7 @@ impl GuiApp {
                 });
             });
 
-        // Left 4-Section Grouped macOS Sidebar (navigation only)
+        // Left 4-Section Grouped macOS Sidebar (navigation + pinned bottom footer)
         let sidebar_rgb = self
             .app
             .theme
@@ -3280,10 +3608,55 @@ impl GuiApp {
                     .fill(sidebar_fill)
                     .inner_margin(egui::Margin::same(SPACE_MD as i8)),
             )
-            .default_size(226.0)
-            .min_size(210.0)
+            .default_size(234.0)
+            .min_size(222.0)
             .show(ui, |ui| {
-                let nav_height = ui.available_height().max(200.0);
+                egui::Panel::bottom("nexus_sidebar_footer")
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(Color32::TRANSPARENT)
+                            .inner_margin(egui::Margin {
+                                left: 0,
+                                right: 0,
+                                top: SPACE_SM as i8,
+                                bottom: 0,
+                            }),
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = SPACE_XS;
+                            let settings_selected =
+                                self.active_view == GuiView::Dest(Destination::Settings);
+                            let settings_btn = egui::Button::new(
+                                RichText::new("Settings").color(if settings_selected {
+                                    accent
+                                } else {
+                                    ui.visuals().text_color()
+                                }),
+                            )
+                            .selected(settings_selected);
+                            if ui
+                                .add(settings_btn)
+                                .on_hover_text("Open Settings")
+                                .clicked()
+                            {
+                                self.active_view = GuiView::Dest(Destination::Settings);
+                                self.platform_cache
+                                    .ensure_loaded_sync_for_view(self.active_view);
+                            }
+                            if draw_colors_themes_button(
+                                ui,
+                                &mut self.app.theme,
+                                &mut self.color_wheel,
+                                &mut self.last_tint_mode,
+                                accent,
+                            ) {
+                                prefs_dirty = true;
+                            }
+                        });
+                    });
+
+                let nav_height = ui.available_height().max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("nav_scroll")
                     .max_height(nav_height)
@@ -3371,154 +3744,190 @@ impl GuiApp {
             self.apply_page_menu_action(action);
         }
 
-        // Right Inspector Drawer
-        if self.app.process_table.inspector_open
-            && let Some(sel_key) = self.app.process_table.selected_key
-            && let Some(dossier) = self
+        // Unified Right Inspector Drawer (merges Process Details & Inspector)
+        if self.app.process_table.inspector_open {
+            self.proc_details.poll();
+            let sel_key = self
                 .app
                 .process_table
-                .inspect_process(&self.snapshot, sel_key)
-        {
+                .selection
+                .primary()
+                .copied()
+                .or(self.app.process_table.selected_key);
+            let dossier = sel_key.and_then(|k| {
+                self.app
+                    .process_table
+                    .inspect_process(&self.snapshot, k)
+            });
             egui::Panel::right("nexus_process_inspector")
-                .default_size(310.0)
+                .resizable(true)
+                .default_size(340.0)
+                .min_size(280.0)
                 .show(ui, |ui| {
                     hig_card(ui, |ui| {
                         ui.set_min_width(ui.available_width());
+                        let weak = ui.visuals().weak_text_color();
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Process Inspector")
                                     .font(FontId::proportional(TEXT_SECTION))
                                     .strong(),
                             );
+                            if let Some(ref d) = dossier {
+                                let st_col = if d.status_label == "Exited" {
+                                    hig_red(ui)
+                                } else {
+                                    hig_green(ui)
+                                };
+                                hig_status_pill(ui, d.status_label.as_str(), st_col);
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui.button("Close").clicked() {
                                         self.app.process_table.inspector_open = false;
+                                        self.app.process_table.details_open = false;
                                     }
                                 },
                             );
                         });
                         ui.add_space(SPACE_XS);
-                        egui::Grid::new("inspector_facts_grid")
-                            .num_columns(2)
-                            .spacing([12.0, 6.0])
+                        let Some(d) = dossier else {
+                            ui.label(
+                                RichText::new("Select a process to inspect its live telemetry and command details.")
+                                    .color(weak),
+                            );
+                            return;
+                        };
+                        let is_live = d.status_label != "Exited";
+                        if is_live {
+                            self.proc_details.request(d.key, ui.ctx());
+                        }
+                        let det = self.proc_details.get(&d.key).cloned();
+                        let spark = self.platform_cache.process_sparklines.get(&d.key).cloned();
+                        let pending = det.is_none() && is_live;
+                        let det = det.unwrap_or_default();
+                        let na = if det.ended {
+                            "Process ended"
+                        } else if !is_live {
+                            "Exited"
+                        } else if pending {
+                            "Loading..."
+                        } else {
+                            "Not available"
+                        };
+                        egui::ScrollArea::vertical()
+                            .id_salt("process_inspector_scroll")
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Name").color(ui.visuals().weak_text_color()),
+                                let empty: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+                                ui.label(RichText::new("CPU history").font(FontId::proportional(TEXT_CAPTION)).color(weak));
+                                crate::desktop_views::draw_history_line(
+                                    ui,
+                                    spark.as_ref().map_or(&empty, |s| &s.cpu),
+                                    Vec2::new(ui.available_width().max(160.0), ROW_HEIGHT * 1.25),
+                                    false,
                                 );
-                                ui.label(RichText::new(dossier.name.as_str()).strong());
-                                ui.end_row();
-                                ui.label(
-                                    RichText::new("PID").color(ui.visuals().weak_text_color()),
+                                ui.add_space(SPACE_XS);
+                                ui.label(RichText::new("Memory history (MiB)").font(FontId::proportional(TEXT_CAPTION)).color(weak));
+                                crate::desktop_views::draw_history_line(
+                                    ui,
+                                    spark.as_ref().map_or(&empty, |s| &s.mem_mib),
+                                    Vec2::new(ui.available_width().max(160.0), ROW_HEIGHT * 1.25),
+                                    false,
                                 );
-                                ui.label(dossier.key.pid.to_string());
-                                ui.end_row();
-                                ui.label(
-                                    RichText::new("Creation Token")
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(format!("{} us", dossier.key.creation_token_us));
-                                ui.end_row();
-                                ui.label(
-                                    RichText::new("Parent PID")
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(dossier.ppid.to_string());
-                                ui.end_row();
-                                ui.label(
-                                    RichText::new("Coalition Group")
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(dossier.group_key.as_str());
-                                ui.end_row();
-                                ui.label(
-                                    RichText::new("Status").color(ui.visuals().weak_text_color()),
-                                );
-                                let st_col = if dossier.status_label == "Exited" {
-                                    hig_red(ui)
-                                } else {
-                                    hig_green(ui)
-                                };
-                                hig_status_pill(ui, dossier.status_label.as_str(), st_col);
-                                ui.end_row();
-                                ui.label(
-                                    RichText::new("CPU Load").color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(&dossier.cpu_formatted);
-                                ui.end_row();
-                                ui.label(
-                                    RichText::new("Phys Footprint")
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(&dossier.phys_footprint_formatted);
-                                ui.end_row();
-                                ui.label(
-                                    RichText::new("Resident (RSS)")
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(&dossier.resident_formatted);
-                                ui.end_row();
-                            });
+                                ui.add_space(SPACE_SM);
+                                egui::Grid::new("inspector_facts_grid")
+                                    .num_columns(2)
+                                    .striped(true)
+                                    .spacing([12.0, 6.0])
+                                    .show(ui, |ui| {
+                                        let row = |ui: &mut egui::Ui, k: &str, v: String, strong: bool| {
+                                            ui.label(RichText::new(k).color(weak));
+                                            let txt = if strong {
+                                                RichText::new(v).strong()
+                                            } else {
+                                                RichText::new(v)
+                                            };
+                                            ui.add(egui::Label::new(txt).wrap().selectable(true));
+                                            ui.end_row();
+                                        };
+                                        row(ui, "Name", d.name.to_string(), true);
+                                        row(ui, "PID / Parent", format!("{} / {}", d.key.pid, d.ppid), false);
+                                        row(ui, "Creation Token", format!("{} us", d.key.creation_token_us), false);
+                                        row(ui, "Coalition Group", d.group_key.to_string(), false);
+                                        row(ui, "User", det.user.clone().unwrap_or_else(|| na.into()), false);
+                                        row(ui, "Started", det.started.clone().unwrap_or_else(|| na.into()), false);
+                                        row(ui, "Command", det.command.clone().unwrap_or_else(|| na.into()), false);
+                                        if let Some(n) = det.open_files {
+                                            row(ui, "Open files", n.to_string(), false);
+                                        }
+                                        row(ui, "CPU Load", d.cpu_formatted.clone(), false);
+                                        row(ui, "Phys Footprint", d.phys_footprint_formatted.clone(), false);
+                                        row(ui, "Resident (RSS)", d.resident_formatted.clone(), false);
+                                    });
 
-                        ui.add_space(SPACE_SM);
-                        hig_card_header(
-                            ui,
-                            "PID-Reuse-Safe Controls",
-                            "Double-verifies PID and creation token, then asks before acting.",
-                            accent,
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Quit").clicked() {
-                                self.request_process_action(
-                                    vec![(dossier.key, dossier.name.to_string())],
-                                    ProcAction::Quit,
-                                    None,
+                                ui.add_space(SPACE_SM);
+                                ui.separator();
+                                ui.add_space(SPACE_XS);
+                                ui.label(
+                                    RichText::new("PID-Reuse-Safe Controls")
+                                        .font(FontId::proportional(TEXT_BODY))
+                                        .strong(),
                                 );
-                            }
-                            if ui.button("Force Quit").clicked() {
-                                self.request_process_action(
-                                    vec![(dossier.key, dossier.name.to_string())],
-                                    ProcAction::ForceQuit,
-                                    None,
+                                ui.label(
+                                    RichText::new(
+                                        "Verifies PID and creation token, then confirms before acting.",
+                                    )
+                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .color(weak),
                                 );
-                            }
-                            if ui.button("Suspend").clicked() {
-                                self.request_process_action(
-                                    vec![(dossier.key, dossier.name.to_string())],
-                                    ProcAction::Suspend,
-                                    None,
-                                );
-                            }
-                            if ui.button("Resume").clicked() {
-                                self.request_process_action(
-                                    vec![(dossier.key, dossier.name.to_string())],
-                                    ProcAction::Resume,
-                                    None,
-                                );
-                            }
-                        });
-                        ui.add_space(SPACE_XS);
-                        ui.horizontal_wrapped(|ui| {
-                            for &nice in &PRIORITY_PRESET_VALUES {
-                                if ui.button(format!("Nice {nice:+}")).clicked() {
-                                    self.request_process_action(
-                                        vec![(dossier.key, dossier.name.to_string())],
-                                        ProcAction::SetPriority,
-                                        Some(nice),
-                                    );
-                                }
-                            }
-                        });
+                                ui.add_space(SPACE_XS);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Quit").clicked() {
+                                        self.request_process_action(
+                                            vec![(d.key, d.name.to_string())],
+                                            ProcAction::Quit,
+                                            None,
+                                        );
+                                    }
+                                    if ui.button("Force Quit").clicked() {
+                                        self.request_process_action(
+                                            vec![(d.key, d.name.to_string())],
+                                            ProcAction::ForceQuit,
+                                            None,
+                                        );
+                                    }
+                                    if ui.button("Suspend").clicked() {
+                                        self.request_process_action(
+                                            vec![(d.key, d.name.to_string())],
+                                            ProcAction::Suspend,
+                                            None,
+                                        );
+                                    }
+                                    if ui.button("Resume").clicked() {
+                                        self.request_process_action(
+                                            vec![(d.key, d.name.to_string())],
+                                            ProcAction::Resume,
+                                            None,
+                                        );
+                                    }
+                                });
+                                ui.add_space(SPACE_XS);
+                                ui.horizontal_wrapped(|ui| {
+                                    for &nice in &PRIORITY_PRESET_VALUES {
+                                        if ui.button(format!("Nice {nice:+}")).clicked() {
+                                            self.request_process_action(
+                                                vec![(d.key, d.name.to_string())],
+                                                ProcAction::SetPriority,
+                                                Some(nice),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
                     });
                 });
-        }
-
-        // Bottom details pane for the Processes table (step 7c)
-        if self.active_view == GuiView::Dest(Destination::Processes)
-            && self.app.process_table.details_open
-        {
-            self.draw_process_details_pane(ui);
         }
 
         // Right edit drawer (page settings or one tile) while the Dashboard page is in Editing.
@@ -3581,9 +3990,7 @@ impl GuiApp {
                 }
                 GuiView::Dest(Destination::DiskSpace) => self.draw_disk_space_view(ui, accent),
                 GuiView::Dest(Destination::FlightRecorder) => {
-                    if self.draw_flight_recorder_view(ui, accent) {
-                        prefs_dirty = true;
-                    }
+                    self.draw_flight_recorder_view(ui, accent);
                 }
                 GuiView::Dest(Destination::Benchmarks) => self.draw_benchmarks_view(ui, accent),
                 GuiView::Dest(Destination::SystemInfo) => {
@@ -3595,14 +4002,17 @@ impl GuiApp {
                             *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
                         });
                     }
-                    draw_system_info_and_health_view(
+                    if let Some((report, filename)) = draw_system_info_and_health_view(
                         ui,
                         &self.snapshot,
                         &mut self.platform_cache,
                         &self.storage_inspector,
-                        &self.app.theme,
+                        &mut self.sysinfo_category,
+                        &self.wifi_async_slot,
                         accent,
-                    );
+                    ) {
+                        self.start_sysinfo_export(report, &filename);
+                    }
                 }
                 GuiView::Dest(Destination::Users) => {
                     draw_users_view(ui, &mut self.platform_cache, accent);
@@ -3632,12 +4042,22 @@ impl GuiApp {
                 GuiView::Dest(Destination::Settings) => {
                     let mut chrome_actions: Vec<ChromeAction> = Vec::new();
                     let mut chrome_dirty = false;
+                    let mut rules_dirty = false;
+                    let mut reset_confirmations = false;
                     let rate_ms = self.preferred_interval_ms;
                     let gaming_active = self.gaming_mode.active;
                     let popout_active =
                         self.show_popout_overlay && self.app.theme.popout_mode != PopoutMode::Off;
+                    let skips_set = self.confirm_skips.any();
+                    let snap = &self.snapshot;
+                    let rules_engine = &mut self.rules_engine;
+                    let mem_reclaim = &self.mem_reclaim;
+                    let new_rule_pattern = &mut self.new_rule_pattern;
+                    let new_rule_cpu_threshold = &mut self.new_rule_cpu_threshold;
+                    let last_tint_mode = &mut self.last_tint_mode;
                     let settings_dirty = draw_settings_view(
                         ui,
+                        &mut self.settings_tab,
                         &mut self.app.theme,
                         &mut self.color_wheel,
                         &mut self.saved_custom_presets,
@@ -3661,18 +4081,38 @@ impl GuiApp {
                             let (dirty, actions) = draw_chrome_controls(
                                 ui,
                                 theme,
-                                &mut self.last_tint_mode,
+                                last_tint_mode,
                                 rate_ms,
                                 gaming_active,
                                 popout_active,
-                                self.confirm_skips.any(),
+                                accent,
                             );
                             chrome_dirty |= dirty;
                             chrome_actions.extend(actions);
                         },
-                        &mut |ui, _theme| self.update.settings_controls(ui),
+                        &mut |ui| {
+                            if draw_watchdog_rules_card(
+                                ui,
+                                snap,
+                                rules_engine,
+                                mem_reclaim,
+                                new_rule_pattern,
+                                new_rule_cpu_threshold,
+                                accent,
+                            ) {
+                                rules_dirty = true;
+                            }
+                            ui.add_space(SPACE_SM);
+                            if draw_confirmations_card(ui, skips_set, accent) {
+                                reset_confirmations = true;
+                            }
+                        },
+                        &mut |ui| self.update.settings_controls(ui),
                     );
-                    if settings_dirty || chrome_dirty {
+                    if reset_confirmations {
+                        chrome_actions.push(ChromeAction::ResetConfirmations);
+                    }
+                    if settings_dirty || chrome_dirty || rules_dirty {
                         prefs_dirty = true;
                     }
                     if self.apply_chrome_actions(chrome_actions) {
@@ -3755,6 +4195,8 @@ impl GuiApp {
             }
         }
 
+        self.sync_cadence_lease();
+
         if prefs_dirty {
             self.save_preferences();
         }
@@ -3767,16 +4209,7 @@ impl GuiApp {
             match action {
                 ChromeAction::SetRate(ms) => {
                     self.preferred_interval_ms = ms;
-                    if !self.gaming_mode.active {
-                        self._cadence_lease.update(
-                            Duration::from_millis(ms),
-                            DomainMask::CPU_MEM_GPU
-                                | DomainMask::SOC_POWER
-                                | DomainMask::THERMALS
-                                | DomainMask::DISK_NET_IO
-                                | DomainMask::PROCESSES,
-                        );
-                    }
+                    self.sync_cadence_lease();
                     dirty = true;
                 }
                 ChromeAction::ToggleGaming => self.toggle_gaming_mode(),
@@ -3921,19 +4354,23 @@ impl GuiApp {
         let primary_ink = apply_alpha(pop.primary_ink_rgba);
         let secondary_ink = apply_alpha(pop.secondary_ink_rgba);
 
-        let mut visuals =
-            if pop.window_bg_rgba[0] + pop.window_bg_rgba[1] + pop.window_bg_rgba[2] < 1.5 {
-                egui::Visuals::dark()
-            } else {
-                egui::Visuals::light()
-            };
+        let pop_is_dark =
+            pop.window_bg_rgba[0] + pop.window_bg_rgba[1] + pop.window_bg_rgba[2] < 1.5;
+        let pop_control_fill = stepped_control_fill(tile_bg, pop_is_dark);
+        let mut visuals = if pop_is_dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
         visuals.panel_fill = win_bg;
         visuals.window_fill = win_bg;
         visuals.extreme_bg_color = tile_bg;
         visuals.faint_bg_color = tile_bg;
         visuals.widgets.noninteractive.bg_fill = tile_bg;
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, primary_ink);
-        visuals.widgets.inactive.bg_fill = tile_bg;
+        visuals.widgets.inactive.bg_fill = pop_control_fill;
+        visuals.widgets.inactive.weak_bg_fill = pop_control_fill;
+        visuals.slider_trailing_fill = true;
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, primary_ink);
         visuals.widgets.hovered.bg_fill =
             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64);
@@ -4005,6 +4442,20 @@ impl GuiApp {
                                                 self.app.theme.popout_mode = PopoutMode::Off;
                                                 dirty = true;
                                             }
+                                            if ui
+                                                .selectable_label(
+                                                    self.popout_settings_open,
+                                                    RichText::new("Options")
+                                                        .font(FontId::proportional(TEXT_CAPTION)),
+                                                )
+                                                .on_hover_text(
+                                                    "Show or hide popout skin, window level, and opacity options",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.popout_settings_open =
+                                                    !self.popout_settings_open;
+                                            }
                                         },
                                     );
                                 });
@@ -4012,84 +4463,87 @@ impl GuiApp {
 
                         ui.add_space(SPACE_XS);
 
-                        // Skin Selector Pills
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = SPACE_XS;
-                            for (skin_id, short_lbl) in [
-                                ("com.nexus.console", "Console"),
-                                ("com.nexus.traces", "Traces"),
-                                ("winamp", "Winamp"),
-                                ("mediaPlayer", "WMP"),
-                                ("com.nexus.wintaskman", "Win2000"),
-                            ] {
-                                let is_cur = self.app.theme.active_skin_id.as_str() == skin_id;
+                        if self.popout_settings_open {
+                            // Skin Selector Pills
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = SPACE_XS;
+                                for (skin_id, short_lbl) in [
+                                    ("com.nexus.console", "Console"),
+                                    ("com.nexus.traces", "Traces"),
+                                    ("winamp", "Winamp"),
+                                    ("mediaPlayer", "WMP"),
+                                    ("com.nexus.wintaskman", "Win2000"),
+                                ] {
+                                    let is_cur = self.app.theme.active_skin_id.as_str() == skin_id;
+                                    if ui
+                                        .selectable_label(
+                                            is_cur,
+                                            RichText::new(short_lbl)
+                                                .font(FontId::proportional(TEXT_CAPTION)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.app.theme.active_skin_id = CompactString::from(skin_id);
+                                        dirty = true;
+                                    }
+                                }
+                            });
+
+                            // Window Level Pills
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = SPACE_XS;
+                                for (pm, lbl) in [
+                                    (PopoutMode::TopMost, "TopMost"),
+                                    (PopoutMode::Normal, "Normal"),
+                                    (PopoutMode::Desktop, "Desktop"),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            self.app.theme.popout_mode == pm,
+                                            RichText::new(lbl)
+                                                .font(FontId::proportional(TEXT_CAPTION)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.app.theme.popout_mode = pm;
+                                        dirty = true;
+                                    }
+                                }
+                            });
+
+                            // Opacity Slider + Hover=100%
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Opacity")
+                                        .font(FontId::proportional(TEXT_CAPTION))
+                                        .color(secondary_ink),
+                                );
                                 if ui
-                                    .selectable_label(
-                                        is_cur,
-                                        RichText::new(short_lbl)
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.app.theme.popout_opacity,
+                                            0.20..=1.0,
+                                        )
+                                        .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                                if ui
+                                    .checkbox(
+                                        &mut self.app.theme.popout_opaque_on_hover,
+                                        RichText::new("Hover=100%")
                                             .font(FontId::proportional(TEXT_CAPTION)),
                                     )
-                                    .clicked()
+                                    .changed()
                                 {
-                                    self.app.theme.active_skin_id = CompactString::from(skin_id);
                                     dirty = true;
                                 }
-                            }
-                        });
+                            });
 
-                        // Window Level Pills
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = SPACE_XS;
-                            for (pm, lbl) in [
-                                (PopoutMode::TopMost, "TopMost"),
-                                (PopoutMode::Normal, "Normal"),
-                                (PopoutMode::Desktop, "Desktop"),
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        self.app.theme.popout_mode == pm,
-                                        RichText::new(lbl).font(FontId::proportional(TEXT_CAPTION)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.app.theme.popout_mode = pm;
-                                    dirty = true;
-                                }
-                            }
-                        });
-
-                        // Opacity Slider + Hover=100%
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Opacity")
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(secondary_ink),
-                            );
-                            if ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.app.theme.popout_opacity,
-                                        0.20..=1.0,
-                                    )
-                                    .show_value(false),
-                                )
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                            if ui
-                                .checkbox(
-                                    &mut self.app.theme.popout_opaque_on_hover,
-                                    RichText::new("Hover=100%")
-                                        .font(FontId::proportional(TEXT_CAPTION)),
-                                )
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                        });
-
-                        ui.add_space(SPACE_XS);
+                            ui.add_space(SPACE_XS);
+                        }
 
                         // .nexusskin Quadrants Grid with VFD digital readouts
                         let cols = (pop.columns as usize).clamp(1, 2);
@@ -4151,7 +4605,13 @@ impl GuiApp {
                                             "network" => {
                                                 let str_v = net_mbps.map_or_else(
                                                     || "-".to_string(),
-                                                    |m| format!("{m:.1}M"),
+                                                    |m| {
+                                                        if m < 1.0 {
+                                                            format!("{:.0} Kbps", m * 1000.0)
+                                                        } else {
+                                                            format!("{m:.1} Mbps")
+                                                        }
+                                                    },
                                                 );
                                                 (str_v, None)
                                             }
@@ -4181,28 +4641,44 @@ impl GuiApp {
                                             .show(col_ui, |ui| {
                                                 ui.set_min_width(ui.available_width());
                                                 ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(q.to_ascii_uppercase())
-                                                            .font(FontId::new(
-                                                                9.5,
-                                                                FontFamily::Name("michroma".into()),
-                                                            ))
-                                                            .color(primary_ink),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(q.to_ascii_uppercase())
+                                                                .font(FontId::new(
+                                                                    9.0,
+                                                                    FontFamily::Name(
+                                                                        "michroma".into(),
+                                                                    ),
+                                                                ))
+                                                                .color(primary_ink),
+                                                        )
+                                                        .truncate(),
                                                     );
+                                                    let val_font_size = if val_str.len() > 6 {
+                                                        11.0
+                                                    } else {
+                                                        12.5
+                                                    };
                                                     ui.with_layout(
                                                         egui::Layout::right_to_left(
                                                             egui::Align::Center,
                                                         ),
                                                         |ui| {
-                                                            ui.label(
-                                                                RichText::new(val_str)
-                                                                    .font(FontId::new(
-                                                                        12.5,
-                                                                        FontFamily::Name(
-                                                                            "led".into(),
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(val_str).font(
+                                                                        FontId::new(
+                                                                            val_font_size,
+                                                                            FontFamily::Name(
+                                                                                "led".into(),
+                                                                            ),
                                                                         ),
-                                                                    ))
+                                                                    )
                                                                     .color(q_accent),
+                                                                )
+                                                                .wrap_mode(
+                                                                    egui::TextWrapMode::Extend,
+                                                                ),
                                                             );
                                                         },
                                                     );
@@ -4267,7 +4743,10 @@ impl GuiApp {
                 egui::ScrollArea::vertical()
                     .max_height(250.0)
                     .show(ui, |ui| {
-                        for nav in GuiView::ALL_SIDEBAR {
+                        for nav in GuiView::ALL_SIDEBAR
+                            .into_iter()
+                            .chain(std::iter::once(GuiView::Dest(Destination::Settings)))
+                        {
                             let label = format!("Go to: {}", nav.title());
                             if (q.is_empty() || label.to_ascii_lowercase().contains(&q))
                                 && ui
@@ -5001,6 +5480,11 @@ impl GuiApp {
             self.draw_page_edit_toolbar(ui, accent);
         }
 
+        if is_dashboard && !self.page_editor.is_editing() {
+            self.draw_summary_one_screen(ui, positional, accent);
+            return;
+        }
+
         egui::ScrollArea::vertical()
             .id_salt("dashboard_main_scroll")
             .max_height((ui.available_height() - 4.0).max(200.0))
@@ -5009,6 +5493,834 @@ impl GuiApp {
                 // (meters, health, overview cards, top processes), then the Pro rows.
                 self.draw_dashboard_page(ui, positional, accent);
             });
+    }
+
+    fn navigate_to_perf_subtab(&mut self, subtab: PerfSubTab) {
+        self.perf_subtab = subtab;
+        self.scroll_to_perf_subtab = true;
+        self.active_view = GuiView::Dest(Destination::Performance);
+    }
+
+    fn jump_to_process_pid(&mut self, key: ProcessKey) {
+        self.selected_pid = Some(key.pid);
+        self.scroll_to_selected_pid = true;
+        self.app.process_table.search_query.clear();
+        self.app.process_table.show_filter = crate::table_header::ShowFilter::All;
+        self.app
+            .process_table
+            .ensure_pid_visible_in_tree(&self.snapshot, key.pid);
+        self.app.process_table.selected_key = Some(key);
+        self.app.process_table.selection.click(
+            &key,
+            crate::selection::ClickMods::default(),
+            &[key],
+        );
+        self.page_drawer = None;
+        self.active_view = GuiView::Dest(Destination::Processes);
+    }
+
+    /// Clean one-viewport 3-band Summary layout:
+    /// - Top band: VFD meter column | CPU Overview | Top CPU Processes
+    /// - Middle band: full-width Memory Utilization chart + available/cached/swap strip
+    /// - Bottom band: 4 clickable tiles (Network, Disks, ANE / NPU, System Pressure / Health)
+    fn draw_summary_one_screen(&mut self, ui: &mut egui::Ui, positional: bool, accent: Color32) {
+        let avail_w = ui.available_width().max(480.0);
+        let avail_h = ui.available_height().max(420.0);
+        let gap = SPACE_SM;
+        let card_margin = ui.style().spacing.window_margin;
+        let card_pad_y = f32::from(card_margin.top) + f32::from(card_margin.bottom) + 2.0;
+
+        let bot_band_h = (avail_h * 0.16).clamp(84.0, 96.0);
+        let remaining_h = (avail_h - bot_band_h - gap * 2.0).max(280.0);
+        let top_band_h = (remaining_h * 0.56).clamp(224.0, 268.0);
+        let mid_band_h = (remaining_h - top_band_h).clamp(150.0, 224.0);
+
+        let top_inner_h = (top_band_h - card_pad_y).max(180.0);
+        let mid_inner_h = (mid_band_h - card_pad_y).max(120.0);
+        let bot_inner_h = (bot_band_h - card_pad_y).max(56.0);
+
+        let col1_w = (avail_w * 0.23).clamp(198.0, 248.0);
+        let rem_w = (avail_w - col1_w - gap * 2.0).max(320.0);
+        let col2_w = (rem_w * 0.52).floor();
+        let col3_w = (rem_w - col2_w).max(160.0);
+
+        // Band 1: 3 columns side by side
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                Vec2::new(col1_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col1_w);
+                    self.draw_summary_vfd_column(ui, top_inner_h, positional, accent);
+                },
+            );
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                Vec2::new(col2_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col2_w);
+                    self.draw_summary_cpu_overview(ui, top_inner_h, accent);
+                },
+            );
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                Vec2::new(col3_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(col3_w);
+                    self.draw_summary_top_cpu_processes(ui, top_inner_h, accent);
+                },
+            );
+        });
+
+        ui.add_space(gap);
+
+        // Band 2: Full-width Memory Utilization chart + available/cached/swap strip
+        self.draw_summary_memory_band(ui, mid_inner_h, accent);
+
+        ui.add_space(gap);
+
+        // Band 3: 4 compact clickable bottom tiles
+        self.draw_summary_bottom_tiles(ui, avail_w, gap, bot_inner_h, accent);
+    }
+
+    fn draw_summary_vfd_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        inner_h: f32,
+        positional: bool,
+        accent: Color32,
+    ) {
+        let mut clicked_target: Option<SummaryTileTarget> = None;
+        let mut inner_min: Option<Pos2> = None;
+        let snap = Arc::clone(&self.snapshot);
+        let sp = &snap.hardware_telemetry.soc_power;
+        let th = &snap.hardware_telemetry.thermals;
+
+        let cpu_txt = snap.system.cpu_percent.format_with_unit(1, "%");
+        let cpu_lvl = self.app.cpu_meter.displayed_level;
+
+        let pkg_watts = measured_opt(&sp.package_watts);
+        let pwr_txt = sp.package_watts.format_with_unit(1, "W");
+        let pwr_lvl = pkg_watts.map_or(0.0, |w| (w / 60.0).clamp(0.0, 1.0));
+
+        let die_c = measured_opt(&th.max_die_celsius);
+        let temp_txt = th.max_die_celsius.format_with_unit(1, "C");
+        let temp_lvl = die_c.map_or(0.0, |c| ((c - 20.0) / 85.0).clamp(0.0, 1.0));
+
+        let gpu_txt = snap.system.gpu_utilization_percent.format_with_unit(1, "%");
+        let gpu_lvl = self.app.gpu_meter.displayed_level;
+
+        let card = hig_card(ui, |ui| {
+            inner_min = Some(ui.max_rect().min);
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(inner_h);
+            ui.label(
+                RichText::new("LIVE METERS")
+                    .font(FontId::proportional(TEXT_CAPTION))
+                    .strong()
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.add_space(2.0);
+            let meters = [
+                (
+                    "CPU",
+                    cpu_txt.as_str(),
+                    cpu_lvl,
+                    SummaryTileTarget::CpuMeter,
+                    "Open CPU telemetry in Performance",
+                ),
+                (
+                    "Power",
+                    pwr_txt.as_str(),
+                    pwr_lvl,
+                    SummaryTileTarget::PowerMeter,
+                    "Open Energy telemetry in Performance",
+                ),
+                (
+                    "Temp",
+                    temp_txt.as_str(),
+                    temp_lvl,
+                    SummaryTileTarget::TempMeter,
+                    "Open Thermals in Performance",
+                ),
+                (
+                    "GPU",
+                    gpu_txt.as_str(),
+                    gpu_lvl,
+                    SummaryTileTarget::GpuMeter,
+                    "Open GPU telemetry in Performance",
+                ),
+            ];
+            for (idx, (title, readout, level, target, hint)) in meters.into_iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(3.0);
+                }
+                if draw_clickable_vfd_bar(
+                    ui,
+                    title,
+                    readout,
+                    level,
+                    positional,
+                    accent,
+                    &self.app.theme,
+                    hint,
+                )
+                .clicked()
+                {
+                    clicked_target = Some(target);
+                }
+            }
+        });
+        if self.screenshot_out.is_some()
+            && !self.layout_probe.contains("card_padding")
+            && let Some(m) = inner_min
+        {
+            let outer = card.response.rect;
+            self.layout_probe.push_str(&format!(
+                " first_card=`Live Meters` card_padding_px=[left {:.0}, top {:.0}]",
+                m.x - outer.min.x,
+                m.y - outer.min.y
+            ));
+        }
+        if let Some(target) = clicked_target {
+            let (_, subtab) = summary_tile_route(target);
+            self.navigate_to_perf_subtab(subtab);
+        }
+    }
+
+    fn draw_summary_cpu_overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        inner_h: f32,
+        accent: Color32,
+    ) {
+        let mut open_cpu = false;
+        hig_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(inner_h);
+            ui.horizontal(|ui| {
+                let title_resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new("CPU Overview")
+                                .font(FontId::proportional(TEXT_SECTION))
+                                .strong()
+                                .color(ui.visuals().strong_text_color()),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open CPU telemetry in Performance");
+                if title_resp.clicked() {
+                    open_cpu = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Details ›")
+                        .on_hover_text("Open CPU telemetry in Performance")
+                        .clicked()
+                    {
+                        open_cpu = true;
+                    }
+                    ui.label(
+                        RichText::new(self.snapshot.system.cpu_percent.format_with_unit(1, "%"))
+                            .font(FontId::proportional(TEXT_BODY))
+                            .strong()
+                            .color(accent),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            let chart_h = (inner_h - 82.0).clamp(80.0, 146.0);
+            let series = [
+                ("Total", accent, &self.app.cpu_history),
+                ("User", hig_blue(ui), &self.perf_cpu_user_history),
+                ("System", hig_red(ui), &self.perf_cpu_sys_history),
+            ];
+            draw_multi_series_history_canvas(
+                ui,
+                "",
+                &series,
+                accent,
+                chart_h,
+                true,
+                48,
+                true,
+                self.app.theme.smooth_graph_curves,
+                self.app.theme.visual_bloom,
+                self.app.theme.visual_bloom_level,
+                false,
+                0.0,
+                100.0,
+                "%",
+            );
+            ui.add_space(4.0);
+            let sp = &self.snapshot.hardware_telemetry.soc_power;
+            let p_mhz_part = measured_opt(&sp.p_cluster_mhz)
+                .map_or_else(String::new, |m| format!(" ({m:.0} MHz)"));
+            let e_mhz_part = measured_opt(&sp.e_cluster_mhz)
+                .map_or_else(String::new, |m| format!(" ({m:.0} MHz)"));
+            let footer = format!(
+                "P-Cluster {}{} · E-Cluster {}{} · Load {}",
+                sp.p_cluster_active_residency_percent
+                    .format_with_unit(1, "%"),
+                p_mhz_part,
+                sp.e_cluster_active_residency_percent
+                    .format_with_unit(1, "%"),
+                e_mhz_part,
+                self.snapshot.system.load_avg_1m.format_with_unit(2, "")
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(footer.as_str())
+                        .font(FontId::proportional(TEXT_CAPTION))
+                        .color(ui.visuals().weak_text_color()),
+                )
+                .truncate(),
+            )
+            .on_hover_text(footer);
+        });
+        if open_cpu {
+            let (_, subtab) = summary_tile_route(SummaryTileTarget::CpuOverview);
+            self.navigate_to_perf_subtab(subtab);
+        }
+    }
+
+    fn draw_summary_top_cpu_processes(
+        &mut self,
+        ui: &mut egui::Ui,
+        inner_h: f32,
+        accent: Color32,
+    ) {
+        let mut jump_target: Option<ProcessKey> = None;
+        let mut inspect_target: Option<ProcessKey> = None;
+        let mut throttle_target: Option<(ProcessKey, String)> = None;
+        let mut open_all = false;
+
+        hig_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(inner_h);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Top CPU Processes")
+                        .font(FontId::proportional(TEXT_SECTION))
+                        .strong()
+                        .color(ui.visuals().strong_text_color()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("All ›")
+                        .on_hover_text("View all processes")
+                        .clicked()
+                    {
+                        open_all = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Process")
+                        .font(FontId::proportional(TEXT_CAPTION))
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(60.0, 14.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(60.0);
+                            ui.label(
+                                RichText::new("Mem")
+                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        },
+                    );
+                    ui.add_space(10.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(48.0, 14.0),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(48.0);
+                            ui.label(
+                                RichText::new("CPU")
+                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        },
+                    );
+                });
+            });
+            ui.add_space(2.0);
+
+            let at = self.snapshot.sampled_at_ns;
+            if self.top_cpu_cache.as_ref().is_none_or(|(t, _, _)| *t != at) {
+                let top_indices = top_cpu_indices(&self.snapshot.processes, 5);
+                let mut buf = [0usize; 5];
+                let cnt = top_indices.len().min(5);
+                buf[..cnt].copy_from_slice(&top_indices[..cnt]);
+                self.top_cpu_cache = Some((at, buf, cnt));
+            }
+            let (_, cached_buf, cached_cnt) = self.top_cpu_cache.unwrap_or((at, [0; 5], 0));
+            if cached_cnt == 0 {
+                ui.label(RichText::new("No active processes in snapshot.").weak());
+            } else {
+                let row_bg_even = ui.visuals().faint_bg_color;
+                let row_hover_bg = Color32::from_rgba_unmultiplied(
+                    accent.r(),
+                    accent.g(),
+                    accent.b(),
+                    if ui.visuals().dark_mode { 28 } else { 20 },
+                );
+                for (idx, &proc_idx) in cached_buf[..cached_cnt].iter().enumerate() {
+                    let Some(proc_snap) = self.snapshot.processes.get(proc_idx) else {
+                        continue;
+                    };
+                    let cpu_val = measured_opt(&proc_snap.cpu_percent).unwrap_or(0.0);
+                    let mem_mib = metric_mib(&proc_snap.phys_footprint_bytes);
+                    let cpu_lbl = proc_snap.cpu_percent.format_with_unit(1, "%");
+                    let mem_lbl = if mem_mib >= 1024.0 {
+                        format!("{:.1} GiB", mem_mib / 1024.0)
+                    } else {
+                        format!("{mem_mib:.0} MiB")
+                    };
+                    let cpu_col = if cpu_val >= 35.0 {
+                        hig_red(ui)
+                    } else if cpu_val >= 10.0 {
+                        hig_amber(ui)
+                    } else {
+                        accent
+                    };
+                    let fill = if idx % 2 == 0 {
+                        row_bg_even
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.push_id(proc_snap.key, |ui| {
+                        let row_frame = egui::Frame::new()
+                            .fill(fill)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(6, 5));
+                        let inner = row_frame.show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let name_max_w = (ui.available_width() - 128.0).max(60.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(name_max_w, 18.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(name_max_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(proc_snap.name.as_str())
+                                                    .font(FontId::proportional(TEXT_BODY))
+                                                    .strong(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(60.0, 18.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(60.0);
+                                                ui.label(
+                                                    RichText::new(mem_lbl)
+                                                        .font(FontId::proportional(TEXT_CAPTION))
+                                                        .color(ui.visuals().weak_text_color()),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(48.0, 18.0),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_min_width(48.0);
+                                                ui.label(
+                                                    RichText::new(cpu_lbl)
+                                                        .font(FontId::proportional(TEXT_BODY))
+                                                        .strong()
+                                                        .color(cpu_col),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                        let resp = inner
+                            .response
+                            .interact(egui::Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "{} (PID {}) · Click to locate in Processes. Right-click for actions.",
+                                proc_snap.name, proc_snap.key.pid
+                            ));
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                CornerRadius::same(6),
+                                row_hover_bg,
+                            );
+                            ui.painter().rect_stroke(
+                                resp.rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0, accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if resp.clicked() {
+                            jump_target = Some(proc_snap.key);
+                        }
+                        let target_id = resp.id.with("top_cpu_menu_target");
+                        if resp.secondary_clicked() {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(target_id, proc_snap.key));
+                        }
+                        resp.context_menu(|ui| {
+                            let captured: Option<ProcessKey> =
+                                ui.ctx().data(|d| d.get_temp(target_id));
+                            let target = resolve_menu_target(
+                                captured,
+                                self.snapshot.processes.iter().map(|p| p.key),
+                            );
+                            let Some(target) = target else {
+                                ui.label("Process has exited.");
+                                return;
+                            };
+                            if ui.button("Locate in Processes").clicked() {
+                                jump_target = Some(target);
+                                ui.close();
+                            }
+                            if ui.button("Inspect").clicked() {
+                                inspect_target = Some(target);
+                                ui.close();
+                            }
+                            if ui
+                                .button("Throttle (Nice +10)")
+                                .on_hover_text(
+                                    "Lower process scheduling priority (Nice +10, PID+token verified dry-run)",
+                                )
+                                .clicked()
+                            {
+                                if let Some(p) =
+                                    self.snapshot.processes.iter().find(|p| p.key == target)
+                                {
+                                    throttle_target = Some((target, p.name.to_string()));
+                                }
+                                ui.close();
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+            }
+        });
+
+        if open_all {
+            self.active_view = GuiView::Dest(Destination::Processes);
+        }
+        if let Some(key) = jump_target {
+            self.jump_to_process_pid(key);
+        }
+        if let Some(key) = inspect_target {
+            self.selected_pid = Some(key.pid);
+            self.app.process_table.selected_key = Some(key);
+            self.app.process_table.selection.click(
+                &key,
+                crate::selection::ClickMods::default(),
+                &[key],
+            );
+            self.app.process_table.inspector_open = true;
+            self.page_drawer = None;
+        }
+        if let Some((key, name)) = throttle_target {
+            self.request_process_action(vec![(key, name)], ProcAction::SetPriority, Some(10));
+        }
+    }
+
+    fn draw_summary_memory_band(&mut self, ui: &mut egui::Ui, inner_h: f32, accent: Color32) {
+        let mut open_mem = false;
+        hig_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(inner_h);
+
+            let mem_pct = measured_opt(&self.snapshot.system.mem_used_percent);
+            let total_b = measured_zero(&self.snapshot.system.mem_total_bytes).max(1.0);
+            let active_b = measured_zero(&self.snapshot.system.mem_active_bytes);
+            let wired_b = measured_zero(&self.snapshot.system.mem_wired_bytes);
+            let comp_b = measured_zero(&self.snapshot.system.mem_compressed_bytes);
+            let cached_b = measured_zero(&self.snapshot.system.mem_cached_files_bytes);
+            let free_b = measured_zero(&self.snapshot.system.mem_free_bytes);
+            let avail_b = cached_b + free_b;
+            let (pres_lbl, pres_col) = match mem_pct {
+                Some(m) if m > 88.0 => ("High Pressure", hig_red(ui)),
+                Some(m) if m >= 75.0 => ("Moderate Pressure", hig_amber(ui)),
+                _ => ("Normal Pressure", hig_green(ui)),
+            };
+
+            ui.horizontal(|ui| {
+                let title_resp = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new("Memory Utilization")
+                                .font(FontId::proportional(TEXT_SECTION))
+                                .strong()
+                                .color(ui.visuals().strong_text_color()),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Open Memory telemetry in Performance");
+                if title_resp.clicked() {
+                    open_mem = true;
+                }
+                hig_status_pill(ui, pres_lbl, pres_col);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Details ›")
+                        .on_hover_text("Open Memory telemetry in Performance")
+                        .clicked()
+                    {
+                        open_mem = true;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}",
+                            format_metric_bytes(&self.snapshot.system.mem_used_bytes),
+                            format_bytes(total_b as u64)
+                        ))
+                        .font(FontId::proportional(TEXT_BODY))
+                        .strong()
+                        .color(ui.visuals().strong_text_color()),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+
+            let chart_h = (inner_h - 94.0).clamp(58.0, 108.0);
+            let mem_series = [("Memory %", hig_blue(ui), &self.perf_mem_history)];
+            draw_multi_series_history_canvas(
+                ui,
+                "",
+                &mem_series,
+                accent,
+                chart_h,
+                true,
+                40,
+                true,
+                self.app.theme.smooth_graph_curves,
+                self.app.theme.visual_bloom,
+                self.app.theme.visual_bloom_level,
+                false,
+                0.0,
+                100.0,
+                "%",
+            );
+            ui.add_space(4.0);
+
+            let mem_segs = [
+                ("App", active_b, hig_blue(ui)),
+                ("Wired", wired_b, hig_amber(ui)),
+                ("Compressed", comp_b, hig_purple(ui)),
+                ("Available", avail_b, hig_green(ui)),
+            ];
+            draw_stacked_bar(ui, ui.available_width(), 10.0, 4, &mem_segs, total_b);
+            ui.add_space(4.0);
+
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, bytes, col) in mem_segs {
+                    draw_legend_item(
+                        ui,
+                        col,
+                        &format!("{lbl}: {}", format_bytes(bytes as u64)),
+                        FontId::proportional(TEXT_CAPTION),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "· Cached: {} · Swap: {} / {}",
+                        format_bytes(cached_b as u64),
+                        format_metric_bytes(&self.snapshot.system.swap_used_bytes),
+                        format_metric_bytes(&self.snapshot.system.swap_total_bytes),
+                    ))
+                    .font(FontId::proportional(TEXT_CAPTION))
+                    .color(ui.visuals().weak_text_color()),
+                );
+            });
+        });
+        if open_mem {
+            let (_, subtab) = summary_tile_route(SummaryTileTarget::MemoryUtilization);
+            self.navigate_to_perf_subtab(subtab);
+        }
+    }
+
+    fn draw_summary_bottom_tiles(
+        &mut self,
+        ui: &mut egui::Ui,
+        avail_w: f32,
+        gap: f32,
+        inner_h: f32,
+        accent: Color32,
+    ) {
+        let tile_w = ((avail_w - gap * 3.0) / 4.0).max(120.0);
+        let mut clicked: Option<SummaryTileTarget> = None;
+
+        // Gather metrics up front so closures have clean immutable data.
+        let n_down = sum_measured_metrics(
+            self.snapshot.networks.iter().map(|n| &n.rx_bytes_per_sec),
+        )
+        .unwrap_or(0.0)
+            * 8.0
+            / 1_000_000.0;
+        let n_up = sum_measured_metrics(
+            self.snapshot.networks.iter().map(|n| &n.tx_bytes_per_sec),
+        )
+        .unwrap_or(0.0)
+            * 8.0
+            / 1_000_000.0;
+        let net_kpi = format!("Down {n_down:.1} · Up {n_up:.1} Mbps");
+        let ip_lbl = self
+            .platform_cache
+            .primary_ip
+            .as_deref()
+            .unwrap_or("IP unavailable");
+        let net_detail = format!("{ip_lbl} · {} ifaces", self.snapshot.networks.len());
+
+        let d_read = sum_measured_metrics(
+            self.snapshot.disks.iter().map(|d| &d.read_bytes_per_sec),
+        )
+        .unwrap_or(0.0)
+            / (1024.0 * 1024.0);
+        let d_write = sum_measured_metrics(
+            self.snapshot.disks.iter().map(|d| &d.write_bytes_per_sec),
+        )
+        .unwrap_or(0.0)
+            / (1024.0 * 1024.0);
+        let disk_kpi = format!("R {d_read:.1} · W {d_write:.1} MB/s");
+        let (vol_total_b, vol_used_b, vol_avail_b) = if let Some(root_v) = self
+            .platform_cache
+            .volumes
+            .iter()
+            .find(|v| v.mount_point == "/")
+            .or_else(|| self.platform_cache.volumes.first())
+        {
+            let tot = measured_zero(&root_v.total_bytes) as u64;
+            let avail = measured_zero(&root_v.available_bytes) as u64;
+            let used = tot.saturating_sub(avail);
+            (tot.max(1), used, avail)
+        } else {
+            let (t, a, u) =
+                statvfs_volume_bytes(Path::new(&self.disk_scan_path_input)).unwrap_or((1, 0, 0));
+            (t.max(1), u, a)
+        };
+        let used_pct = (vol_used_b as f64 / vol_total_b as f64 * 100.0).clamp(0.0, 100.0);
+        let disk_detail = format!(
+            "{}: {used_pct:.0}% used ({} free)",
+            HostPlatform::current().system_drive_title(),
+            format_bytes(vol_avail_b)
+        );
+
+        let sp = &self.snapshot.hardware_telemetry.soc_power;
+        let npu_title = PerfSubTab::Npu.label();
+        let npu_kpi = sp.ane_active_residency_percent.format_with_unit(1, "%");
+        let npu_detail = if HostPlatform::current().is_macos() {
+            format!(
+                "Power: {} · Media: {}",
+                sp.ane_watts.format_with_unit(1, "W"),
+                sp.media_blocks.len()
+            )
+        } else {
+            format!("Power: {}", sp.ane_watts.format_with_unit(1, "W"))
+        };
+
+        let health = self.health_report();
+        let health_col = health_level_hig_color(ui, health.overall_level);
+        let health_kpi = format!("{:.0}/100 · {}", health.overall_score, health.overall_level.as_str());
+        let health_detail = format!(
+            "Pressure: {} · Die: {}",
+            self.snapshot
+                .system
+                .system_pressure_percent
+                .format_with_unit(0, "%"),
+            self.snapshot
+                .hardware_telemetry
+                .thermals
+                .max_die_celsius
+                .format_with_unit(1, "C")
+        );
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let tiles = [
+                (
+                    "Network",
+                    net_kpi.as_str(),
+                    net_detail.as_str(),
+                    ui.visuals().strong_text_color(),
+                    SummaryTileTarget::Network,
+                    "Open Network throughput in Performance",
+                ),
+                (
+                    "Disks",
+                    disk_kpi.as_str(),
+                    disk_detail.as_str(),
+                    ui.visuals().strong_text_color(),
+                    SummaryTileTarget::Disks,
+                    "Open Disk I/O in Performance",
+                ),
+                (
+                    npu_title,
+                    npu_kpi.as_str(),
+                    npu_detail.as_str(),
+                    ui.visuals().strong_text_color(),
+                    SummaryTileTarget::AneNpu,
+                    "Open Neural Engine / NPU in Performance",
+                ),
+                (
+                    "System Pressure / Health",
+                    health_kpi.as_str(),
+                    health_detail.as_str(),
+                    health_col,
+                    SummaryTileTarget::SystemPressureHealth,
+                    "Open System Pressure & Memory in Performance",
+                ),
+            ];
+            for (idx, (title, kpi, detail, kpi_col, target, hint)) in tiles.into_iter().enumerate()
+            {
+                if idx > 0 {
+                    ui.add_space(gap);
+                }
+                ui.allocate_ui_with_layout(
+                    Vec2::new(tile_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(tile_w);
+                        if draw_summary_bottom_tile(
+                            ui, inner_h, title, kpi, detail, kpi_col, accent, hint,
+                        )
+                        .clicked()
+                        {
+                            clicked = Some(target);
+                        }
+                    },
+                );
+            }
+        });
+
+        if let Some(target) = clicked {
+            let (_, subtab) = summary_tile_route(target);
+            self.navigate_to_perf_subtab(subtab);
+        }
     }
 
     /// The plain-language host summary beside the health gauge (`gauge` caption
@@ -5032,15 +6344,17 @@ impl GuiApp {
                             } else {
                                 "Windows system"
                             };
-                            let (headline, headline_col) = if health.overall_score >= 80.0 {
-                                (format!("Your {host_noun} is running smoothly."), hig_green(ui))
-                            } else if health.overall_score >= 55.0 {
-                                (
-                                    format!("Your {host_noun} is under moderate load."),
-                                    hig_amber(ui),
-                                )
-                            } else {
-                                ("High resource pressure detected.".to_string(), hig_red(ui))
+                            let headline_col = health_level_hig_color(ui, health.overall_level);
+                            let headline = match health.overall_level {
+                                HealthLevel::Excellent | HealthLevel::Good => {
+                                    format!("Your {host_noun} is running smoothly.")
+                                }
+                                HealthLevel::Fair => {
+                                    format!("Your {host_noun} is under moderate load.")
+                                }
+                                HealthLevel::Poor | HealthLevel::Critical => {
+                                    "High resource pressure detected.".to_string()
+                                }
                             };
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -5100,8 +6414,16 @@ impl GuiApp {
                                 Some(t) => format!("hot ({t:.1} C)"),
                                 None => "unavailable".to_string(),
                             };
-                            let p_cnt = self.snapshot.system.performance_core_count;
-                            let e_cnt = self.snapshot.system.efficiency_core_count;
+                            let core_summary = if self.snapshot.system.perf_levels.len() > 2 {
+                                format!(
+                                    "{} cores",
+                                    format_perf_levels(&self.snapshot.system.perf_levels)
+                                )
+                            } else {
+                                let p_cnt = self.snapshot.system.performance_core_count;
+                                let e_cnt = self.snapshot.system.efficiency_core_count;
+                                format!("{p_cnt} Performance and {e_cnt} Efficiency cores")
+                            };
                             let proc_cnt = self.snapshot.processes.len();
                             let pwr_str = pkg_w.map_or_else(
                                 || "unavailable".to_string(),
@@ -5114,7 +6436,7 @@ impl GuiApp {
                             };
 
                             let summary_prose = format!(
-                                "Processor load is {cpu_desc}, memory pressure is {mem_desc}, and silicon temperatures are {temp_desc}. {proc_cnt} processes are active across {p_cnt} Performance and {e_cnt} Efficiency cores. Power draw is {pwr_str} {throttle_str}"
+                                "Processor load is {cpu_desc}, memory pressure is {mem_desc}, and silicon temperatures are {temp_desc}. {proc_cnt} processes are active across {core_summary}. Power draw is {pwr_str} {throttle_str}"
                             );
                             ui.label(
                                 RichText::new(summary_prose)
@@ -5168,12 +6490,12 @@ impl GuiApp {
                     let p_user = self
                         .perf_cpu_user_history
                         .samples
-                        .last()
+                        .back()
                         .and_then(|s| s.value);
                     let p_sys = self
                         .perf_cpu_sys_history
                         .samples
-                        .last()
+                        .back()
                         .and_then(|s| s.value);
                     ui.horizontal_wrapped(|ui| {
                         hig_status_pill(
@@ -5231,7 +6553,7 @@ impl GuiApp {
                         .map_or_else(String::new, |m| format!(" ({m:.0} MHz)"));
                     ui.label(
                         RichText::new(format!(
-                            "P-Cluster {}{} · E-Cluster {}{} · 1m load {}",
+                            "P-Cluster Active Residency {}{} · E-Cluster Active Residency {}{} · 1m load {}",
                             sp.p_cluster_active_residency_percent
                                 .format_with_unit(1, "%"),
                             p_mhz_part,
@@ -5301,10 +6623,11 @@ impl GuiApp {
                     ui.add_space(SPACE_XS);
                     ui.horizontal_wrapped(|ui| {
                         for (lbl, bytes, col) in mem_segs {
-                            ui.colored_label(
+                            draw_legend_item(
+                                ui,
                                 col,
-                                RichText::new(format!("* {lbl}: {}", format_bytes(bytes as u64)))
-                                    .font(FontId::proportional(TEXT_BODY)),
+                                &format!("{lbl}: {}", format_bytes(bytes as u64)),
+                                FontId::proportional(TEXT_BODY),
                             );
                         }
                     });
@@ -5315,7 +6638,7 @@ impl GuiApp {
                         "",
                         &mem_series,
                         accent,
-                        56.0,
+                        76.0,
                         false,
                         40,
                         true,
@@ -5398,10 +6721,10 @@ impl GuiApp {
                     });
                     ui.add_space(SPACE_XS);
                     let gfx_series = [
-                        ("GPU %", hig_green(ui), &self.perf_gpu_history),
-                        ("Package W", hig_amber(ui), &self.perf_pkg_watts_history),
+                        ("GPU %", hig_green(ui), "%", &self.perf_gpu_history),
+                        ("Package W", hig_amber(ui), " W", &self.perf_pkg_watts_history),
                     ];
-                    draw_multi_series_history_canvas(
+                    draw_multi_series_history_canvas_with_units(
                         ui,
                         "",
                         &gfx_series,
@@ -5416,7 +6739,7 @@ impl GuiApp {
                         true,
                         0.0,
                         100.0,
-                        "",
+                        "%",
                     );
                     ui.add_space(SPACE_XS);
                     let gpu_explain = match (gpu_pct, pkg_w) {
@@ -5718,7 +7041,13 @@ impl GuiApp {
             }
         });
         if let Some(key) = inspect_action_target {
+            self.selected_pid = Some(key.pid);
             self.app.process_table.selected_key = Some(key);
+            self.app.process_table.selection.click(
+                &key,
+                crate::selection::ClickMods::default(),
+                &[key],
+            );
             self.app.process_table.inspector_open = true;
             self.page_drawer = None;
         }
@@ -5868,6 +7197,15 @@ impl GuiApp {
         match cols.len() {
             0 => {}
             1 => self.draw_page_column(ui, &cols[0], positional, accent, ops),
+            2 if equal_weights(cols) && !self.page_editor.is_editing() => {
+                hig_columns_2_equal_idx(
+                    ui,
+                    ("tiles_row_eq", cols[0].id.as_str()),
+                    |col_ui, idx| {
+                        self.draw_page_column(col_ui, &cols[idx], positional, accent, ops);
+                    },
+                );
+            }
             n if equal_weights(cols) => {
                 ui.columns(n, |uis| {
                     for (col, col_ui) in cols.iter().zip(uis.iter_mut()) {
@@ -6710,12 +8048,10 @@ impl GuiApp {
             .unwrap_or(g.to);
         let frac = value.map(|v| ((v - g.from) / (max - g.from)).clamp(0.0, 1.0));
         let color = if g.level_colors {
-            match frac.map(|f| HealthScoring::level_for_score(f * 100.0)) {
-                Some(HealthLevel::Excellent | HealthLevel::Good) => hig_green(ui),
-                Some(HealthLevel::Fair) => hig_amber(ui),
-                Some(HealthLevel::Poor | HealthLevel::Critical) => hig_red(ui),
-                None => ui.visuals().weak_text_color(),
-            }
+            frac.map_or_else(
+                || ui.visuals().weak_text_color(),
+                |f| health_level_hig_color(ui, HealthScoring::level_for_score(f * 100.0)),
+            )
         } else {
             g.color
                 .map_or(accent, |[r, gr, b]| Color32::from_rgb(r, gr, b))
@@ -6999,7 +8335,12 @@ impl GuiApp {
                 if tile.config.show_legend && !compact {
                     ui.horizontal_wrapped(|ui| {
                         for (lbl, col, val) in legend.iter().take(8) {
-                            ui.colored_label(*col, format!("* {lbl}: {val}"));
+                            draw_legend_item(
+                                ui,
+                                *col,
+                                &format!("{lbl}: {val}"),
+                                FontId::proportional(TEXT_BODY),
+                            );
                         }
                     });
                 }
@@ -7301,41 +8642,339 @@ impl GuiApp {
         hig_view_header(
             ui,
             "Performance Telemetry Studio",
-            "Live high-resolution processor, core cluster, unified memory, graphics, and I/O throughput curves.",
+            "Live subsystem telemetry across processor tiers, memory, storage, network, GPU, ANE, energy, and thermals.",
             accent,
         );
 
+        let plat = HostPlatform::current();
+        if self.platform_cache.volumes.is_empty() {
+            self.platform_cache.volumes = collect_mounted_volumes();
+        }
+        if self.perf_subtab == PerfSubTab::Disks
+            && self.storage_inspector.is_empty()
+            && !self.storage_inspector_loading
+        {
+            self.storage_inspector_loading = true;
+            let slot = Arc::clone(&self.storage_inspector_slot);
+            std::thread::spawn(move || {
+                let data = collect_storage_inspector();
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
+            });
+        }
+
+        let disk_read_mbs = sum_measured_metrics(
+            self.snapshot.disks.iter().map(|d| &d.read_bytes_per_sec),
+        )
+        .map(|b| b / (1024.0 * 1024.0));
+        let disk_write_mbs = sum_measured_metrics(
+            self.snapshot.disks.iter().map(|d| &d.write_bytes_per_sec),
+        )
+        .map(|b| b / (1024.0 * 1024.0));
+        let disk_total_str = match (disk_read_mbs, disk_write_mbs) {
+            (Some(r), Some(w)) => format!("{:.1} MB/s", r + w),
+            (Some(r), None) => format!("{r:.1} MB/s"),
+            (None, Some(w)) => format!("{w:.1} MB/s"),
+            (None, None) => "N/A".to_string(),
+        };
+        let net_down_mbps = sum_measured_metrics(
+            self.snapshot.networks.iter().map(|n| &n.rx_bytes_per_sec),
+        )
+        .map(|b| b * 8.0 / 1_000_000.0);
+        let net_up_mbps = sum_measured_metrics(
+            self.snapshot.networks.iter().map(|n| &n.tx_bytes_per_sec),
+        )
+        .map(|b| b * 8.0 / 1_000_000.0);
+        let net_total_str = match (net_down_mbps, net_up_mbps) {
+            (Some(d), Some(u)) => {
+                let total = d + u;
+                if total < 1.0 {
+                    format!("{:.0} KB/s", total * 125.0)
+                } else {
+                    format!("{total:.1} Mbps")
+                }
+            }
+            _ => "N/A".to_string(),
+        };
+
+        let scroll_once = std::mem::take(&mut self.scroll_to_perf_subtab);
+        let content_h = (ui.available_height() - 4.0).max(240.0);
+        let avail_w = ui.available_width().max(420.0);
+        let rail_w = 215.0_f32.min((avail_w * 0.34).max(175.0));
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(avail_w, content_h),
+            egui::Layout::left_to_right(egui::Align::TOP),
+            |ui| {
+                // Left master rail
+                ui.allocate_ui_with_layout(
+                    Vec2::new(rail_w, content_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        let sp = &self.snapshot.hardware_telemetry.soc_power;
+                        let th = &self.snapshot.hardware_telemetry.thermals;
+                        egui::ScrollArea::vertical()
+                            .id_salt("perf_master_rail_scroll")
+                            .max_height(content_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(rail_w);
+                                for tab in PerfSubTab::ALL {
+                                    let selected = self.perf_subtab == tab;
+                                    let (headline, tab_col, spark, scale_100) = match tab {
+                                        PerfSubTab::Cpu => (
+                                            self.snapshot.system.cpu_percent.format_with_unit(1, "%"),
+                                            accent,
+                                            &self.perf_cpu_sparkline,
+                                            true,
+                                        ),
+                                        PerfSubTab::Memory => (
+                                            format!(
+                                                "{} ({})",
+                                                format_metric_bytes(&self.snapshot.system.mem_used_bytes),
+                                                self.snapshot
+                                                    .system
+                                                    .mem_used_percent
+                                                    .format_with_unit(0, "%")
+                                            ),
+                                            hig_blue(ui),
+                                            &self.perf_mem_sparkline,
+                                            true,
+                                        ),
+                                        PerfSubTab::Disks => (
+                                            disk_total_str.clone(),
+                                            hig_amber(ui),
+                                            &self.perf_disk_sparkline,
+                                            false,
+                                        ),
+                                        PerfSubTab::Network => (
+                                            net_total_str.clone(),
+                                            hig_green(ui),
+                                            &self.perf_net_sparkline,
+                                            false,
+                                        ),
+                                        PerfSubTab::Gpu => (
+                                            self.snapshot
+                                                .system
+                                                .gpu_utilization_percent
+                                                .format_with_unit(1, "%"),
+                                            hig_purple(ui),
+                                            &self.perf_gpu_sparkline,
+                                            true,
+                                        ),
+                                        PerfSubTab::Npu => {
+                                            let (npu_txt, npu_scale) = match sp.ane_active_residency_percent.reading {
+                                                MetricReading::Measured { .. } => (
+                                                    sp.ane_active_residency_percent.format_with_unit(1, "%"),
+                                                    true,
+                                                ),
+                                                _ => match sp.ane_watts.reading {
+                                                    MetricReading::Measured { .. } => {
+                                                        (sp.ane_watts.format_with_unit(2, "W"), false)
+                                                    }
+                                                    _ => ("Unavailable".to_string(), true),
+                                                },
+                                            };
+                                            (npu_txt, hig_blue(ui), &self.perf_npu_sparkline, npu_scale)
+                                        }
+                                        PerfSubTab::Energy => (
+                                            sp.package_watts.format_with_unit(1, "W"),
+                                            hig_amber(ui),
+                                            &self.perf_energy_sparkline,
+                                            false,
+                                        ),
+                                        PerfSubTab::Thermals => {
+                                            let t_col = match measured_opt(&th.max_die_celsius) {
+                                                Some(t) if t > 85.0 => hig_red(ui),
+                                                Some(t) if t >= 65.0 => hig_amber(ui),
+                                                _ => hig_green(ui),
+                                            };
+                                            (
+                                                th.max_die_celsius.format_with_unit(1, "°C"),
+                                                t_col,
+                                                &self.perf_thermal_sparkline,
+                                                false,
+                                            )
+                                        }
+                                    };
+
+                                    let fill = if selected {
+                                        Color32::from_rgba_unmultiplied(
+                                            tab_col.r(),
+                                            tab_col.g(),
+                                            tab_col.b(),
+                                            if ui.visuals().dark_mode { 38 } else { 26 },
+                                        )
+                                    } else {
+                                        ui.visuals().extreme_bg_color
+                                    };
+                                    let stroke = if selected {
+                                        Stroke::new(
+                                            1.25,
+                                            Color32::from_rgba_unmultiplied(
+                                                tab_col.r(),
+                                                tab_col.g(),
+                                                tab_col.b(),
+                                                160,
+                                            ),
+                                        )
+                                    } else {
+                                        ui.visuals().widgets.noninteractive.bg_stroke
+                                    };
+                                    let frame_resp = egui::Frame::new()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width((rail_w - 22.0).max(140.0));
+                                            ui.horizontal(|ui| {
+                                                let (dot_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(6.0, 14.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                if selected {
+                                                    ui.painter().rect_filled(
+                                                        dot_rect,
+                                                        CornerRadius::same(3),
+                                                        tab_col,
+                                                    );
+                                                } else {
+                                                    ui.painter().circle_filled(
+                                                        dot_rect.center(),
+                                                        3.0,
+                                                        tab_col,
+                                                    );
+                                                }
+                                                ui.label(
+                                                    RichText::new(tab.label_for(plat))
+                                                        .font(FontId::proportional(TEXT_BODY))
+                                                        .strong()
+                                                        .color(if selected {
+                                                            ui.visuals().strong_text_color()
+                                                        } else {
+                                                            ui.visuals().text_color()
+                                                        }),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(&headline)
+                                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                                .strong()
+                                                                .color(tab_col),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            draw_mini_sparkline_f32(
+                                                ui,
+                                                spark,
+                                                Vec2::new(ui.available_width().max(110.0), 18.0),
+                                                scale_100,
+                                                tab_col,
+                                            );
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if frame_resp.clicked() {
+                                        self.perf_subtab = tab;
+                                        self.scroll_to_perf_subtab = true;
+                                    }
+                                    ui.add_space(SPACE_XS);
+                                }
+                            });
+                    },
+                );
+
+                ui.add_space(SPACE_SM);
+
+                // Right detail canvas
+                let detail_w = ui.available_width().max(260.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(detail_w, content_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        let mut detail_scroll = egui::ScrollArea::vertical()
+                            .id_salt("perf_detail_canvas_scroll")
+                            .max_height(content_h)
+                            .auto_shrink([false, false]);
+                        if scroll_once {
+                            detail_scroll = detail_scroll.vertical_scroll_offset(0.0);
+                        }
+                        detail_scroll.show(ui, |ui| {
+                            ui.set_min_width(detail_w - 6.0);
+                            self.draw_performance_detail_pane(
+                                ui,
+                                self.perf_subtab,
+                                scroll_once,
+                                accent,
+                                disk_read_mbs,
+                                disk_write_mbs,
+                                net_down_mbps,
+                                net_up_mbps,
+                            );
+                        });
+                    },
+                );
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_performance_detail_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        subtab: PerfSubTab,
+        scroll_once: bool,
+        accent: Color32,
+        disk_read_mbs: Option<f64>,
+        disk_write_mbs: Option<f64>,
+        net_down_mbps: Option<f64>,
+        net_up_mbps: Option<f64>,
+    ) {
+        let plat = HostPlatform::current();
         let sp = &self.snapshot.hardware_telemetry.soc_power;
         let th = &self.snapshot.hardware_telemetry.thermals;
-        let latest_user = self
-            .perf_cpu_user_history
-            .samples
-            .last()
-            .and_then(|s| s.value);
-        let latest_sys = self
-            .perf_cpu_sys_history
-            .samples
-            .last()
-            .and_then(|s| s.value);
+        let hw = *self
+            .platform_cache
+            .hardware
+            .get_or_insert_with(collect_system_hardware);
 
-        egui::ScrollArea::vertical()
-            .id_salt("performance_studio_scroll")
-            .max_height((ui.available_height() - 4.0).max(200.0))
-            .show(ui, |ui| {
-                // Card 1: Processor Load Card
-                hig_card(ui, |ui| {
+        match subtab {
+            PerfSubTab::Cpu => {
+                let latest_user = self
+                    .perf_cpu_user_history
+                    .samples
+                    .back()
+                    .and_then(|s| s.value);
+                let latest_sys = self
+                    .perf_cpu_sys_history
+                    .samples
+                    .back()
+                    .and_then(|s| s.value);
+                let prov_badge = provenance_badge_label(
+                    &self.snapshot,
+                    self.snapshot.system.cpu_percent.provenance.source,
+                    "Mach + IOReport",
+                );
+
+                let header_card = hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    hig_card_header(
+                    hig_card_header_with_pill(
                         ui,
-                        "Processor Load (Total, User & System)",
+                        "Processor Telemetry (CPU)",
                         "Real-time CPU utilization across all logical cores with 4-band non-linear history.",
+                        prov_badge,
                         accent,
                     );
                     ui.horizontal_wrapped(|ui| {
                         hig_status_pill(
                             ui,
                             &format!(
-                                "Current: {}",
+                                "Total: {}",
                                 self.snapshot.system.cpu_percent.format_with_unit(1, "%")
                             ),
                             accent,
@@ -7374,30 +9013,22 @@ impl GuiApp {
                         );
                         hig_status_pill(
                             ui,
-                            &format!("Active Processes: {}", self.snapshot.processes.len()),
+                            &format!("Processes: {}", self.snapshot.processes.len()),
                             hig_green(ui),
                         );
                     });
                     ui.add_space(SPACE_SM);
                     let cpu_series = [
                         ("Total CPU", accent, &self.app.cpu_history),
-                        (
-                            "User",
-                            Color32::from_rgb(10, 132, 255),
-                            &self.perf_cpu_user_history,
-                        ),
-                        (
-                            "System",
-                            Color32::from_rgb(255, 69, 58),
-                            &self.perf_cpu_sys_history,
-                        ),
+                        ("User", Color32::from_rgb(10, 132, 255), &self.perf_cpu_user_history),
+                        ("System", Color32::from_rgb(255, 69, 58), &self.perf_cpu_sys_history),
                     ];
                     draw_multi_series_history_canvas(
                         ui,
                         "",
                         &cpu_series,
                         accent,
-                        155.0,
+                        160.0,
                         true,
                         48,
                         true,
@@ -7410,38 +9041,106 @@ impl GuiApp {
                         "%",
                     );
                 });
+                if scroll_once {
+                    header_card.response.scroll_to_me(Some(egui::Align::TOP));
+                }
 
                 ui.add_space(SPACE_MD);
 
-                // Card 2: Efficiency & Performance Core Cards
+                // Apple M6 3-tier / cluster core topology summary
                 hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    hig_card_header(
+                    let levels = if !self.snapshot.system.perf_levels.is_empty() {
+                        self.snapshot.system.perf_levels.as_slice()
+                    } else {
+                        hw.perf_levels.as_slice()
+                    };
+                    let topo_summary = if !levels.is_empty() {
+                        format_perf_levels(levels)
+                    } else {
+                        format!(
+                            "{}P + {}E",
+                            self.snapshot.system.performance_core_count,
+                            self.snapshot.system.efficiency_core_count
+                        )
+                    };
+                    hig_card_header_with_pill(
                         ui,
-                        "Efficiency & Performance Core Activity",
-                        "Per-core utilization, cluster classification, and recent load history.",
-                        accent,
+                        "Core Topology & Cluster Activity",
+                        &format!("{} ({topo_summary})", hw.chip_model),
+                        if levels.len() >= 3 {
+                            "3-Tier Topology"
+                        } else {
+                            "Cluster Topology"
+                        },
+                        hig_blue(ui),
                     );
+                    ui.horizontal_wrapped(|ui| {
+                        if !levels.is_empty() {
+                            for (i, lvl) in levels.iter().enumerate() {
+                                let col = match i {
+                                    0 => hig_purple(ui),
+                                    1 => hig_blue(ui),
+                                    _ => hig_green(ui),
+                                };
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "{} {} ({} logical)",
+                                        lvl.physical_cores, lvl.name, lvl.logical_cores
+                                    ),
+                                    col,
+                                );
+                            }
+                        } else {
+                            hig_status_pill(
+                                ui,
+                                &format!("{} Performance", self.snapshot.system.performance_core_count),
+                                hig_blue(ui),
+                            );
+                            hig_status_pill(
+                                ui,
+                                &format!("{} Efficiency", self.snapshot.system.efficiency_core_count),
+                                hig_green(ui),
+                            );
+                        }
+                        if plat.is_macos() {
+                            hig_status_pill(
+                                ui,
+                                &format!(
+                                    "P-Cluster: {} ({})",
+                                    sp.p_cluster_mhz.format_with_unit(0, "MHz"),
+                                    sp.p_cluster_active_residency_percent.format_with_unit(1, "%")
+                                ),
+                                hig_blue(ui),
+                            );
+                            hig_status_pill(
+                                ui,
+                                &format!(
+                                    "E-Cluster: {} ({})",
+                                    sp.e_cluster_mhz.format_with_unit(0, "MHz"),
+                                    sp.e_cluster_active_residency_percent.format_with_unit(1, "%")
+                                ),
+                                hig_green(ui),
+                            );
+                        }
+                    });
+                    ui.add_space(SPACE_SM);
+
                     if self.snapshot.system.cores.is_empty() {
                         ui.label("Per-core processor telemetry is pending warm-up.");
                     } else {
                         let avail_w = ui.available_width();
-                        let core_cols = ((avail_w + 10.0) / 184.0).floor().clamp(2.0, 5.0) as usize;
+                        let core_cols = ((avail_w + 10.0) / 172.0).floor().clamp(2.0, 5.0) as usize;
                         egui::Grid::new("per_core_grid")
                             .num_columns(core_cols)
                             .spacing([10.0, 10.0])
                             .show(ui, |ui| {
                                 for (idx, core) in self.snapshot.system.cores.iter().enumerate() {
                                     let (cluster_tag, cluster_col) = match core.class {
-                                        LogicalProcessorClass::Efficiency => {
-                                            ("Efficiency", hig_green(ui))
-                                        }
-                                        LogicalProcessorClass::Performance => {
-                                            ("Performance", hig_blue(ui))
-                                        }
-                                        LogicalProcessorClass::Unknown => {
-                                            ("Core", hig_gray(ui))
-                                        }
+                                        LogicalProcessorClass::Efficiency => ("Efficiency", hig_green(ui)),
+                                        LogicalProcessorClass::Performance => ("Performance", hig_blue(ui)),
+                                        LogicalProcessorClass::Unknown => ("Core", hig_gray(ui)),
                                     };
                                     let pct_opt = measured_opt(&core.total_percent);
                                     let pct_frac =
@@ -7462,8 +9161,8 @@ impl GuiApp {
                                         .inner_margin(egui::Margin::same(SPACE_MD as i8))
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
-                                                ui.set_min_width(142.0);
-                                                ui.set_max_width(168.0);
+                                                ui.set_min_width(134.0);
+                                                ui.set_max_width(160.0);
                                                 ui.label(
                                                     RichText::new(format!(
                                                         "Core {} · {cluster_tag}",
@@ -7488,21 +9187,12 @@ impl GuiApp {
                                                     hig_status_pill(ui, badge, cluster_col);
                                                 });
                                                 ui.add_space(SPACE_XS);
-                                                draw_hig_progress_bar(
-                                                    ui, 130.0, 6.0, pct_frac, val_col,
-                                                );
-                                                if let Some(spark) = self
-                                                    .perf_core_sparklines
-                                                    .get(core.core_index as usize)
+                                                draw_hig_progress_bar(ui, 126.0, 6.0, pct_frac, val_col);
+                                                if let Some(spark) =
+                                                    self.perf_core_sparklines.get(core.core_index as usize)
                                                 {
                                                     ui.add_space(SPACE_XS);
-                                                    draw_inline_sparkline(
-                                                        ui,
-                                                        spark,
-                                                        true,
-                                                        "",
-                                                        cluster_col,
-                                                    );
+                                                    draw_inline_sparkline(ui, spark, true, "", cluster_col);
                                                 }
                                             });
                                         });
@@ -7513,37 +9203,52 @@ impl GuiApp {
                             });
                     }
                 });
+            }
 
-                ui.add_space(SPACE_MD);
+            PerfSubTab::Memory => {
+                let mem_pct = measured_opt(&self.snapshot.system.mem_used_percent);
+                let (pres_lbl, pres_col) = match mem_pct {
+                    Some(m) if m > 88.0 => ("High", hig_red(ui)),
+                    Some(m) if m >= 75.0 => ("Moderate", hig_amber(ui)),
+                    _ => ("Normal", hig_green(ui)),
+                };
+                let prov_badge = provenance_badge_label(
+                    &self.snapshot,
+                    self.snapshot.system.mem_used_percent.provenance.source,
+                    "Mach vm_statistics64",
+                );
+                let total_b = measured_zero(&self.snapshot.system.mem_total_bytes).max(1.0);
+                let active_b = measured_zero(&self.snapshot.system.mem_active_bytes);
+                let wired_b = measured_zero(&self.snapshot.system.mem_wired_bytes);
+                let comp_b = measured_zero(&self.snapshot.system.mem_compressed_bytes);
+                let cached_b = measured_zero(&self.snapshot.system.mem_cached_files_bytes);
+                let free_b = measured_zero(&self.snapshot.system.mem_free_bytes);
+                let cached_free_b = cached_b + free_b;
 
-                // Card 3: Memory & Swap Pressure Card
-                hig_card(ui, |ui| {
+                let header_card = hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    hig_card_header(
+                    hig_card_header_with_pill(
                         ui,
-                        if HostPlatform::current().is_macos() {
+                        if plat.is_macos() {
                             "Unified Memory & Swap Pressure"
                         } else {
                             "Physical Memory & Swap Pressure"
                         },
                         "Physical RAM allocation across apps, kernel wired memory, compression, and disk swap.",
-                        accent,
+                        prov_badge,
+                        hig_blue(ui),
                     );
-                    let mem_pct = measured_opt(&self.snapshot.system.mem_used_percent);
-                    let (pres_lbl, pres_col) = match mem_pct {
-                        Some(m) if m > 88.0 => ("High", hig_red(ui)),
-                        Some(m) if m >= 75.0 => ("Moderate", hig_amber(ui)),
-                        _ => ("Normal", hig_green(ui)),
-                    };
-                    let total_b = measured_zero(&self.snapshot.system.mem_total_bytes).max(1.0);
-                    let active_b = measured_zero(&self.snapshot.system.mem_active_bytes);
-                    let wired_b = measured_zero(&self.snapshot.system.mem_wired_bytes);
-                    let comp_b = measured_zero(&self.snapshot.system.mem_compressed_bytes);
-                    let cached_free_b = measured_zero(&self.snapshot.system.mem_cached_files_bytes)
-                        + measured_zero(&self.snapshot.system.mem_free_bytes);
-
                     ui.horizontal_wrapped(|ui| {
-                        hig_status_pill(ui, &format!("Memory Pressure: {pres_lbl}"), pres_col);
+                        hig_status_pill(ui, &format!("Pressure: {pres_lbl}"), pres_col);
+                        hig_status_pill(
+                            ui,
+                            &format!(
+                                "Used: {} ({})",
+                                format_metric_bytes(&self.snapshot.system.mem_used_bytes),
+                                self.snapshot.system.mem_used_percent.format_with_unit(1, "%")
+                            ),
+                            hig_blue(ui),
+                        );
                         hig_status_pill(
                             ui,
                             &format!("Total RAM: {}", format_bytes(total_b as u64)),
@@ -7551,32 +9256,12 @@ impl GuiApp {
                         );
                         hig_status_pill(
                             ui,
-                            &format!("App Memory: {}", format_bytes(active_b as u64)),
-                            hig_blue(ui),
-                        );
-                        hig_status_pill(
-                            ui,
-                            &format!("Wired: {}", format_bytes(wired_b as u64)),
-                            hig_amber(ui),
-                        );
-                        hig_status_pill(
-                            ui,
-                            &format!("Compressed: {}", format_bytes(comp_b as u64)),
-                            hig_purple(ui),
-                        );
-                        hig_status_pill(
-                            ui,
-                            &format!("Cached / Free: {}", format_bytes(cached_free_b as u64)),
-                            hig_green(ui),
-                        );
-                        hig_status_pill(
-                            ui,
                             &format!(
-                                "Swap Used: {} / {}",
+                                "Swap: {} / {}",
                                 format_metric_bytes(&self.snapshot.system.swap_used_bytes),
                                 format_metric_bytes(&self.snapshot.system.swap_total_bytes)
                             ),
-                            hig_gray(ui),
+                            hig_amber(ui),
                         );
                     });
                     ui.add_space(SPACE_SM);
@@ -7594,7 +9279,7 @@ impl GuiApp {
                         "",
                         &mem_series,
                         accent,
-                        120.0,
+                        155.0,
                         true,
                         48,
                         true,
@@ -7607,154 +9292,841 @@ impl GuiApp {
                         "%",
                     );
                 });
+                if scroll_once {
+                    header_card.response.scroll_to_me(Some(egui::Align::TOP));
+                }
 
                 ui.add_space(SPACE_MD);
 
-                // Card 4: 2-Column Side-by-Side Graphics/Power & Disk/Network Throughput
-                ui.columns(2, |cols| {
-                    hig_card(&mut cols[0], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let gfx_sub = if HostPlatform::current().is_macos() {
-                            "Live Apple GPU utilization, SoC package power draw, Neural Engine, and die thermals."
-                                .to_string()
-                        } else {
-                            format!(
-                                "Live {} utilization, board power draw, and hardware thermal state.",
-                                self.snapshot.system.gpu_model
-                            )
-                        };
-                        hig_card_header(
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header(
+                        ui,
+                        "Memory Allocation Breakdown",
+                        "Live page-pool accounting and swap usage.",
+                        accent,
+                    );
+                    let rows = [
+                        ("Active / App Memory", format_bytes(active_b as u64), active_b / total_b, hig_blue(ui)),
+                        ("Wired (Kernel / Unpageable)", format_bytes(wired_b as u64), wired_b / total_b, hig_amber(ui)),
+                        ("Compressed", format_bytes(comp_b as u64), comp_b / total_b, hig_purple(ui)),
+                        ("Cached Files", format_bytes(cached_b as u64), cached_b / total_b, hig_green(ui)),
+                        ("Free Pages", format_bytes(free_b as u64), free_b / total_b, hig_gray(ui)),
+                    ];
+                    egui::Grid::new("perf_mem_breakdown_grid")
+                        .num_columns(4)
+                        .striped(true)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Pool").strong());
+                            ui.label(RichText::new("Size").strong());
+                            ui.label(RichText::new("Share").strong());
+                            ui.label(RichText::new("Bar").strong());
+                            ui.end_row();
+                            for (name, val, frac, col) in rows {
+                                ui.label(name);
+                                ui.label(RichText::new(val).strong());
+                                ui.label(format!("{:.1}%", (frac * 100.0).clamp(0.0, 100.0)));
+                                draw_hig_progress_bar(ui, 130.0, 7.0, frac.clamp(0.0, 1.0) as f32, col);
+                                ui.end_row();
+                            }
+                            ui.label("Swap Used / Total");
+                            ui.label(format!(
+                                "{} / {}",
+                                format_metric_bytes(&self.snapshot.system.swap_used_bytes),
+                                format_metric_bytes(&self.snapshot.system.swap_total_bytes)
+                            ));
+                            ui.label(self.snapshot.system.swap_used_percent.format_with_unit(1, "%"));
+                            ui.label(format!(
+                                "Pressure: {}",
+                                self.snapshot.system.system_pressure_percent.format_with_unit(1, "%")
+                            ));
+                            ui.end_row();
+                        });
+                });
+            }
+
+            PerfSubTab::Disks => {
+                let prov_badge = self.snapshot.disks.first().map_or("IOKit BlockStorage", |d| {
+                    provenance_badge_label(
+                        &self.snapshot,
+                        d.read_bytes_per_sec.provenance.source,
+                        "IOKit BlockStorage",
+                    )
+                });
+                let header_card = hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header_with_pill(
+                        ui,
+                        "Storage & Disk I/O",
+                        "Aggregate block storage read/write throughput, per-device IOPS, and volume capacity.",
+                        prov_badge,
+                        hig_amber(ui),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        hig_status_pill(
                             ui,
-                            "Graphics & Package Power",
-                            &gfx_sub,
-                            accent,
+                            &format!("Read: {:.1} MB/s", disk_read_mbs.unwrap_or(0.0)),
+                            hig_blue(ui),
                         );
+                        hig_status_pill(
+                            ui,
+                            &format!("Write: {:.1} MB/s", disk_write_mbs.unwrap_or(0.0)),
+                            hig_amber(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("Devices: {}", self.snapshot.disks.len()),
+                            hig_gray(ui),
+                        );
+                    });
+                    ui.add_space(SPACE_SM);
+                    let disk_series = [
+                        ("Disk Read", hig_blue(ui), &self.perf_disk_read_history),
+                        ("Disk Write", hig_amber(ui), &self.perf_disk_write_history),
+                    ];
+                    draw_multi_series_history_canvas(
+                        ui,
+                        "Disk Throughput (MB/s)",
+                        &disk_series,
+                        accent,
+                        155.0,
+                        true,
+                        44,
+                        true,
+                        self.app.theme.smooth_graph_curves,
+                        self.app.theme.visual_bloom,
+                        self.app.theme.visual_bloom_level,
+                        true,
+                        0.0,
+                        100.0,
+                        " MB/s",
+                    );
+                });
+                if scroll_once {
+                    header_card.response.scroll_to_me(Some(egui::Align::TOP));
+                }
+
+                ui.add_space(SPACE_MD);
+
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header(
+                        ui,
+                        "Block Devices & Volumes",
+                        "Live per-device throughput counters and SMART/mount metadata.",
+                        accent,
+                    );
+                    if self.snapshot.disks.is_empty() && self.storage_inspector.is_empty() {
+                        ui.label("No active storage device telemetry in snapshot.");
+                    } else if !self.snapshot.disks.is_empty() {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("perf_disks_table_scroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("perf_disks_table")
+                                    .num_columns(6)
+                                    .striped(true)
+                                    .spacing([14.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Device").strong());
+                                        ui.label(RichText::new("Read / s").strong());
+                                        ui.label(RichText::new("Write / s").strong());
+                                        ui.label(RichText::new("Total Read / Write").strong());
+                                        ui.label(RichText::new("Total Ops (R/W)").strong());
+                                        ui.label(RichText::new("Root Used").strong());
+                                        ui.end_row();
+                                        for d in &self.snapshot.disks {
+                                            ui.label(RichText::new(d.bsd_name.as_str()).strong());
+                                            ui.label(format!("{}/s", format_metric_bytes(&d.read_bytes_per_sec)));
+                                            ui.label(format!("{}/s", format_metric_bytes(&d.write_bytes_per_sec)));
+                                            ui.label(format!(
+                                                "{} / {}",
+                                                format_metric_bytes(&d.read_bytes_total),
+                                                format_metric_bytes(&d.write_bytes_total)
+                                            ));
+                                            ui.label(format!(
+                                                "{} / {}",
+                                                d.read_ops_total.format_with_unit(0, ""),
+                                                d.write_ops_total.format_with_unit(0, "")
+                                            ));
+                                            ui.label(d.root_used_percent.format_with_unit(1, "%"));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                    if !self.storage_inspector.is_empty() {
+                        ui.add_space(SPACE_SM);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("perf_storage_insp_scroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("perf_storage_insp_grid")
+                                    .num_columns(5)
+                                    .striped(true)
+                                    .spacing([14.0, 5.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Model").strong());
+                                        ui.label(RichText::new("Protocol").strong());
+                                        ui.label(RichText::new("SMART").strong());
+                                        ui.label(RichText::new("Mount").strong());
+                                        ui.label(RichText::new("Free / Total").strong());
+                                        ui.end_row();
+                                        for dev in &self.storage_inspector {
+                                            ui.label(format!("{} [{}]", dev.model_name, dev.bsd_name));
+                                            ui.label(dev.protocol.as_str());
+                                            let smart_col = if dev.smart_status.eq_ignore_ascii_case("verified")
+                                                || dev.smart_status.eq_ignore_ascii_case("ok")
+                                            {
+                                                hig_green(ui)
+                                            } else {
+                                                hig_gray(ui)
+                                            };
+                                            hig_status_pill(ui, dev.smart_status.as_str(), smart_col);
+                                            ui.label(dev.mount_point.as_deref().unwrap_or("-"));
+                                            ui.label(format!(
+                                                "{} / {}",
+                                                format_bytes(dev.available_bytes),
+                                                format_bytes(dev.total_bytes)
+                                            ));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    } else if !self.platform_cache.volumes.is_empty() {
+                        ui.add_space(SPACE_SM);
+                        for v in self.platform_cache.volumes.iter().take(6) {
+                            ui.label(format!(
+                                "Mount {} ({}): {} free / {}",
+                                v.mount_point,
+                                v.filesystem,
+                                format_metric_bytes(&v.available_bytes),
+                                format_metric_bytes(&v.total_bytes)
+                            ));
+                        }
+                    }
+                });
+            }
+
+            PerfSubTab::Network => {
+                let prov_badge = self.snapshot.networks.first().map_or("sysctl / if_data", |n| {
+                    provenance_badge_label(
+                        &self.snapshot,
+                        n.rx_bytes_per_sec.provenance.source,
+                        "sysctl / if_data",
+                    )
+                });
+                let primary_ip = self
+                    .platform_cache
+                    .primary_ip
+                    .as_deref()
+                    .unwrap_or("Unavailable");
+                let header_card = hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header_with_pill(
+                        ui,
+                        "Network Interfaces & Bandwidth",
+                        "Live receive/transmit throughput and cumulative packet counters per interface.",
+                        prov_badge,
+                        hig_green(ui),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        hig_status_pill(
+                            ui,
+                            &format!("Download: {:.2} Mbps", net_down_mbps.unwrap_or(0.0)),
+                            hig_green(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("Upload: {:.2} Mbps", net_up_mbps.unwrap_or(0.0)),
+                            hig_purple(ui),
+                        );
+                        hig_status_pill(ui, &format!("Primary IP: {primary_ip}"), hig_blue(ui));
+                        hig_status_pill(
+                            ui,
+                            &format!("Interfaces: {}", self.snapshot.networks.len()),
+                            hig_gray(ui),
+                        );
+                    });
+                    ui.add_space(SPACE_SM);
+                    let net_series = [
+                        ("Net Down", hig_green(ui), &self.perf_net_down_history),
+                        ("Net Up", hig_purple(ui), &self.perf_net_up_history),
+                    ];
+                    draw_multi_series_history_canvas(
+                        ui,
+                        "Network Throughput (Mbps)",
+                        &net_series,
+                        accent,
+                        155.0,
+                        true,
+                        44,
+                        true,
+                        self.app.theme.smooth_graph_curves,
+                        self.app.theme.visual_bloom,
+                        self.app.theme.visual_bloom_level,
+                        true,
+                        0.0,
+                        100.0,
+                        " Mbps",
+                    );
+                });
+                if scroll_once {
+                    header_card.response.scroll_to_me(Some(egui::Align::TOP));
+                }
+
+                ui.add_space(SPACE_MD);
+
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header(
+                        ui,
+                        "Per-Interface Breakdown",
+                        "Live transfer rates and cumulative byte totals.",
+                        accent,
+                    );
+                    if self.snapshot.networks.is_empty() {
+                        ui.label("No active network interface telemetry in snapshot.");
+                    } else {
+                        let first_active_iface = self
+                            .snapshot
+                            .networks
+                            .iter()
+                            .find(|n| {
+                                !n.interface.starts_with("lo")
+                                    && (measured_zero(&n.rx_bytes_total) > 0.0
+                                        || measured_zero(&n.tx_bytes_total) > 0.0)
+                            })
+                            .map(|n| n.interface.as_str());
+                        egui::ScrollArea::horizontal()
+                            .id_salt("perf_net_table_scroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("perf_net_table")
+                                    .num_columns(6)
+                                    .striped(true)
+                                    .spacing([14.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Interface").strong());
+                                        ui.label(RichText::new("Address").strong());
+                                        ui.label(RichText::new("RX / sec").strong());
+                                        ui.label(RichText::new("TX / sec").strong());
+                                        ui.label(RichText::new("Total RX").strong());
+                                        ui.label(RichText::new("Total TX").strong());
+                                        ui.end_row();
+                                        for net in &self.snapshot.networks {
+                                            let ip_display = if net.interface.starts_with("lo") {
+                                                "127.0.0.1"
+                                            } else if first_active_iface == Some(net.interface.as_str()) {
+                                                self.platform_cache
+                                                    .primary_ip
+                                                    .as_deref()
+                                                    .unwrap_or("-")
+                                            } else {
+                                                "-"
+                                            };
+                                            ui.label(RichText::new(net.interface.as_str()).strong());
+                                            ui.label(ip_display);
+                                            ui.label(format!("{}/s", format_metric_bytes(&net.rx_bytes_per_sec)));
+                                            ui.label(format!("{}/s", format_metric_bytes(&net.tx_bytes_per_sec)));
+                                            ui.label(format_metric_bytes(&net.rx_bytes_total));
+                                            ui.label(format_metric_bytes(&net.tx_bytes_total));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                });
+            }
+
+            PerfSubTab::Gpu => {
+                let prov_badge = provenance_badge_label(
+                    &self.snapshot,
+                    self.snapshot.system.gpu_utilization_percent.provenance.source,
+                    "IOReport GPU",
+                );
+                let gpu_cores_str = hw.gpu_cores.map_or_else(
+                    || self.snapshot.system.gpu_core_count.format_with_unit(0, " cores"),
+                    |c| format!("{c} cores"),
+                );
+                let header_card = hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header_with_pill(
+                        ui,
+                        "Graphics Processor (GPU)",
+                        &format!("{} ({gpu_cores_str})", self.snapshot.system.gpu_model),
+                        prov_badge,
+                        hig_purple(ui),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        hig_status_pill(
+                            ui,
+                            &format!(
+                                "Utilization: {}",
+                                self.snapshot
+                                    .system
+                                    .gpu_utilization_percent
+                                    .format_with_unit(1, "%")
+                            ),
+                            hig_purple(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("Clock: {}", sp.gpu_clock_mhz.format_with_unit(0, "MHz")),
+                            hig_green(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("GPU Power: {}", sp.gpu_watts.format_with_unit(2, "W")),
+                            hig_amber(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!(
+                                "In-Use VRAM: {}",
+                                format_metric_bytes(&self.snapshot.system.gpu_in_use_memory_bytes)
+                            ),
+                            hig_blue(ui),
+                        );
+                    });
+                    ui.add_space(SPACE_SM);
+                    let gpu_series = [
+                        ("GPU Active %", hig_purple(ui), "%", &self.perf_gpu_history),
+                        ("GPU Power", hig_amber(ui), " W", &self.perf_gpu_watts_history),
+                    ];
+                    draw_multi_series_history_canvas_with_units(
+                        ui,
+                        "",
+                        &gpu_series,
+                        accent,
+                        160.0,
+                        true,
+                        48,
+                        true,
+                        self.app.theme.smooth_graph_curves,
+                        self.app.theme.visual_bloom,
+                        self.app.theme.visual_bloom_level,
+                        true,
+                        0.0,
+                        100.0,
+                        "%",
+                    );
+                });
+                if scroll_once {
+                    header_card.response.scroll_to_me(Some(egui::Align::TOP));
+                }
+
+                ui.add_space(SPACE_MD);
+
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header(
+                        ui,
+                        "GPU Hardware & Telemetry Provenance",
+                        "Accelerator memory residency, clock, and media engine block activity.",
+                        accent,
+                    );
+                    egui::Grid::new("perf_gpu_details_grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .spacing([18.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Adapter Model");
+                            ui.label(RichText::new(self.snapshot.system.gpu_model.as_str()).strong());
+                            ui.end_row();
+                            ui.label("Shader / Execution Cores");
+                            ui.label(&gpu_cores_str);
+                            ui.end_row();
+                            ui.label("Memory In-Use / Allocated");
+                            ui.label(format!(
+                                "{} / {}",
+                                format_metric_bytes(&self.snapshot.system.gpu_in_use_memory_bytes),
+                                format_metric_bytes(&self.snapshot.system.gpu_alloc_memory_bytes)
+                            ));
+                            ui.end_row();
+                            ui.label("Telemetry Source");
+                            ui.label(self.snapshot.source_name(
+                                self.snapshot.system.gpu_utilization_percent.provenance.source,
+                            ));
+                            ui.end_row();
+                        });
+                    if !sp.media_blocks.is_empty() {
+                        ui.add_space(SPACE_SM);
+                        ui.label(RichText::new("Media Engine Blocks").strong());
                         ui.horizontal_wrapped(|ui| {
-                            hig_status_pill(
-                                ui,
-                                &format!("GPU Clock: {}", sp.gpu_clock_mhz.format_with_unit(0, "MHz")),
-                                hig_green(ui),
-                            );
-                            if HostPlatform::current().is_macos() {
+                            for block in &sp.media_blocks {
                                 hig_status_pill(
                                     ui,
                                     &format!(
-                                        "ANE Residency: {}",
-                                        sp.ane_active_residency_percent.format_with_unit(1, "%")
-                                    ),
-                                    hig_blue(ui),
-                                );
-                            } else {
-                                hig_status_pill(
-                                    ui,
-                                    &format!(
-                                        "GPU Power: {}",
-                                        sp.gpu_watts.format_with_unit(1, "W")
+                                        "{}: {}",
+                                        block.label,
+                                        block.active_residency_percent.format_with_unit(1, "%")
                                     ),
                                     hig_blue(ui),
                                 );
                             }
-                            let die_col = match measured_opt(&th.max_die_celsius) {
-                                Some(t) if t > 85.0 => hig_red(ui),
-                                Some(t) if t >= 65.0 => hig_amber(ui),
-                                Some(_) => hig_green(ui),
-                                None => hig_gray(ui),
-                            };
+                        });
+                    }
+                });
+            }
+
+            PerfSubTab::Npu => {
+                let prov_badge = provenance_badge_label(
+                    &self.snapshot,
+                    sp.ane_active_residency_percent.provenance.source,
+                    "IOReport ANE",
+                );
+                let residency_opt = measured_opt(&sp.ane_active_residency_percent);
+                let watts_opt = measured_opt(&sp.ane_watts);
+                let header_card = hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header_with_pill(
+                        ui,
+                        if plat.is_macos() {
+                            "Apple Neural Engine (ANE)"
+                        } else {
+                            "Neural Processing Unit (NPU)"
+                        },
+                        "Dedicated matrix accelerator residency and power draw for on-device ML workloads.",
+                        prov_badge,
+                        hig_blue(ui),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        hig_status_pill(
+                            ui,
+                            &format!(
+                                "Residency: {}",
+                                sp.ane_active_residency_percent.format_with_unit(1, "%")
+                            ),
+                            hig_blue(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("ANE Power: {}", sp.ane_watts.format_with_unit(2, "W")),
+                            hig_amber(ui),
+                        );
+                        let state_lbl = match (residency_opt, watts_opt) {
+                            (Some(r), _) if r > 0.5 => ("Active", hig_green(ui)),
+                            (_, Some(w)) if w > 0.05 => ("Active", hig_green(ui)),
+                            (Some(_), _) | (_, Some(_)) => ("Idle", hig_gray(ui)),
+                            (None, None) => ("Unavailable", hig_amber(ui)),
+                        };
+                        hig_status_pill(ui, state_lbl.0, state_lbl.1);
+                    });
+                    ui.add_space(SPACE_SM);
+                    let npu_series = [
+                        ("ANE Residency %", hig_blue(ui), "%", &self.perf_npu_history),
+                        ("ANE Power", hig_amber(ui), " W", &self.perf_ane_watts_history),
+                    ];
+                    draw_multi_series_history_canvas_with_units(
+                        ui,
+                        "",
+                        &npu_series,
+                        accent,
+                        160.0,
+                        true,
+                        48,
+                        true,
+                        self.app.theme.smooth_graph_curves,
+                        self.app.theme.visual_bloom,
+                        self.app.theme.visual_bloom_level,
+                        true,
+                        0.0,
+                        100.0,
+                        "%",
+                    );
+                });
+                if scroll_once {
+                    header_card.response.scroll_to_me(Some(egui::Align::TOP));
+                }
+
+                ui.add_space(SPACE_MD);
+
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header(
+                        ui,
+                        "Neural Engine Telemetry Status",
+                        "Honest hardware reporting when idle or unsupported.",
+                        accent,
+                    );
+                    match (residency_opt, watts_opt) {
+                        (None, None) => {
+                            ui.label(
+                                RichText::new("ANE / NPU telemetry is unavailable on this host or requires IOReport entitlements.")
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                        (r, w) if r.unwrap_or(0.0) <= 0.1 && w.unwrap_or(0.0) <= 0.05 => {
+                            ui.label(
+                                RichText::new("The Neural Engine is currently idle (0% active workload). Residency and power rise when CoreML or Metal ML inference runs.")
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                        _ => {
+                            ui.label(format!(
+                                "ANE active at {} drawing {}.",
+                                sp.ane_active_residency_percent.format_with_unit(1, "%"),
+                                sp.ane_watts.format_with_unit(2, "W")
+                            ));
+                        }
+                    }
+                });
+            }
+
+            PerfSubTab::Energy => {
+                let prov_badge = provenance_badge_label(
+                    &self.snapshot,
+                    sp.package_watts.provenance.source,
+                    "IOReport Energy",
+                );
+                let header_card = hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header_with_pill(
+                        ui,
+                        "Energy & Power Rails",
+                        "Package, CPU, GPU, ANE, and DRAM power draw from IOReport energy model channels.",
+                        prov_badge,
+                        hig_amber(ui),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        hig_status_pill(
+                            ui,
+                            &format!("Package: {}", sp.package_watts.format_with_unit(1, "W")),
+                            hig_red(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("CPU: {}", sp.cpu_watts.format_with_unit(1, "W")),
+                            hig_blue(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("GPU: {}", sp.gpu_watts.format_with_unit(1, "W")),
+                            hig_green(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("ANE: {}", sp.ane_watts.format_with_unit(2, "W")),
+                            hig_amber(ui),
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("DRAM: {}", sp.dram_watts.format_with_unit(1, "W")),
+                            hig_purple(ui),
+                        );
+                    });
+                    ui.add_space(SPACE_SM);
+                    let energy_series = [
+                        ("Package W", hig_red(ui), &self.perf_pkg_watts_history),
+                        ("CPU W", hig_blue(ui), &self.perf_cpu_watts_history),
+                        ("GPU W", hig_green(ui), &self.perf_gpu_watts_history),
+                        ("ANE W", hig_amber(ui), &self.perf_ane_watts_history),
+                        ("DRAM W", hig_purple(ui), &self.perf_dram_watts_history),
+                    ];
+                    draw_multi_series_history_canvas(
+                        ui,
+                        "SoC Power Rails (Watts)",
+                        &energy_series,
+                        accent,
+                        160.0,
+                        true,
+                        42,
+                        true,
+                        self.app.theme.smooth_graph_curves,
+                        self.app.theme.visual_bloom,
+                        self.app.theme.visual_bloom_level,
+                        true,
+                        0.0,
+                        100.0,
+                        " W",
+                    );
+                });
+                if scroll_once {
+                    header_card.response.scroll_to_me(Some(egui::Align::TOP));
+                }
+
+                ui.add_space(SPACE_MD);
+
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header(
+                        ui,
+                        "Power Rail & DVFS Clock Breakdown",
+                        "Instantaneous rail power draw and active DVFS clock frequencies.",
+                        accent,
+                    );
+                    let max_rail_w = measured_zero(&sp.package_watts)
+                        .max(
+                            measured_zero(&sp.cpu_watts)
+                                + measured_zero(&sp.gpu_watts)
+                                + measured_zero(&sp.ane_watts)
+                                + measured_zero(&sp.dram_watts),
+                        )
+                        .max(measured_zero(&sp.system_power_in_watts))
+                        .max(20.0);
+                    draw_power_rail_row(ui, "CPU Rail", &sp.cpu_watts, max_rail_w, hig_blue(ui));
+                    draw_power_rail_row(ui, "GPU Rail", &sp.gpu_watts, max_rail_w, hig_green(ui));
+                    if plat.is_macos() {
+                        draw_power_rail_row(ui, "ANE Rail", &sp.ane_watts, max_rail_w, hig_amber(ui));
+                    }
+                    draw_power_rail_row(ui, "DRAM Rail", &sp.dram_watts, max_rail_w, hig_purple(ui));
+                    draw_power_rail_row(ui, "Package Total", &sp.package_watts, max_rail_w, hig_red(ui));
+                    draw_power_rail_row(
+                        ui,
+                        "System Power In",
+                        &sp.system_power_in_watts,
+                        max_rail_w,
+                        accent,
+                    );
+                    if plat.is_macos() {
+                        ui.add_space(SPACE_SM);
+                        ui.horizontal_wrapped(|ui| {
                             hig_status_pill(
                                 ui,
-                                &format!("Die Temp: {}", th.max_die_celsius.format_with_unit(1, "C")),
-                                die_col,
+                                &format!("P-Cluster: {}", sp.p_cluster_mhz.format_with_unit(0, "MHz")),
+                                hig_blue(ui),
+                            );
+                            hig_status_pill(
+                                ui,
+                                &format!("E-Cluster: {}", sp.e_cluster_mhz.format_with_unit(0, "MHz")),
+                                hig_green(ui),
+                            );
+                            hig_status_pill(
+                                ui,
+                                &format!(
+                                    "SoC Floor Residency: {}",
+                                    sp.soc_floor_residency_percent.format_with_unit(1, "%")
+                                ),
+                                hig_gray(ui),
                             );
                         });
-                        ui.add_space(SPACE_SM);
-                        let gfx_series = [
-                            ("GPU Active %", hig_green(ui), &self.perf_gpu_history),
-                            ("Package Watts", hig_amber(ui), &self.perf_pkg_watts_history),
-                        ];
-                        draw_multi_series_history_canvas(
-                            ui,
-                            "",
-                            &gfx_series,
-                            accent,
-                            164.0,
-                            true,
-                            44,
-                            true,
-                            self.app.theme.smooth_graph_curves,
-                            self.app.theme.visual_bloom,
-                            self.app.theme.visual_bloom_level,
-                            true,
-                            0.0,
-                            100.0,
-                            "",
-                        );
-                    });
-
-                    hig_card(&mut cols[1], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Disk & Network I/O Throughput",
-                            "Aggregate volume read/write rate and network interface download/upload bandwidth.",
-                            accent,
-                        );
-                        let disk_series = [
-                            ("Disk Read", hig_blue(ui), &self.perf_disk_read_history),
-                            ("Disk Write", hig_amber(ui), &self.perf_disk_write_history),
-                        ];
-                        draw_multi_series_history_canvas(
-                            ui,
-                            "Disk Throughput (MB/s)",
-                            &disk_series,
-                            accent,
-                            82.0,
-                            true,
-                            44,
-                            true,
-                            self.app.theme.smooth_graph_curves,
-                            self.app.theme.visual_bloom,
-                            self.app.theme.visual_bloom_level,
-                            true,
-                            0.0,
-                            100.0,
-                            " MB/s",
-                        );
-                        ui.add_space(SPACE_SM);
-                        let net_series = [
-                            ("Net Down", hig_green(ui), &self.perf_net_down_history),
-                            ("Net Up", hig_purple(ui), &self.perf_net_up_history),
-                        ];
-                        draw_multi_series_history_canvas(
-                            ui,
-                            "Network Throughput (Mbps)",
-                            &net_series,
-                            accent,
-                            82.0,
-                            true,
-                            44,
-                            true,
-                            self.app.theme.smooth_graph_curves,
-                            self.app.theme.visual_bloom,
-                            self.app.theme.visual_bloom_level,
-                            true,
-                            0.0,
-                            100.0,
-                            " Mbps",
-                        );
-                    });
+                    }
                 });
-            });
+            }
+
+            PerfSubTab::Thermals => {
+                let prov_badge = provenance_badge_label(
+                    &self.snapshot,
+                    th.max_die_celsius.provenance.source,
+                    "AppleSMC",
+                );
+                let die_c = measured_opt(&th.max_die_celsius);
+                let die_col = match die_c {
+                    Some(t) if t > 85.0 => hig_red(ui),
+                    Some(t) if t >= 65.0 => hig_amber(ui),
+                    Some(_) => hig_green(ui),
+                    None => hig_gray(ui),
+                };
+                let pressure_lbl = match measured_opt(&th.warning_level) {
+                    Some(v) if v >= 3.0 => ("Critical", hig_red(ui)),
+                    Some(v) if v >= 2.0 => ("Heavy", hig_red(ui)),
+                    Some(v) if v >= 1.0 => ("Moderate", hig_amber(ui)),
+                    Some(_) => ("Nominal", hig_green(ui)),
+                    None => ("Unavailable", hig_gray(ui)),
+                };
+                let header_card = hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header_with_pill(
+                        ui,
+                        "Thermals & Cooling",
+                        "Die thermal sensors, OS thermal pressure state, and cooling telemetry.",
+                        prov_badge,
+                        die_col,
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        hig_status_pill(
+                            ui,
+                            &format!("Max Die: {}", th.max_die_celsius.format_with_unit(1, "°C")),
+                            die_col,
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("Thermal Pressure: {}", pressure_lbl.0),
+                            pressure_lbl.1,
+                        );
+                        hig_status_pill(
+                            ui,
+                            &format!("Sensors: {}", th.sensors.len()),
+                            hig_gray(ui),
+                        );
+                    });
+                    ui.add_space(SPACE_SM);
+                    let therm_series = [("Max Die Temp", die_col, &self.perf_thermal_history)];
+                    draw_multi_series_history_canvas(
+                        ui,
+                        "Peak Die Temperature (°C)",
+                        &therm_series,
+                        accent,
+                        155.0,
+                        true,
+                        44,
+                        true,
+                        self.app.theme.smooth_graph_curves,
+                        self.app.theme.visual_bloom,
+                        self.app.theme.visual_bloom_level,
+                        true,
+                        0.0,
+                        110.0,
+                        " °C",
+                    );
+                });
+                if scroll_once {
+                    header_card.response.scroll_to_me(Some(egui::Align::TOP));
+                }
+
+                ui.add_space(SPACE_MD);
+
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    hig_card_header(
+                        ui,
+                        "Thermal Sensor Table",
+                        "Individual CPU, GPU, SoC, battery, and fan telemetry sensors.",
+                        accent,
+                    );
+                    if th.sensors.is_empty() {
+                        ui.label(
+                            RichText::new("No individual SMC/thermal sensors reported in this snapshot.")
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    } else {
+                        egui::Grid::new("perf_thermal_sensors_grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .spacing([16.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Sensor").strong());
+                                ui.label(RichText::new("Reading").strong());
+                                ui.label(RichText::new("State").strong());
+                                ui.end_row();
+                                for sensor in &th.sensors {
+                                    let is_fan = sensor.name.to_ascii_lowercase().contains("fan")
+                                        || sensor.name.to_ascii_lowercase().contains("rpm");
+                                    ui.label(sensor.name.as_str());
+                                    if is_fan {
+                                        ui.label(RichText::new(sensor.celsius.format_with_unit(0, " RPM")).strong());
+                                        hig_status_pill(ui, "Fan", hig_blue(ui));
+                                    } else {
+                                        let v = measured_opt(&sensor.celsius);
+                                        let (lbl, col) = match v {
+                                            Some(t) if t > 85.0 => ("Hot", hig_red(ui)),
+                                            Some(t) if t >= 65.0 => ("Warm", hig_amber(ui)),
+                                            Some(_) => ("Nominal", hig_green(ui)),
+                                            None => ("N/A", hig_gray(ui)),
+                                        };
+                                        ui.label(RichText::new(sensor.celsius.format_with_unit(1, "°C")).strong());
+                                        hig_status_pill(ui, lbl, col);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                });
+            }
+        }
     }
 
     fn draw_processes_view(&mut self, ui: &mut egui::Ui, accent: Color32) -> bool {
         let mut cols_dirty = false;
-        hig_view_header(
-            ui,
-            "Processes & Applications",
-            "Inspect running applications and system daemons, resource impact, and PID-reuse-safe process controls.",
-            accent,
-        );
-
         let total_procs = self.snapshot.processes.len();
         let user_procs = self
             .snapshot
@@ -7792,166 +10164,195 @@ impl GuiApp {
             })
             .unwrap_or_else(|| "None".to_string());
 
-        hig_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                hig_status_pill(ui, &format!("Total Processes: {total_procs}"), accent);
-                hig_status_pill(ui, &format!("User Apps: {user_procs}"), hig_blue(ui));
-                hig_status_pill(ui, &format!("System Daemons: {daemon_procs}"), hig_gray(ui));
-            });
-            ui.add_space(SPACE_XS);
-            ui.horizontal_wrapped(|ui| {
-                hig_status_pill(
+        ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
+                hig_view_header(
                     ui,
-                    &format!("CPU Leader: {}", shorten_leader(&cpu_leader)),
-                    hig_amber(ui),
+                    "Processes & Applications",
+                    "Inspect running applications and system daemons, resource impact, and PID-reuse-safe process controls.",
+                    accent,
                 );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 hig_status_pill(
                     ui,
-                    &format!("Memory Leader: {}", shorten_leader(&mem_leader)),
+                    &format!("Mem: {}", shorten_leader(&mem_leader)),
                     hig_purple(ui),
                 );
+                hig_status_pill(
+                    ui,
+                    &format!("CPU: {}", shorten_leader(&cpu_leader)),
+                    hig_amber(ui),
+                );
+                hig_status_pill(ui, &format!("Daemons: {daemon_procs}"), hig_gray(ui));
+                hig_status_pill(ui, &format!("User: {user_procs}"), hig_blue(ui));
+                hig_status_pill(ui, &format!("Total: {total_procs}"), accent);
             });
         });
-        ui.add_space(8.0);
 
-        if daemon_procs == 0 && total_procs > 0 {
-            if cfg!(target_os = "macos") {
-                let _ = draw_permission_guidance_card(
-                    ui,
-                    "Root & System Daemons",
-                    hig_blue(ui),
-                    "Showing apps and processes for your user account",
-                    "Elevate privileges in Terminal if you need to inspect root-owned daemons (UID 0):",
-                    &[],
-                    Some("sudo nexus-monitor"),
-                    None,
-                    false,
-                    None,
-                );
-            } else if cfg!(target_os = "linux") {
-                let _ = draw_permission_guidance_card(
-                    ui,
-                    "Root & System Daemons",
-                    hig_blue(ui),
-                    "Showing apps and processes for your Linux user account",
-                    "Elevate privileges in Terminal to inspect root-owned /proc/[pid]/fd and io descriptors:",
-                    &[],
-                    Some("sudo nexus-monitor"),
-                    None,
-                    false,
-                    None,
-                );
-            } else {
-                let _ = draw_permission_guidance_card(
-                    ui,
-                    "User-Session Scope",
-                    hig_blue(ui),
-                    "Showing apps and processes for your Windows user session",
-                    "Standard privileges allow live CPU and working-set memory inspection for active user apps.",
-                    &[
-                        "Right-click Nexus System Monitor and choose Run as administrator to inspect protected SYSTEM services.",
-                    ],
-                    None,
-                    None,
-                    false,
-                    None,
-                );
-            }
+        if daemon_procs == 0 && total_procs > 0 && !self.elevation_notice_dismissed {
+            hig_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    hig_status_pill(ui, "User-Session Scope", hig_blue(ui));
+                    let msg = if cfg!(target_os = "macos") {
+                        "Showing user apps; run elevated to inspect UID 0 system daemons:"
+                    } else if cfg!(target_os = "linux") {
+                        "Showing user processes; run elevated for root /proc details:"
+                    } else {
+                        "Showing user session apps; run as administrator for SYSTEM services."
+                    };
+                    ui.label(
+                        RichText::new(msg)
+                            .font(FontId::proportional(TEXT_BODY))
+                            .color(ui.visuals().text_color()),
+                    );
+                    if cfg!(any(target_os = "macos", target_os = "linux")) {
+                        let cmd = "sudo nexus-monitor";
+                        let copy_id = ui.make_persistent_id("proc_elev_copy_ts");
+                        let now = ui.input(|i| i.time);
+                        let copied = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<f64>(copy_id))
+                            .is_some_and(|t| now - t < 1.5);
+                        if ui
+                            .small_button(
+                                RichText::new(if copied { "Copied" } else { cmd })
+                                    .monospace()
+                                    .color(accent),
+                            )
+                            .on_hover_text("Copy sudo nexus-monitor to clipboard")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(cmd.to_string());
+                            ui.ctx().data_mut(|d| d.insert_temp(copy_id, now));
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            self.elevation_notice_dismissed = true;
+                        }
+                    });
+                });
+            });
             ui.add_space(8.0);
         }
 
         hig_card(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Search:").strong());
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.app.process_table.search_query)
-                        .hint_text("Filter by process name or PID...")
-                        .desired_width(210.0),
-                );
-                ui.separator();
+            let toolbar_w = ui.available_width();
+            let search_w = (toolbar_w - 580.0).clamp(130.0, 210.0);
+            let mut draw_left_controls =
+                |ui: &mut egui::Ui, table: &mut crate::views::ProcessTableState| {
+                    ui.label(RichText::new("Search:").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut table.search_query)
+                            .hint_text("Name or PID...")
+                            .desired_width(search_w),
+                    );
+                    ui.separator();
 
-                let cur_mode = self
-                    .app
-                    .process_table
-                    .grouping_mode
-                    .unwrap_or(ProcessGroupingMode::Flat);
-                if ui
-                    .selectable_label(cur_mode == ProcessGroupingMode::Flat, "List")
-                    .on_hover_text("One row per process.")
-                    .clicked()
-                {
-                    self.app.process_table.set_tree(false);
-                    cols_dirty = true;
-                }
-                if ui
-                    .selectable_label(
-                        cur_mode == ProcessGroupingMode::ParentChildHierarchy,
-                        "Tree",
-                    )
-                    .on_hover_text(
-                        "Processes under their parent. A closed node adds up its children.",
-                    )
-                    .clicked()
-                {
-                    self.app.process_table.set_tree(true);
-                    cols_dirty = true;
-                }
-                if ui
-                    .selectable_label(
-                        cur_mode == ProcessGroupingMode::CoalitionAppGroup,
-                        "Application Group",
-                    )
-                    .clicked()
-                {
-                    self.app.process_table.grouping_mode =
-                        Some(ProcessGroupingMode::CoalitionAppGroup);
-                }
-                ui.separator();
-                ui.label(RichText::new("Show:").strong());
-                let cur_show = self.app.process_table.show_filter;
-                egui::ComboBox::from_id_salt("process_show_filter")
-                    .selected_text(cur_show.label())
-                    .show_ui(ui, |ui| {
-                        for f in crate::table_header::ShowFilter::ALL {
-                            if ui
-                                .selectable_value(
-                                    &mut self.app.process_table.show_filter,
-                                    f,
-                                    f.label(),
-                                )
-                                .changed()
-                            {
-                                cols_dirty = true;
-                            }
+                    let cur_mode = table.grouping_mode.unwrap_or(ProcessGroupingMode::Flat);
+                    if ui
+                        .selectable_label(cur_mode == ProcessGroupingMode::Flat, "List")
+                        .on_hover_text("One row per process.")
+                        .clicked()
+                    {
+                        table.set_tree(false);
+                        cols_dirty = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            cur_mode == ProcessGroupingMode::ParentChildHierarchy,
+                            "Tree",
+                        )
+                        .on_hover_text(
+                            "Processes under their parent. A closed node adds up its children.",
+                        )
+                        .clicked()
+                    {
+                        table.set_tree(true);
+                        cols_dirty = true;
+                    }
+                    if ui
+                        .selectable_label(
+                            cur_mode == ProcessGroupingMode::CoalitionAppGroup,
+                            "App Group",
+                        )
+                        .on_hover_text("Group processes by macOS application bundle or coalition.")
+                        .clicked()
+                    {
+                        table.grouping_mode = Some(ProcessGroupingMode::CoalitionAppGroup);
+                        cols_dirty = true;
+                    }
+                    ui.separator();
+
+                    for f in crate::table_header::ShowFilter::ALL {
+                        let chip_label = match f {
+                            crate::table_header::ShowFilter::All => "All",
+                            crate::table_header::ShowFilter::Active => "Active",
+                            crate::table_header::ShowFilter::HighImpact => "High Impact",
+                        };
+                        if ui
+                            .selectable_label(table.show_filter == f, chip_label)
+                            .on_hover_text(f.label())
+                            .clicked()
+                        {
+                            table.show_filter = f;
+                            cols_dirty = true;
+                        }
+                    }
+                };
+
+            if toolbar_w >= 760.0 {
+                ui.horizontal(|ui| {
+                    draw_left_controls(ui, &mut self.app.process_table);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .selectable_label(
+                                self.platform_cache.process_columns_open,
+                                "Columns...",
+                            )
+                            .clicked()
+                        {
+                            self.platform_cache.process_columns_open =
+                                !self.platform_cache.process_columns_open;
+                        }
+                        if ui
+                            .selectable_label(self.app.process_table.inspector_open, "Details")
+                            .on_hover_text(
+                                "Show inspector details for the selected process. Enter or double-click also opens it.",
+                            )
+                            .clicked()
+                        {
+                            self.app.process_table.inspector_open =
+                                !self.app.process_table.inspector_open;
                         }
                     });
-                if ui
-                    .selectable_label(self.app.process_table.details_open, "Details")
-                    .on_hover_text("Show details for the selected process. Enter also opens it.")
-                    .clicked()
-                {
-                    self.app.process_table.details_open = !self.app.process_table.details_open;
-                }
-                if ui
-                    .selectable_label(self.platform_cache.column_catalog_open, "Columns...")
-                    .clicked()
-                {
-                    self.platform_cache.column_catalog_open =
-                        !self.platform_cache.column_catalog_open;
-                }
-                if ui
-                    .selectable_label(
-                        self.platform_cache.process_columns_open,
-                        "Configure Columns...",
-                    )
-                    .clicked()
-                {
-                    self.platform_cache.process_columns_open =
-                        !self.platform_cache.process_columns_open;
-                }
-            });
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    draw_left_controls(ui, &mut self.app.process_table);
+                    ui.separator();
+                    if ui
+                        .selectable_label(self.app.process_table.inspector_open, "Details")
+                        .on_hover_text(
+                            "Show inspector details for the selected process. Enter or double-click also opens it.",
+                        )
+                        .clicked()
+                    {
+                        self.app.process_table.inspector_open =
+                            !self.app.process_table.inspector_open;
+                    }
+                    if ui
+                        .selectable_label(self.platform_cache.process_columns_open, "Columns...")
+                        .clicked()
+                    {
+                        self.platform_cache.process_columns_open =
+                            !self.platform_cache.process_columns_open;
+                    }
+                });
+            }
 
             if self.platform_cache.process_columns_open {
                 ui.add_space(6.0);
@@ -7976,6 +10377,13 @@ impl GuiApp {
             }
             ui.add_space(SPACE_SM);
 
+            if self.scroll_to_selected_pid
+                && let Some(pid) = self.selected_pid
+            {
+                self.app
+                    .process_table
+                    .ensure_pid_visible_in_tree(&self.snapshot, pid);
+            }
             let rows = self.app.process_table.build_rows(&self.snapshot);
             let visible_cols: Vec<TableColumnConfig> = self
                 .platform_cache
@@ -7985,23 +10393,38 @@ impl GuiApp {
                 .filter(|c| c.style != ColumnDisplayStyle::Hidden && c.id.as_str() != "actions")
                 .cloned()
                 .collect();
-            let row_order: Vec<ProcessKey> = rows.iter().take(60).map(|r| r.snapshot.key).collect();
+            let target_pid = self
+                .selected_pid
+                .or_else(|| self.app.process_table.selected_key.map(|k| k.pid));
+            let visible_limit = process_visible_limit(&rows, target_pid, 60);
+            let row_order: Vec<ProcessKey> = rows
+                .iter()
+                .take(visible_limit)
+                .map(|r| r.snapshot.key)
+                .collect();
             self.app.process_table.selection.prune(&row_order);
+            if self.app.process_table.selection.is_empty()
+                && let Some(pid) = target_pid
+                && let Some(&k) = row_order.iter().find(|k| k.pid == pid)
+            {
+                self.app.process_table.selection.click(
+                    &k,
+                    crate::selection::ClickMods::default(),
+                    &row_order,
+                );
+                self.app.process_table.selected_key = Some(k);
+            }
             let mut chosen_action: Option<ProcessRowAction> = None;
             let mut toggle_node: Option<ProcessKey> = None;
-            {
-                let n_sel = self.app.process_table.selection.len();
+            let n_sel = self.app.process_table.selection.len();
+            if n_sel > 0 {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(if n_sel == 0 {
-                            "No selection".to_string()
-                        } else {
-                            format!("{n_sel} selected")
-                        })
-                        .font(FontId::proportional(TEXT_CAPTION))
-                        .color(ui.visuals().weak_text_color()),
+                        RichText::new(format!("{n_sel} selected"))
+                            .font(FontId::proportional(TEXT_CAPTION))
+                            .color(ui.visuals().weak_text_color()),
                     );
-                    if let Some(a) = process_action_buttons(ui, n_sel > 0) {
+                    if let Some(a) = process_action_buttons(ui, true) {
                         chosen_action = Some(a);
                     }
                 });
@@ -8016,8 +10439,38 @@ impl GuiApp {
                 toggle: i.modifiers.command,
             });
 
+            let avail_w = ui.available_width();
+            let col_gap = 9.0_f32;
+            let other_cols_est: f32 = visible_cols
+                .iter()
+                .filter(|c| c.id.as_str() != "name")
+                .map(|c| match c.id.as_str() {
+                    "impact" => 96.0,
+                    "cpu" => match c.style {
+                        ColumnDisplayStyle::LineChart
+                        | ColumnDisplayStyle::LineChartScaled100
+                        | ColumnDisplayStyle::HorizontalBar => 152.0,
+                        _ => 124.0,
+                    },
+                    "mem" => match c.style {
+                        ColumnDisplayStyle::LineChart
+                        | ColumnDisplayStyle::LineChartScaled100
+                        | ColumnDisplayStyle::HorizontalBar => 162.0,
+                        _ => 132.0,
+                    },
+                    "group" => 148.0,
+                    "pid" | "ppid" => 64.0,
+                    "resident" | "disk_read" | "disk_write" => 88.0,
+                    "cpu_history" => 86.0,
+                    _ => 96.0,
+                })
+                .sum::<f32>()
+                + col_gap * (visible_cols.len().saturating_sub(1) as f32);
+            let name_col_min_w = (avail_w - other_cols_est - 36.0).max(180.0);
+
             egui::ScrollArea::both()
                 .id_salt("processes_table_scroll")
+                .auto_shrink([false, false])
                 .max_height((ui.available_height() - 12.0).max(220.0))
                 .show(ui, |ui| {
                     egui::Grid::new("processes_table_grid")
@@ -8050,6 +10503,9 @@ impl GuiApp {
                                     ui.visuals().strong_text_color()
                                 };
                                 let inner = ui.horizontal(|ui| {
+                                    if col.id.as_str() == "name" {
+                                        ui.set_min_width(name_col_min_w);
+                                    }
                                     ui.spacing_mut().item_spacing.x = SPACE_XS;
                                     if is_active {
                                         let (r, _) = ui.allocate_exact_size(
@@ -8154,9 +10610,13 @@ impl GuiApp {
                             }
                             ui.end_row();
 
-                            for row in rows.iter().take(60) {
-                                let is_sel =
-                                    self.app.process_table.selection.contains(&row.snapshot.key);
+                            for row in rows.iter().take(visible_limit) {
+                                let is_sel = self
+                                    .app
+                                    .process_table
+                                    .selection
+                                    .contains(&row.snapshot.key)
+                                    || self.selected_pid == Some(row.snapshot.key.pid);
                                 let name_color = if row.exited_wash.is_some() {
                                     hig_red(ui)
                                 } else if row.rank_glow_rgba.is_some() {
@@ -8268,6 +10728,13 @@ impl GuiApp {
                                                     )
                                                 })
                                                 .inner;
+                                            if self.scroll_to_selected_pid
+                                                && self.selected_pid == Some(key.pid)
+                                            {
+                                                resp.scroll_to_me(Some(egui::Align::Center));
+                                                ui.ctx().request_repaint();
+                                                self.scroll_to_selected_pid = false;
+                                            }
                                             if resp.clicked() {
                                                 self.app
                                                     .process_table
@@ -8279,6 +10746,11 @@ impl GuiApp {
                                                     .selection
                                                     .primary()
                                                     .copied();
+                                                self.selected_pid = self
+                                                    .app
+                                                    .process_table
+                                                    .selected_key
+                                                    .map(|k| k.pid);
                                                 self.page_drawer = None;
                                             }
                                             if resp.double_clicked() {
@@ -8295,6 +10767,11 @@ impl GuiApp {
                                                     .selection
                                                     .primary()
                                                     .copied();
+                                                self.selected_pid = self
+                                                    .app
+                                                    .process_table
+                                                    .selected_key
+                                                    .map(|k| k.pid);
                                             }
                                             resp.context_menu(|ui| {
                                                 if let Some(a) = process_action_buttons(ui, true) {
@@ -8317,7 +10794,13 @@ impl GuiApp {
                                             }
                                         }
                                         "group" => {
-                                            ui.label(row.group_name.as_str());
+                                            ui.allocate_ui(Vec2::new(144.0, ROW_HEIGHT), |ui| {
+                                                ui.add(
+                                                    egui::Label::new(row.group_name.as_str())
+                                                        .truncate(),
+                                                )
+                                                .on_hover_text(row.group_name.as_str());
+                                            });
                                         }
                                         "ppid" => {
                                             ui.label(row.snapshot.ppid.to_string());
@@ -8440,6 +10923,14 @@ impl GuiApp {
                                 ui.end_row();
                             }
                         });
+                    if rows.is_empty() {
+                        ui.add_space(SPACE_SM);
+                        ui.label(
+                            RichText::new("No processes match the current filter.")
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    }
+                    self.scroll_to_selected_pid = false;
                 });
 
             if let Some(k) = toggle_node {
@@ -8461,117 +10952,6 @@ impl GuiApp {
             }
         });
         cols_dirty
-    }
-
-    /// Resizable bottom pane for the primary selection. Slow facts come from a worker thread.
-    fn draw_process_details_pane(&mut self, ui: &mut egui::Ui) {
-        self.proc_details.poll();
-        let key = self.app.process_table.selection.primary().copied();
-        egui::Panel::bottom("nexus_process_details")
-            .resizable(true)
-            .default_size(ROW_HEIGHT * 7.0)
-            .min_size(ROW_HEIGHT * 3.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Details")
-                            .font(FontId::proportional(TEXT_SECTION))
-                            .strong(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            self.app.process_table.details_open = false;
-                        }
-                    });
-                });
-                let weak = ui.visuals().weak_text_color();
-                let proc_snap = key.and_then(|k| {
-                    self.snapshot
-                        .processes
-                        .iter()
-                        .chain(self.snapshot.exited_processes.iter())
-                        .find(|p| p.key == k)
-                        .cloned()
-                });
-                let (Some(key), Some(p)) = (key, proc_snap) else {
-                    ui.label(RichText::new("Select a process to see its details.").color(weak));
-                    return;
-                };
-                let is_live = self.snapshot.processes.iter().any(|q| q.key == key);
-                if is_live {
-                    self.proc_details.request(key, ui.ctx());
-                }
-                let det = self.proc_details.get(&key).cloned();
-                let spark = self.platform_cache.process_sparklines.get(&key).cloned();
-                let pending = det.is_none() && is_live;
-                let det = det.unwrap_or_default();
-                let na = if det.ended {
-                    "Process ended"
-                } else if !is_live {
-                    "Exited"
-                } else if pending {
-                    "Loading..."
-                } else {
-                    "Not available"
-                };
-                egui::ScrollArea::vertical()
-                    .id_salt("process_details_scroll")
-                    .show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            ui.vertical(|ui| {
-                                let empty = std::collections::VecDeque::new();
-                                ui.label(RichText::new("CPU history").color(weak));
-                                crate::desktop_views::draw_history_line(
-                                    ui,
-                                    spark.as_ref().map_or(&empty, |s| &s.cpu),
-                                    Vec2::new(ROW_HEIGHT * 5.0, ROW_HEIGHT * 1.25),
-                                    false,
-                                );
-                                ui.add_space(SPACE_XS);
-                                ui.label(RichText::new("Memory history (MiB)").color(weak));
-                                crate::desktop_views::draw_history_line(
-                                    ui,
-                                    spark.as_ref().map_or(&empty, |s| &s.mem_mib),
-                                    Vec2::new(ROW_HEIGHT * 5.0, ROW_HEIGHT * 1.25),
-                                    false,
-                                );
-                            });
-                            ui.add_space(SPACE_LG);
-                            egui::Grid::new("process_details_grid")
-                                .num_columns(2)
-                                .spacing([SPACE_MD, SPACE_XS])
-                                .show(ui, |ui| {
-                                    let row = |ui: &mut egui::Ui, k: &str, v: String| {
-                                        ui.label(RichText::new(k).color(weak));
-                                        ui.add(egui::Label::new(v).wrap().selectable(true));
-                                        ui.end_row();
-                                    };
-                                    row(ui, "Name", p.name.to_string());
-                                    row(ui, "PID / Parent", format!("{} / {}", p.key.pid, p.ppid));
-                                    row(ui, "User", det.user.clone().unwrap_or_else(|| na.into()));
-                                    row(
-                                        ui,
-                                        "Started",
-                                        det.started.clone().unwrap_or_else(|| na.into()),
-                                    );
-                                    row(
-                                        ui,
-                                        "Command",
-                                        det.command.clone().unwrap_or_else(|| na.into()),
-                                    );
-                                    if let Some(n) = det.open_files {
-                                        row(ui, "Open files", n.to_string());
-                                    }
-                                    row(ui, "CPU", p.cpu_percent.format_with_unit(1, "%"));
-                                    row(
-                                        ui,
-                                        "Memory",
-                                        format!("{:.1} MiB", metric_mib(&p.phys_footprint_bytes)),
-                                    );
-                                });
-                        });
-                    });
-            });
     }
 
     /// Keyboard for the Processes table. Quit and Force Quit only return an action, so the
@@ -8638,6 +11018,7 @@ impl GuiApp {
             }
             self.app.process_table.selected_key =
                 self.app.process_table.selection.primary().copied();
+            self.selected_pid = self.app.process_table.selected_key.map(|k| k.pid);
         }
         out
     }
@@ -8843,7 +11224,6 @@ impl GuiApp {
                 if let Some(k) = keys.first().copied() {
                     self.app.process_table.selected_key = Some(k);
                     self.app.process_table.inspector_open = true;
-                    self.app.process_table.details_open = true;
                     self.page_drawer = None;
                 }
             }
@@ -9038,168 +11418,49 @@ impl GuiApp {
 
                 ui.add_space(SPACE_SM);
 
-                // Guided Full Disk Access / Storage Permission & Action Card
-                {
-                    let rescan_clicked = if self.disk_omissions.full_disk_access_granted
-                        && self.disk_omissions.permission_denied_count == 0
-                        && self.disk_omissions.other_error_count == 0
-                    {
-                        if cfg!(target_os = "macos") {
-                            draw_permission_guidance_card(
-                                ui,
-                                "Full Disk Access",
-                                hig_amber(ui),
-                                "Grant Full Disk Access to scan protected macOS folders",
-                                "macOS hides Mail, Messages, Safari, and container sizes until you approve Nexus System Monitor.",
-                                &[
-                                    "Click Open Full Disk Access Settings.",
-                                    "Click + (or drag Nexus System Monitor.app from Finder) and toggle it ON.",
-                                    "Return here and click Rescan Now.",
-                                ],
-                                None,
-                                Some((
-                                    "Open Full Disk Access Settings",
-                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                                )),
-                                true,
-                                Some("Rescan Now"),
-                            )
-                        } else if cfg!(target_os = "linux") {
-                            draw_permission_guidance_card(
-                                ui,
-                                "Filesystem Access Active",
-                                hig_green(ui),
-                                "Directory tree scanned with current user permissions",
-                                "To inspect root-only paths such as /root or /var/lib/docker, run:",
-                                &[],
-                                Some("sudo nexus-monitor"),
-                                None,
-                                false,
-                                Some("Rescan Now"),
-                            )
-                        } else {
-                            draw_permission_guidance_card(
-                                ui,
-                                "Volume Access Active",
-                                hig_green(ui),
-                                "Directory tree scanned with current Windows privileges",
-                                "Standard user volume scan is active.",
-                                &[
-                                    "Run as Administrator to inspect protected System Volume Information folders.",
-                                ],
-                                None,
-                                None,
-                                false,
-                                Some("Rescan Now"),
-                            )
-                        }
-                    } else if self.disk_omissions.full_disk_access_granted {
-                        if cfg!(target_os = "macos") {
-                            draw_permission_guidance_card(
-                                ui,
-                                "Full Disk Access Granted",
-                                hig_green(ui),
-                                "Protected macOS directories are unlocked",
-                                &format!(
-                                    "Storage access is active ({} SIP-protected items skipped).",
-                                    self.disk_omissions.permission_denied_count
-                                ),
-                                &[],
-                                None,
-                                None,
-                                false,
-                                Some("Rescan Now"),
-                            )
-                        } else if cfg!(target_os = "linux") {
-                            draw_permission_guidance_card(
-                                ui,
-                                "Filesystem Access Active",
-                                hig_green(ui),
-                                "Directory tree scanned with current user permissions",
-                                &format!(
-                                    "Storage access is active ({} root-only items skipped). To inspect /root or /var/lib/docker, run:",
-                                    self.disk_omissions.permission_denied_count
-                                ),
-                                &[],
-                                Some("sudo nexus-monitor"),
-                                None,
-                                false,
-                                Some("Rescan Now"),
-                            )
-                        } else {
-                            draw_permission_guidance_card(
-                                ui,
-                                "Volume Access Active",
-                                hig_green(ui),
-                                "Directory tree scanned with current Windows privileges",
-                                &format!(
-                                    "Storage access is active ({} protected items skipped).",
-                                    self.disk_omissions.permission_denied_count
-                                ),
-                                &["Run as Administrator to inspect protected System Volume Information folders."],
-                                None,
-                                None,
-                                false,
-                                Some("Rescan Now"),
-                            )
-                        }
-                    } else if cfg!(target_os = "macos") {
-                        draw_permission_guidance_card(
-                            ui,
-                            "Full Disk Access",
-                            hig_amber(ui),
-                            "Grant Full Disk Access to scan protected macOS folders",
-                            "macOS hides Mail, Messages, Safari, and container sizes until you approve Nexus System Monitor.",
-                            &[
-                                "Click Open Full Disk Access Settings.",
-                                "Click + (or drag Nexus System Monitor.app from Finder) and toggle it ON.",
-                                "Return here and click Rescan Now.",
-                            ],
-                            None,
-                            Some((
-                                "Open Full Disk Access Settings",
-                                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                            )),
-                            true,
-                            Some("Rescan Now"),
-                        )
-                    } else if cfg!(target_os = "linux") {
-                        draw_permission_guidance_card(
-                            ui,
-                            "Limited Scope (POSIX)",
-                            hig_amber(ui),
-                            "Some root-owned Linux directories were skipped",
-                            "Linux restricts non-root access to /root, /proc/*/fd, and protected /var subdirectories.",
-                            &["Elevate privileges in Terminal, then click Rescan Now:"],
-                            Some("sudo nexus-monitor"),
-                            None,
-                            false,
-                            Some("Rescan Now"),
-                        )
+                // Slim Full Disk Access banner shown ONLY when access is missing
+                if !self.disk_omissions.full_disk_access_granted {
+                    let action_lbl = if cfg!(target_os = "macos") {
+                        Some("Open Full Disk Access")
                     } else {
-                        draw_permission_guidance_card(
-                            ui,
-                            "Limited Scope (UAC)",
-                            hig_amber(ui),
-                            "Some protected Windows system folders were skipped",
-                            "Windows restricts standard user access to System Volume Information and administrator directories.",
-                            &[
-                                "Right-click Nexus System Monitor and select Run as administrator.",
-                                "Return here and click Rescan Now.",
-                            ],
-                            None,
-                            None,
-                            false,
-                            Some("Rescan Now"),
-                        )
+                        None
                     };
-                    if rescan_clicked {
-                        let target = PathBuf::from(self.disk_scan_path_input.trim());
-                        if target.exists() {
-                            self.start_disk_scan(target);
-                        }
+                    let copy_cmd = if cfg!(target_os = "linux") {
+                        Some("sudo nexus-monitor")
+                    } else {
+                        None
+                    };
+                    let msg = if cfg!(target_os = "macos") {
+                        "Full Disk Access is off: Mail, Messages, Safari, and container sizes are hidden."
+                    } else if cfg!(target_os = "linux") {
+                        "Running without root: /root and protected /var directories were skipped."
+                    } else {
+                        "Standard user scope: run as Administrator to inspect protected system folders."
+                    };
+                    if draw_slim_permission_banner(
+                        ui,
+                        SlimBannerSpec {
+                            id_salt: "disk_fda",
+                            badge: if cfg!(target_os = "macos") {
+                                "Full Disk Access"
+                            } else {
+                                "Limited Scope"
+                            },
+                            badge_color: hig_amber(ui),
+                            message: msg,
+                            action_label: action_lbl,
+                            copy_cmd,
+                            accent,
+                        },
+                        &mut self.platform_cache.banner_dismissed_disk_fda,
+                    ) {
+                        open_macos_privacy_pane(
+                            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                        );
                     }
-                    ui.add_space(SPACE_SM);
+                    if !self.platform_cache.banner_dismissed_disk_fda {
+                        ui.add_space(SPACE_SM);
+                    }
                 }
 
                 // Segmented Subtab Bar + Scan Root Controls
@@ -9218,199 +11479,350 @@ impl GuiApp {
                             }
                         }
                     });
-                    ui.add_space(SPACE_SM);
-                    ui.horizontal_wrapped(|ui| {
+                    ui.add_space(SPACE_XS);
+                    ui.separator();
+                    ui.add_space(SPACE_XS);
+                    let row_w = ui.available_width();
+                    let root_w = (row_w - 340.0).clamp(160.0, 320.0);
+                    let (pill_txt, pill_col) = if self.disk_scanning {
+                        (
+                            format!(
+                                "Scanning {:.1}% · {} files",
+                                self.disk_scan_progress * 100.0,
+                                self.disk_report.total_files
+                            ),
+                            hig_blue(ui),
+                        )
+                    } else {
+                        (
+                            format!(
+                                "{} files · {} scanned",
+                                self.disk_report.total_files,
+                                format_bytes(self.disk_report.total_bytes)
+                            ),
+                            hig_green(ui),
+                        )
+                    };
+                    let mut draw_root_controls = |ui: &mut egui::Ui| {
                         ui.label(RichText::new("Scan Root:").strong());
                         ui.add(
                             egui::TextEdit::singleline(&mut self.disk_scan_path_input)
-                                .desired_width(280.0),
+                                .hint_text("/path/to/scan")
+                                .desired_width(root_w),
                         );
-                        if ui.button("Rescan Streaming").clicked() {
+                        if ui.button("Rescan").clicked() {
                             let target = PathBuf::from(self.disk_scan_path_input.trim());
                             if target.exists() {
                                 self.start_disk_scan(target);
                             }
                         }
-                        if self.disk_scanning {
-                            hig_status_pill(
-                                ui,
-                                &format!(
-                                    "Scanning {:.1}% · {} files",
-                                    self.disk_scan_progress * 100.0,
-                                    self.disk_report.total_files
-                                ),
-                                hig_blue(ui),
+                    };
+                    if row_w >= 540.0 {
+                        ui.horizontal(|ui| {
+                            draw_root_controls(ui);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| hig_status_pill(ui, &pill_txt, pill_col),
                             );
-                        } else {
-                            hig_status_pill(
-                                ui,
-                                &format!(
-                                    "{} files · {} scanned",
-                                    self.disk_report.total_files,
-                                    format_bytes(self.disk_report.total_bytes)
-                                ),
-                                hig_green(ui),
-                            );
-                        }
-                    });
+                        });
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            draw_root_controls(ui);
+                            hig_status_pill(ui, &pill_txt, pill_col);
+                        });
+                    }
                 });
 
                 ui.add_space(SPACE_SM);
 
                 if self.disk_subtab == DiskSubTab::Visualizer {
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(
-                                &mut self.disk_shader_mode,
-                                1,
-                                "Mode 1: Ocean Metaballs",
-                            );
-                            ui.selectable_value(
-                                &mut self.disk_shader_mode,
-                                2,
-                                "Mode 2: 48x26 Defrag Blocks",
-                            );
-                            ui.selectable_value(
-                                &mut self.disk_shader_mode,
-                                3,
-                                "Mode 3: Tempest Vector Tunnel",
-                            );
-                            ui.checkbox(&mut self.disk_patterned, "Accessibility Hatch Patterns");
-                            if let Some(sel) = self.disk_selected_category {
-                                hig_status_pill(ui, &format!("Filter: {}", sel.label()), accent);
-                                if ui.small_button("Clear Filter").clicked() {
-                                    self.disk_selected_category = None;
-                                }
-                            }
-                        });
-                        ui.add_space(SPACE_SM);
-                        let shader_sz = Vec2::new(ui.available_width(), 200.0);
-                        let resp =
-                            self.embed_disk_shader_with_mode(ui, shader_sz, self.disk_shader_mode);
-
-                        if self.disk_shader_mode == 3 {
-                            self.disk_hovered_category = None;
-                        } else {
-                            let mut fracs = [0.0_f32; 7];
-                            for c in &self.disk_report.categories {
-                                fracs[c.category as usize] = c.share_fraction;
-                            }
-                            let elapsed =
-                                if self.gaming_mode.visual_throttle().background_shaders_paused {
-                                    0.0
-                                } else {
-                                    self.start_instant.elapsed().as_secs_f32()
-                                };
-                            let aspect = resp.rect.width().max(1.0) / resp.rect.height().max(1.0);
-                            let prog = if self.disk_scanning {
-                                self.disk_scan_progress.max(0.05)
-                            } else {
-                                1.0
-                            };
-                            self.disk_hovered_category = resp.hover_pos().and_then(|pos| {
-                                let nx = ((pos.x - resp.rect.min.x) / resp.rect.width().max(1.0))
-                                    .clamp(0.0, 1.0);
-                                let ny = ((pos.y - resp.rect.min.y) / resp.rect.height().max(1.0))
-                                    .clamp(0.0, 1.0);
-                                entry_at_normalized(
-                                    (nx, 1.0 - ny),
-                                    aspect,
-                                    self.disk_shader_mode as u32,
-                                    elapsed,
-                                    &fracs,
-                                    prog,
-                                )
-                            });
-                            if let Some(hov) = self.disk_hovered_category {
-                                if let Some(ct) = self
-                                    .disk_report
-                                    .categories
-                                    .iter()
-                                    .find(|c| c.category == hov)
-                                {
-                                    resp.clone().on_hover_text(format!(
-                                        "{}: {:.1}% ({}, {} files) — click to filter",
-                                        hov.label(),
-                                        ct.share_fraction * 100.0,
-                                        format_bytes(ct.bytes),
-                                        ct.file_count
-                                    ));
-                                }
-                                if resp.clicked() {
-                                    self.disk_selected_category = Some(hov);
-                                }
-                            }
-                        }
-
-                        ui.add_space(SPACE_SM);
-                        ui.horizontal_wrapped(|ui| {
-                            for cat in &self.disk_report.categories {
-                                let is_sel = self.disk_selected_category == Some(cat.category);
-                                let is_hov = self.disk_hovered_category == Some(cat.category);
-                                let rgb = cat.category.default_color_srgb();
-                                let col = srgb_to_color32(rgb);
-                                egui::Frame::new()
-                                    .fill(ui.visuals().faint_bg_color)
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        if is_sel || is_hov {
-                                            col
-                                        } else {
-                                            ui.visuals().widgets.noninteractive.bg_stroke.color
-                                        },
-                                    ))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(142.0);
-                                        if ui
-                                            .selectable_label(
-                                                is_sel,
-                                                RichText::new(cat.category.label())
-                                                    .color(col)
-                                                    .strong(),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.disk_selected_category =
-                                                if is_sel { None } else { Some(cat.category) };
+                    let avail_w = ui.available_width().max(480.0);
+                    let left_w = (avail_w * 0.56).clamp(280.0, 680.0);
+                    ui.horizontal_top(|ui| {
+                        // Left Pane: 3D/2D Visualizer
+                        ui.vertical(|ui| {
+                            ui.set_width(left_w);
+                            hig_card(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.selectable_value(
+                                        &mut self.disk_shader_mode,
+                                        1,
+                                        "Mode 1: Ocean Metaballs",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.disk_shader_mode,
+                                        2,
+                                        "Mode 2: 48x26 Defrag",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.disk_shader_mode,
+                                        3,
+                                        "Mode 3: Vector Tunnel",
+                                    );
+                                    ui.checkbox(&mut self.disk_patterned, "Hatch Patterns");
+                                    if let Some(sel) = self.disk_selected_category {
+                                        hig_status_pill(ui, &format!("Filter: {}", sel.label()), accent);
+                                        if ui.small_button("Clear").clicked() {
+                                            self.disk_selected_category = None;
                                         }
+                                    }
+                                });
+                                ui.add_space(SPACE_SM);
+                                let shader_sz = Vec2::new(ui.available_width(), 280.0);
+                                let resp = self.embed_disk_shader_with_mode(
+                                    ui,
+                                    shader_sz,
+                                    self.disk_shader_mode,
+                                );
+
+                                if self.disk_shader_mode == 3 {
+                                    self.disk_hovered_category = None;
+                                } else {
+                                    let mut fracs = [0.0_f32; 7];
+                                    for c in &self.disk_report.categories {
+                                        fracs[c.category as usize] = c.share_fraction;
+                                    }
+                                    let elapsed = if self
+                                        .gaming_mode
+                                        .visual_throttle()
+                                        .background_shaders_paused
+                                    {
+                                        0.0
+                                    } else {
+                                        self.start_instant.elapsed().as_secs_f32()
+                                    };
+                                    let aspect =
+                                        resp.rect.width().max(1.0) / resp.rect.height().max(1.0);
+                                    let prog = if self.disk_scanning {
+                                        self.disk_scan_progress.max(0.05)
+                                    } else {
+                                        1.0
+                                    };
+                                    self.disk_hovered_category = resp.hover_pos().and_then(|pos| {
+                                        let nx = ((pos.x - resp.rect.min.x)
+                                            / resp.rect.width().max(1.0))
+                                        .clamp(0.0, 1.0);
+                                        let ny = ((pos.y - resp.rect.min.y)
+                                            / resp.rect.height().max(1.0))
+                                        .clamp(0.0, 1.0);
+                                        entry_at_normalized(
+                                            (nx, 1.0 - ny),
+                                            aspect,
+                                            self.disk_shader_mode as u32,
+                                            elapsed,
+                                            &fracs,
+                                            prog,
+                                        )
+                                    });
+                                    if let Some(hov) = self.disk_hovered_category {
+                                        if let Some(ct) = self
+                                            .disk_report
+                                            .categories
+                                            .iter()
+                                            .find(|c| c.category == hov)
+                                        {
+                                            resp.clone().on_hover_text(format!(
+                                                "{}: {:.1}% ({}, {} files) - click to filter",
+                                                hov.label(),
+                                                ct.share_fraction * 100.0,
+                                                format_bytes(ct.bytes),
+                                                ct.file_count
+                                            ));
+                                        }
+                                        if resp.clicked() {
+                                            self.disk_selected_category = Some(hov);
+                                        }
+                                    }
+                                }
+
+                                if let Some(sel) = self.disk_selected_category {
+                                    ui.add_space(SPACE_SM);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Filtered Subdirectories ({})",
+                                            sel.label()
+                                        ))
+                                        .strong(),
+                                    );
+                                    let sub_matches: Vec<_> = self
+                                        .disk_report
+                                        .root_node
+                                        .children
+                                        .iter()
+                                        .filter(|n| n.category == sel)
+                                        .take(8)
+                                        .collect();
+                                    if sub_matches.is_empty() {
                                         ui.label(
-                                            RichText::new(format!(
-                                                "{:.1}% · {} ({} files)",
-                                                cat.share_fraction * 100.0,
-                                                format_bytes(cat.bytes),
-                                                cat.file_count
-                                            ))
-                                            .font(FontId::proportional(TEXT_CAPTION))
+                                            RichText::new(
+                                                "No top-level subdirectories match this category.",
+                                            )
                                             .color(ui.visuals().weak_text_color()),
                                         );
-                                    });
-                            }
-                        });
-                        if let Some(sel) = self.disk_selected_category {
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("disk_filtered_subdirs_scroll")
+                                            .auto_shrink([false, true])
+                                            .max_height(120.0)
+                                            .show(ui, |ui| {
+                                                for node in sub_matches {
+                                                    ui.label(format!(
+                                                        "• {}: {} ({} files)",
+                                                        node.full_path,
+                                                        format_bytes(node.size),
+                                                        node.file_count
+                                                    ));
+                                                }
+                                            });
+                                    }
+                                }
+                            });
+
                             ui.add_space(SPACE_SM);
-                            ui.label(
-                                RichText::new(format!("Filtered Subdirectories ({})", sel.label()))
-                                    .strong(),
-                            );
-                            for node in self
-                                .disk_report
-                                .root_node
-                                .children
-                                .iter()
-                                .filter(|n| n.category == sel)
-                                .take(8)
-                            {
-                                ui.label(format!(
-                                    "• {} — {} ({} files)",
-                                    node.full_path,
-                                    format_bytes(node.size),
-                                    node.file_count
-                                ));
-                            }
-                        }
+                            hig_card(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        hig_card_header(
+                                            ui,
+                                            "History",
+                                            "Saved disk scan snapshots.",
+                                            accent,
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::TOP),
+                                        |ui| {
+                                            if ui.small_button("Save Snapshot").clicked() {
+                                                let _ = self.disk_store.save_disk_snapshot(
+                                                    &self.disk_report,
+                                                    Some("GUI Disk Scan"),
+                                                );
+                                                self.disk_snapshots = self
+                                                    .disk_store
+                                                    .list_disk_snapshots(None)
+                                                    .unwrap_or_default();
+                                            }
+                                        },
+                                    );
+                                });
+                                if let Some(latest) = self.disk_snapshots.first() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} saved · Latest #{}: {} ({} files)",
+                                            self.disk_snapshots.len(),
+                                            latest.id,
+                                            format_bytes(latest.total_bytes),
+                                            latest.total_files
+                                        ))
+                                        .font(FontId::proportional(TEXT_CAPTION))
+                                        .color(ui.visuals().weak_text_color()),
+                                    );
+                                    if let Some(ref diff) = self.disk_diff {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Diff #{} -> #{}: {:+} bytes",
+                                                diff.baseline_id,
+                                                diff.target_id,
+                                                diff.total_delta_bytes
+                                            ))
+                                            .font(FontId::proportional(TEXT_CAPTION))
+                                            .color(accent),
+                                        );
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("No snapshots saved yet.")
+                                            .font(FontId::proportional(TEXT_CAPTION))
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                }
+                            });
+                        });
+
+                        ui.add_space(SPACE_SM);
+
+                        // Right Pane: File Type + Largest Folders
+                        let right_w = ui.available_width().max(220.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(right_w);
+                            hig_card(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                hig_card_header(
+                                    ui,
+                                    "File Type",
+                                    "Click a category to highlight and filter subdirectories.",
+                                    accent,
+                                );
+                                egui::Grid::new("disk_filetype_summary_grid")
+                                    .num_columns(3)
+                                    .striped(true)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        for cat in &self.disk_report.categories {
+                                            let is_sel =
+                                                self.disk_selected_category == Some(cat.category);
+                                            let is_hov =
+                                                self.disk_hovered_category == Some(cat.category);
+                                            let col = srgb_to_color32(
+                                                cat.category.default_color_srgb(),
+                                            );
+                                            let lbl_txt =
+                                                RichText::new(cat.category.label()).color(col);
+                                            let lbl_txt = if is_sel || is_hov {
+                                                lbl_txt.strong()
+                                            } else {
+                                                lbl_txt
+                                            };
+                                            if ui.selectable_label(is_sel, lbl_txt).clicked() {
+                                                self.disk_selected_category = if is_sel {
+                                                    None
+                                                } else {
+                                                    Some(cat.category)
+                                                };
+                                            }
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.1}%",
+                                                    cat.share_fraction * 100.0
+                                                ))
+                                                .monospace(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} ({})",
+                                                    format_bytes(cat.bytes),
+                                                    cat.file_count
+                                                ))
+                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                .color(ui.visuals().weak_text_color()),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+
+                            ui.add_space(SPACE_SM);
+                            hig_card(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                hig_card_header(
+                                    ui,
+                                    "Largest Folders",
+                                    "Top directories consuming scanned storage.",
+                                    accent,
+                                );
+                                draw_disk_top_entries_list(
+                                    ui,
+                                    "Scan a directory to list top folders.",
+                                    "disk_top_dirs_scroll",
+                                    120.0,
+                                    &self.disk_report.top_directories,
+                                    8,
+                                    accent,
+                                );
+                            });
+                        });
                     });
                 } else if self.disk_subtab == DiskSubTab::Volumes {
                     hig_card(ui, |ui| {
@@ -9431,12 +11843,7 @@ impl GuiApp {
                                         "Block devices, filesystem type, SMART health, and quick file manager actions.",
                                     ),
                                 };
-                                hig_card_header(
-                                    ui,
-                                    insp_title,
-                                    insp_sub,
-                                    accent,
-                                );
+                                hig_card_header(ui, insp_title, insp_sub, accent);
                             });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::TOP),
@@ -9456,62 +11863,90 @@ impl GuiApp {
                             );
                         });
                         if self.storage_inspector_loading {
-                            ui.label("Inspecting physical storage devices...");
-                        }
-                        for dev in &self.storage_inspector {
-                            ui.horizontal_wrapped(|ui| {
-                                let mount_str = dev.mount_point.as_deref().unwrap_or("-");
-                                ui.label(
-                                    RichText::new(format!("{} [{}]", dev.model_name, dev.bsd_name))
-                                        .strong(),
-                                );
-                                hig_status_pill(ui, &dev.protocol, hig_blue(ui));
-                                let smart_col = if dev.smart_status.eq_ignore_ascii_case("Verified") {
-                                    hig_green(ui)
-                                } else {
-                                    hig_amber(ui)
-                                };
-                                hig_status_pill(
-                                    ui,
-                                    &format!("SMART: {}", dev.smart_status),
-                                    smart_col,
-                                );
-                                ui.label(format!(
-                                    "FS: {} · Free: {} / {} · Mount: {}",
-                                    dev.file_system.as_deref().unwrap_or("Unknown"),
-                                    format_bytes(dev.available_bytes),
-                                    format_bytes(dev.total_bytes),
-                                    mount_str
-                                ));
-                                if let Some(m) = &dev.mount_point {
-                                    if ui
-                                        .small_button(
-                                            HostPlatform::current().reveal_in_file_manager_label(),
-                                        )
-                                        .clicked()
-                                    {
-                                        if cfg!(target_os = "macos") {
-                                            let _ = std::process::Command::new("/usr/bin/open")
-                                                .args(["-R", m.as_str()])
-                                                .spawn();
-                                        } else if cfg!(target_os = "windows") {
-                                            let _ = std::process::Command::new("explorer")
-                                                .arg(m.as_str())
-                                                .spawn();
-                                        } else {
-                                            let _ = std::process::Command::new("xdg-open")
-                                                .arg(m.as_str())
-                                                .spawn();
-                                        }
+                            ui.label(
+                                RichText::new("Inspecting physical storage devices...")
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        } else if self.storage_inspector.is_empty() {
+                            ui.label(
+                                RichText::new("No physical storage devices reported.")
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("storage_inspector_scroll")
+                                .auto_shrink([false, true])
+                                .max_height(200.0)
+                                .show(ui, |ui| {
+                                    for dev in &self.storage_inspector {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let mount_str = dev.mount_point.as_deref().unwrap_or("-");
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} [{}]",
+                                                    dev.model_name, dev.bsd_name
+                                                ))
+                                                .strong(),
+                                            );
+                                            hig_status_pill(ui, &dev.protocol, hig_blue(ui));
+                                            let smart_col =
+                                                if dev.smart_status.eq_ignore_ascii_case("Verified")
+                                                {
+                                                    hig_green(ui)
+                                                } else {
+                                                    hig_amber(ui)
+                                                };
+                                            hig_status_pill(
+                                                ui,
+                                                &format!("SMART: {}", dev.smart_status),
+                                                smart_col,
+                                            );
+                                            ui.label(format!(
+                                                "FS: {} · Free: {} / {} · Mount: {}",
+                                                dev.file_system.as_deref().unwrap_or("Unknown"),
+                                                format_bytes(dev.available_bytes),
+                                                format_bytes(dev.total_bytes),
+                                                mount_str
+                                            ));
+                                            if let Some(m) = &dev.mount_point {
+                                                if ui
+                                                    .small_button(
+                                                        HostPlatform::current()
+                                                            .reveal_in_file_manager_label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if cfg!(target_os = "macos") {
+                                                        let _ = std::process::Command::new(
+                                                            "/usr/bin/open",
+                                                        )
+                                                        .args(["-R", m.as_str()])
+                                                        .spawn();
+                                                    } else if cfg!(target_os = "windows") {
+                                                        let _ =
+                                                            std::process::Command::new("explorer")
+                                                                .arg(m.as_str())
+                                                                .spawn();
+                                                    } else {
+                                                        let _ =
+                                                            std::process::Command::new("xdg-open")
+                                                                .arg(m.as_str())
+                                                                .spawn();
+                                                    }
+                                                }
+                                                if dev.is_ejectable && ui.small_button("Eject").clicked()
+                                                {
+                                                    let _ = std::process::Command::new(
+                                                        "/usr/sbin/diskutil",
+                                                    )
+                                                    .args(["eject", m.as_str()])
+                                                    .spawn();
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(SPACE_XS);
                                     }
-                                    if dev.is_ejectable && ui.small_button("Eject").clicked() {
-                                        let _ = std::process::Command::new("/usr/sbin/diskutil")
-                                            .args(["eject", m.as_str()])
-                                            .spawn();
-                                    }
-                                }
-                            });
-                            ui.add_space(SPACE_XS);
+                                });
                         }
                     });
                     ui.add_space(SPACE_SM);
@@ -9534,8 +11969,7 @@ impl GuiApp {
             });
     }
 
-    fn draw_flight_recorder_view(&mut self, ui: &mut egui::Ui, accent: Color32) -> bool {
-        let mut rules_changed = false;
+    fn draw_flight_recorder_view(&mut self, ui: &mut egui::Ui, accent: Color32) {
         hig_view_header(
             ui,
             "Flight Recorder & Timeline Replay",
@@ -9547,12 +11981,11 @@ impl GuiApp {
             .id_salt("flight_recorder_scroll")
             .max_height((ui.available_height() - 4.0).max(200.0))
             .show(ui, |ui| {
-                // Step 1: Capture or Load .nexustrace
                 hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     hig_card_header(
                         ui,
-                        "1. Capture or Load .nexustrace",
+                        "Capture or Load .nexustrace",
                         "Record portable compressed telemetry traces or open saved captures for offline inspection.",
                         accent,
                     );
@@ -9596,19 +12029,31 @@ impl GuiApp {
                             (self.trace_recorder.encoded_bytes() as f64) / (1024.0 * 1024.0);
                         let max_mib = (MAX_TRACE_BYTES as f64) / (1024.0 * 1024.0);
                         ui.label(format!(
-                            "Samples: {} · Size: {:.2} / {:.0} MiB · {}",
+                            "Samples: {} · Size: {:.2} / {:.0} MiB",
                             self.trace_recorder.sample_count(),
                             used_mib,
                             max_mib,
-                            self.trace_recorder.last_status
                         ));
                     });
-                    ui.add_space(6.0);
+                    if !self.trace_recorder.last_status.is_empty() {
+                        ui.add_space(SPACE_XS);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.trace_recorder.last_status)
+                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .color(ui.visuals().weak_text_color()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(SPACE_XS);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Trace Path:").strong());
+                        let path_w = (ui.available_width() - 280.0).clamp(180.0, 340.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.trace_path_input)
-                                .desired_width(300.0),
+                                .hint_text("Select or enter a .nexustrace file path...")
+                                .desired_width(path_w),
                         );
                         if ui.button("Load Trace").clicked()
                             && !self.trace_path_input.trim().is_empty()
@@ -9628,7 +12073,7 @@ impl GuiApp {
                         }
                     });
                     if !self.trace_saved_files.is_empty() {
-                        ui.add_space(4.0);
+                        ui.add_space(SPACE_XS);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Saved Traces:").strong());
                             for path in self.trace_saved_files.clone().into_iter().take(6) {
@@ -9651,75 +12096,90 @@ impl GuiApp {
                     }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(SPACE_SM);
 
-                // Step 2: Scrub & Compare Timeline
                 hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     hig_card_header(
                         ui,
-                        "2. Scrub & Compare Timeline",
+                        "Scrub & Compare Timeline",
                         "Pause live updates to scrub recent frames or diff against your saved baseline snapshot.",
                         accent,
                     );
-                    ui.horizontal_wrapped(|ui| {
-                        let max_idx = self.flight_recorder.len().saturating_sub(1);
-                        let mut cur_idx = self.scrub_index.unwrap_or(max_idx);
-                        if self.scrub_index.is_some() {
-                            hig_status_pill(ui, "Scrubbing History", hig_amber(ui));
-                        } else {
-                            hig_status_pill(ui, "Live Stream", hig_green(ui));
-                        }
-                        ui.label(format!(
-                            "Retained Frames: {} · Frame:",
-                            self.flight_recorder.len()
-                        ));
-                        if ui
-                            .add(egui::Slider::new(&mut cur_idx, 0..=max_idx))
-                            .changed()
-                        {
-                            self.scrub_index = Some(cur_idx);
-                            if let Some(f) = self.flight_recorder.get(cur_idx) {
-                                self.snapshot = Arc::clone(f);
-                                self.refresh_page_view(false);
+                    if self.flight_recorder.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No retained frames yet. Telemetry frames appear as live sampling runs.",
+                            )
+                            .color(ui.visuals().weak_text_color()),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            let max_idx = self.flight_recorder.len().saturating_sub(1);
+                            let mut cur_idx = self.scrub_index.unwrap_or(max_idx);
+                            if self.scrub_index.is_some() {
+                                hig_status_pill(ui, "Scrubbing History", hig_amber(ui));
+                            } else {
+                                hig_status_pill(ui, "Live Stream", hig_green(ui));
                             }
-                        }
-                        if ui.button("Resume Live").clicked() {
-                            self.scrub_index = None;
-                            if let Some(last) = self.flight_recorder.last() {
-                                self.snapshot = Arc::clone(last);
-                                self.refresh_page_view(false);
+                            ui.label(format!(
+                                "Retained Frames: {} · Frame:",
+                                self.flight_recorder.len()
+                            ));
+                            if ui
+                                .add(egui::Slider::new(&mut cur_idx, 0..=max_idx))
+                                .changed()
+                            {
+                                self.scrub_index = Some(cur_idx);
+                                if let Some(f) = self.flight_recorder.get(cur_idx) {
+                                    self.snapshot = Arc::clone(f);
+                                    self.refresh_page_view(false);
+                                }
                             }
-                        }
-                        if ui.button("Capture & Diff Now").clicked() {
-                            if let Some(base) = &self.baseline_snapshot {
-                                let diff = SnapshotDiffer::diff(base, &self.snapshot);
-                                self.last_diff_summary = format!(
-                                    "Diff Gen #{} to #{}: dCPU={:+.1}%, Spawned={}, Terminated={}, Modified={}",
-                                    diff.baseline_generation,
-                                    diff.target_generation,
-                                    diff.cpu_percent_delta.unwrap_or(0.0),
-                                    diff.spawned_processes.len(),
-                                    diff.terminated_processes.len(),
-                                    diff.modified_processes.len()
-                                );
+                            if ui.button("Resume Live").clicked() {
+                                self.scrub_index = None;
+                                if let Some(last) = self.flight_recorder.back() {
+                                    self.snapshot = Arc::clone(last);
+                                    self.refresh_page_view(false);
+                                }
                             }
-                            let _ = self
-                                .snapshot_db
-                                .save_snapshot("User Capture", &self.snapshot);
-                            self.baseline_snapshot = Some(Arc::clone(&self.snapshot));
-                        }
-                    });
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&self.last_diff_summary).color(accent));
+                            if ui.button("Capture & Diff Now").clicked() {
+                                if let Some(base) = &self.baseline_snapshot {
+                                    let diff = SnapshotDiffer::diff(base, &self.snapshot);
+                                    self.last_diff_summary = format!(
+                                        "Diff Gen #{} to #{}: dCPU={:+.1}%, Spawned={}, Terminated={}, Modified={}",
+                                        diff.baseline_generation,
+                                        diff.target_generation,
+                                        diff.cpu_percent_delta.unwrap_or(0.0),
+                                        diff.spawned_processes.len(),
+                                        diff.terminated_processes.len(),
+                                        diff.modified_processes.len()
+                                    );
+                                }
+                                let _ = self
+                                    .snapshot_db
+                                    .save_snapshot("User Capture", &self.snapshot);
+                                self.baseline_snapshot = Some(Arc::clone(&self.snapshot));
+                            }
+                        });
+                    }
+                    if !self.last_diff_summary.is_empty() {
+                        ui.add_space(SPACE_XS);
+                        ui.add(
+                            egui::Label::new(RichText::new(&self.last_diff_summary).color(accent))
+                                .wrap(),
+                        );
+                    }
 
                     if let Some(player) = &mut self.trace_player {
                         player.tick();
                         let dur = player.duration_seconds().max(0.001);
                         let mut t = player.playback_elapsed();
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_SM);
                         ui.separator();
+                        ui.add_space(SPACE_XS);
                         ui.horizontal_wrapped(|ui| {
+                            hig_status_pill(ui, "Replay Active", hig_purple(ui));
                             ui.label(
                                 RichText::new("Loaded .nexustrace Replay (Decoupled from Live DB/Alerts)")
                                     .strong(),
@@ -9751,96 +12211,23 @@ impl GuiApp {
                         if let Some(sample) = player.current_sample() {
                             let e_avg = mean_opt(&sample.e_core_loads);
                             let p_avg = mean_opt(&sample.p_core_loads);
-                            ui.label(format!(
-                                "Machine: {} ({}) · E-Avg: {} · P-Avg: {} · GPU: {} · Pkg: {} · MaxTemp: {}",
-                                player.trace.machine_name,
-                                player.trace.os_version,
-                                fmt_opt(e_avg, "%"),
-                                fmt_opt(p_avg, "%"),
-                                fmt_opt(sample.gpu_load_percent, "%"),
-                                fmt_opt(sample.package_watts, "W"),
-                                fmt_opt(sample.max_thermal_celsius, "C"),
-                            ));
-                        }
-                    }
-                });
-
-                ui.add_space(10.0);
-
-                // Step 3: Watchdog Rules
-                hig_card(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    hig_card_header(
-                        ui,
-                        "3. Watchdog Rules",
-                        "Create persistent process patterns that automatically adjust priority or trigger alerts.",
-                        accent,
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Process Pattern:").strong());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.new_rule_pattern)
-                                .desired_width(170.0),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut self.new_rule_cpu_threshold, 0.5..=95.0)
-                                .text("CPU % Threshold"),
-                        );
-                        if ui.button("Add Rule & Persist").clicked() {
-                            let id = format!("rule.{}", self.rules_engine.rules.len() + 1);
-                            self.rules_engine.add_rule(ProcessRule {
-                                id: CompactString::from(id),
-                                process_pattern: CompactString::from(self.new_rule_pattern.as_str()),
-                                cpu_percent_threshold: Some(self.new_rule_cpu_threshold),
-                                target_priority: Some(10),
-                                ..Default::default()
-                            });
-                            rules_changed = true;
-                        }
-                    });
-                    ui.add_space(6.0);
-                    let events = self
-                        .rules_engine
-                        .evaluate_snapshot(&self.snapshot, now_unix_ms());
-                    let reclaim_candidates = self.mem_reclaim.candidates(&self.snapshot, 5);
-                    ui.horizontal_wrapped(|ui| {
-                        hig_status_pill(
-                            ui,
-                            &format!("Persisted Rules: {}", self.rules_engine.rules.len()),
-                            hig_blue(ui),
-                        );
-                        hig_status_pill(
-                            ui,
-                            &format!("Active Triggers: {}", events.len()),
-                            if events.is_empty() {
-                                hig_green(ui)
-                            } else {
-                                hig_amber(ui)
-                            },
-                        );
-                        hig_status_pill(
-                            ui,
-                            &format!("Memory Reclaim Candidates: {}", reclaim_candidates.len()),
-                            hig_purple(ui),
-                        );
-                    });
-                    if !events.is_empty() {
-                        ui.add_space(6.0);
-                        for ev in events.iter().take(8) {
-                            ui.label(format!(
-                                "• [{}] PID {} (token={}) {:?} › target nice {:?}",
-                                ev.rule_id,
-                                ev.process_key.pid,
-                                ev.process_key.creation_token_us,
-                                ev.process_name,
-                                ev.target_priority
-                            ));
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "Machine: {} ({}) · E-Avg: {} · P-Avg: {} · GPU: {} · Pkg: {} · MaxTemp: {}",
+                                    player.trace.machine_name,
+                                    player.trace.os_version,
+                                    fmt_opt(e_avg, "%"),
+                                    fmt_opt(p_avg, "%"),
+                                    fmt_opt(sample.gpu_load_percent, "%"),
+                                    fmt_opt(sample.package_watts, "W"),
+                                    fmt_opt(sample.max_thermal_celsius, "C"),
+                                ))
+                                .wrap(),
+                            );
                         }
                     }
                 });
             });
-
-        rules_changed
     }
 
     fn draw_benchmarks_view(&mut self, ui: &mut egui::Ui, accent: Color32) {
@@ -9886,268 +12273,691 @@ impl GuiApp {
         let raw_6 = [cpu_s, cpu_m, gpu_c, gpu_g, disk_r, disk_w];
         let ratios = benchmark_ratios(&raw_6, &DEFAULT_NEXUS_BASELINE);
         let score = nexus_score(&ratios);
+        let mut requested_suites: Option<Vec<BenchmarkCategory>> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("benchmarks_scroll")
-            .max_height((ui.available_height() - 4.0).max(200.0))
-            .show(ui, |ui| {
-                // Hero NexusScore Comparison Card
-                hig_card(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("Composite NexusScore")
-                                    .font(FontId::proportional(TEXT_BODY))
-                                    .strong()
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                            ui.label(
-                                RichText::new(format!("{score}"))
-                                    .font(FontId::new(30.0, FontFamily::Name("led".into())))
-                                    .color(accent),
-                            );
-                            ui.label(
-                                RichText::new("100 = Reference Baseline · 300 Max")
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        });
-                        ui.add_space(SPACE_LG);
-                        ui.vertical(|ui| {
-                            ui.set_min_width((ui.available_width() - 210.0).max(280.0));
-                            ui.horizontal_wrapped(|ui| {
-                                if !running {
-                                    if ui.button("Run CPU (5s+5s)").clicked() {
-                                        self.launch_benchmark_worker(vec![BenchmarkCategory::CPU]);
+        let content_h = (ui.available_height() - 4.0).max(240.0);
+        let avail_w = ui.available_width().max(440.0);
+        let rail_w = 210.0_f32.min((avail_w * 0.34).max(175.0));
+
+        ui.allocate_ui_with_layout(
+            Vec2::new(avail_w, content_h),
+            egui::Layout::left_to_right(egui::Align::TOP),
+            |ui| {
+                // Left ~210px Sub-Tab Rail
+                ui.allocate_ui_with_layout(
+                    Vec2::new(rail_w, content_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("bench_master_rail_scroll")
+                            .max_height(content_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(rail_w);
+                                for tab in BenchmarkSubTab::ALL {
+                                    let selected = self.benchmark_subtab == tab;
+                                    let (tab_col, readout) = match tab {
+                                        BenchmarkSubTab::OverallScore => {
+                                            (accent, format!("{score}"))
+                                        }
+                                        BenchmarkSubTab::Cpu => (
+                                            hig_blue(ui),
+                                            if cpu_m > 0.0 {
+                                                format!("{} Mops", six_character_ratio(cpu_m))
+                                            } else {
+                                                "—".to_string()
+                                            },
+                                        ),
+                                        BenchmarkSubTab::Gpu => (
+                                            hig_purple(ui),
+                                            if gpu_c > 0.0 {
+                                                format!("{} GF", six_character_ratio(gpu_c))
+                                            } else {
+                                                "—".to_string()
+                                            },
+                                        ),
+                                        BenchmarkSubTab::Disk => (
+                                            hig_amber(ui),
+                                            if disk_r > 0.0 {
+                                                format!("{} MB/s", six_character_ratio(disk_r))
+                                            } else {
+                                                "—".to_string()
+                                            },
+                                        ),
+                                        BenchmarkSubTab::Internet => (
+                                            hig_green(ui),
+                                            if net_d > 0.0 {
+                                                format!("{} Mbps", six_character_ratio(net_d))
+                                            } else {
+                                                "—".to_string()
+                                            },
+                                        ),
+                                    };
+                                    let fill = if selected {
+                                        Color32::from_rgba_unmultiplied(
+                                            tab_col.r(),
+                                            tab_col.g(),
+                                            tab_col.b(),
+                                            if ui.visuals().dark_mode { 38 } else { 26 },
+                                        )
+                                    } else {
+                                        ui.visuals().extreme_bg_color
+                                    };
+                                    let stroke = if selected {
+                                        Stroke::new(
+                                            1.25,
+                                            Color32::from_rgba_unmultiplied(
+                                                tab_col.r(),
+                                                tab_col.g(),
+                                                tab_col.b(),
+                                                160,
+                                            ),
+                                        )
+                                    } else {
+                                        ui.visuals().widgets.noninteractive.bg_stroke
+                                    };
+                                    let resp = egui::Frame::new()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width((rail_w - 22.0).max(140.0));
+                                            ui.horizontal(|ui| {
+                                                let (dot_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(6.0, 14.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                if selected {
+                                                    ui.painter().rect_filled(
+                                                        dot_rect,
+                                                        CornerRadius::same(3),
+                                                        tab_col,
+                                                    );
+                                                } else {
+                                                    ui.painter().circle_filled(
+                                                        dot_rect.center(),
+                                                        3.0,
+                                                        tab_col,
+                                                    );
+                                                }
+                                                ui.label(
+                                                    RichText::new(tab.label())
+                                                        .font(FontId::proportional(TEXT_BODY))
+                                                        .strong()
+                                                        .color(if selected {
+                                                            ui.visuals().strong_text_color()
+                                                        } else {
+                                                            ui.visuals().text_color()
+                                                        }),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(readout)
+                                                                .font(FontId::proportional(
+                                                                    TEXT_CAPTION,
+                                                                ))
+                                                                .strong()
+                                                                .color(tab_col),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if resp.clicked() {
+                                        self.benchmark_subtab = tab;
+                                        self.bench_history_filter = tab.category();
                                     }
-                                    if ui.button("Run GPU (Compute+GFX)").clicked() {
-                                        self.launch_benchmark_worker(vec![BenchmarkCategory::GPU]);
-                                    }
-                                    if ui.button("Run Disk (F_NOCACHE)").clicked() {
-                                        self.launch_benchmark_worker(vec![BenchmarkCategory::Disk]);
-                                    }
-                                    if ui.button("Run Internet").clicked() {
-                                        self.launch_benchmark_worker(vec![
-                                            BenchmarkCategory::Internet,
-                                        ]);
-                                    }
-                                    if ui.button("Run All 4 Suites").clicked() {
-                                        self.launch_benchmark_worker(
-                                            BenchmarkCategory::ALL.to_vec(),
+                                    ui.add_space(SPACE_XS);
+                                }
+                            });
+                    },
+                );
+
+                ui.add_space(SPACE_SM);
+
+                // Right Centered Detail Canvas
+                let detail_w = ui.available_width().max(260.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(detail_w, content_h),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("bench_detail_scroll")
+                            .max_height(content_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let canvas_w = (detail_w - 8.0).clamp(260.0, 820.0);
+                                ui.set_max_width(canvas_w);
+                                ui.set_min_width(canvas_w.min(detail_w - 8.0));
+
+                                let active_tab = self.benchmark_subtab;
+                                let suite_col = match active_tab {
+                                    BenchmarkSubTab::OverallScore => accent,
+                                    BenchmarkSubTab::Cpu => hig_blue(ui),
+                                    BenchmarkSubTab::Gpu => hig_purple(ui),
+                                    BenchmarkSubTab::Disk => hig_amber(ui),
+                                    BenchmarkSubTab::Internet => hig_green(ui),
+                                };
+
+                                // Selected Suite Gauges / Readouts + Single Start/Cancel + Progress
+                                hig_card(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            hig_card_header(
+                                                ui,
+                                                active_tab.label(),
+                                                active_tab.subtitle(),
+                                                suite_col,
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::TOP),
+                                            |ui| {
+                                                if !running {
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("Start")
+                                                                .strong()
+                                                                .color(suite_col),
+                                                        )
+                                                        .on_hover_text(if active_tab == BenchmarkSubTab::OverallScore {
+                                                            "Run all 4 benchmark suites"
+                                                        } else {
+                                                            "Run this benchmark suite"
+                                                        })
+                                                        .clicked()
+                                                    {
+                                                        requested_suites = Some(active_tab.suites());
+                                                    }
+                                                } else if ui
+                                                    .button(
+                                                        RichText::new("Cancel")
+                                                            .strong()
+                                                            .color(hig_red(ui)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.bench_cancel
+                                                        .store(true, AtomicOrdering::Relaxed);
+                                                }
+                                                let status_col = if running {
+                                                    hig_blue(ui)
+                                                } else if status == "Completed" {
+                                                    hig_green(ui)
+                                                } else {
+                                                    hig_gray(ui)
+                                                };
+                                                hig_status_pill(
+                                                    ui,
+                                                    &format!("{active_suite}: {status}"),
+                                                    status_col,
+                                                );
+                                            },
+                                        );
+                                    });
+
+                                    if running {
+                                        ui.add_space(SPACE_XS);
+                                        ui.add(
+                                            egui::ProgressBar::new(progress)
+                                                .text(format!("{active_suite}: {status}"))
+                                                .show_percentage(),
                                         );
                                     }
-                                } else if ui.button("Cancel Benchmark").clicked() {
-                                    self.bench_cancel.store(true, AtomicOrdering::Relaxed);
-                                }
+
+                                    ui.add_space(SPACE_SM);
+
+                                    let draw_metric_gauge =
+                                        |ui: &mut egui::Ui,
+                                         lbl: &str,
+                                         val_str: String,
+                                         ratio: Option<f64>,
+                                         col: Color32| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{lbl}: {val_str}"))
+                                                        .strong(),
+                                                );
+                                                if let Some(r) = ratio {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            hig_status_pill(
+                                                                ui,
+                                                                &format!("{r:.2}x ref"),
+                                                                col,
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            if let Some(r) = ratio {
+                                                ui.add_space(4.0);
+                                                draw_hig_progress_bar(
+                                                    ui,
+                                                    ui.available_width(),
+                                                    8.0,
+                                                    (r / 3.0).clamp(0.0, 1.0) as f32,
+                                                    col,
+                                                );
+                                            }
+                                        };
+
+                                    match active_tab {
+                                        BenchmarkSubTab::OverallScore => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{score}"))
+                                                        .font(FontId::new(
+                                                            34.0,
+                                                            FontFamily::Name("led".into()),
+                                                        ))
+                                                        .color(accent),
+                                                );
+                                                ui.add_space(SPACE_MD);
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new("100 = Reference Baseline · 300 Max")
+                                                            .font(FontId::proportional(TEXT_CAPTION))
+                                                            .color(ui.visuals().weak_text_color()),
+                                                    );
+                                                    if score > 0 {
+                                                        hig_status_pill(
+                                                            ui,
+                                                            &format!(
+                                                                "{:.2}x Reference Baseline",
+                                                                (score as f64) / 100.0
+                                                            ),
+                                                            accent,
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(SPACE_SM);
+                                            let gauge_w = ui.available_width().max(180.0);
+                                            let (g_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(gauge_w, 16.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let painter = ui.painter_at(g_rect);
+                                            let track = if ui.visuals().dark_mode {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+                                            };
+                                            painter.rect_filled(
+                                                g_rect,
+                                                CornerRadius::same(6),
+                                                track,
+                                            );
+                                            let fill_frac =
+                                                (score.clamp(0, 300) as f32 / 300.0).clamp(0.0, 1.0);
+                                            if fill_frac > 0.005 {
+                                                painter.rect_filled(
+                                                    Rect::from_min_size(
+                                                        g_rect.min,
+                                                        Vec2::new(
+                                                            g_rect.width() * fill_frac,
+                                                            g_rect.height(),
+                                                        ),
+                                                    ),
+                                                    CornerRadius::same(6),
+                                                    accent,
+                                                );
+                                            }
+                                            let baseline_x =
+                                                g_rect.min.x + g_rect.width() * (100.0 / 300.0);
+                                            painter.line_segment(
+                                                [
+                                                    Pos2::new(baseline_x, g_rect.min.y - 2.0),
+                                                    Pos2::new(baseline_x, g_rect.max.y + 2.0),
+                                                ],
+                                                Stroke::new(2.0, hig_amber(ui)),
+                                            );
+                                            ui.add_space(SPACE_MD);
+                                            egui::Grid::new("bench_overall_summary_grid")
+                                                .num_columns(3)
+                                                .striped(true)
+                                                .spacing([16.0, 6.0])
+                                                .show(ui, |ui| {
+                                                    ui.label(RichText::new("Suite").strong());
+                                                    ui.label(RichText::new("Primary").strong());
+                                                    ui.label(RichText::new("Secondary").strong());
+                                                    ui.end_row();
+                                                    ui.label("CPU");
+                                                    ui.label(format!("{} Mops/s (1T)", six_character_ratio(cpu_s)));
+                                                    ui.label(format!("{} Mops/s (MT)", six_character_ratio(cpu_m)));
+                                                    ui.end_row();
+                                                    ui.label("GPU");
+                                                    ui.label(format!("{} GFLOPS (Compute)", six_character_ratio(gpu_c)));
+                                                    ui.label(format!("{} GFLOPS (Graphics)", six_character_ratio(gpu_g)));
+                                                    ui.end_row();
+                                                    ui.label("Disk");
+                                                    ui.label(format!("{} MB/s (Read)", six_character_ratio(disk_r)));
+                                                    ui.label(format!("{} MB/s (Write)", six_character_ratio(disk_w)));
+                                                    ui.end_row();
+                                                    ui.label("Internet");
+                                                    ui.label(format!("{} Mbps (Down)", six_character_ratio(net_d)));
+                                                    ui.label(format!("{} Mbps (Up)", six_character_ratio(net_u)));
+                                                    ui.end_row();
+                                                });
+                                        }
+                                        BenchmarkSubTab::Cpu => {
+                                            draw_metric_gauge(
+                                                ui,
+                                                "Single-Core",
+                                                format!("{} Mops/s", six_character_ratio(cpu_s)),
+                                                Some(ratios[0]),
+                                                hig_blue(ui),
+                                            );
+                                            ui.add_space(SPACE_SM);
+                                            draw_metric_gauge(
+                                                ui,
+                                                "Multi-Core",
+                                                format!("{} Mops/s", six_character_ratio(cpu_m)),
+                                                Some(ratios[1]),
+                                                hig_green(ui),
+                                            );
+                                        }
+                                        BenchmarkSubTab::Gpu => {
+                                            draw_metric_gauge(
+                                                ui,
+                                                "Compute Shader",
+                                                format!("{} GFLOPS", six_character_ratio(gpu_c)),
+                                                Some(ratios[2]),
+                                                hig_purple(ui),
+                                            );
+                                            ui.add_space(SPACE_SM);
+                                            draw_metric_gauge(
+                                                ui,
+                                                "Graphics Raster",
+                                                format!("{} GFLOPS", six_character_ratio(gpu_g)),
+                                                Some(ratios[3]),
+                                                hig_green(ui),
+                                            );
+                                        }
+                                        BenchmarkSubTab::Disk => {
+                                            draw_metric_gauge(
+                                                ui,
+                                                "Sequential Read",
+                                                format!("{} MB/s", six_character_ratio(disk_r)),
+                                                Some(ratios[4]),
+                                                hig_amber(ui),
+                                            );
+                                            ui.add_space(SPACE_SM);
+                                            draw_metric_gauge(
+                                                ui,
+                                                "Sequential Write",
+                                                format!("{} MB/s", six_character_ratio(disk_w)),
+                                                Some(ratios[5]),
+                                                hig_green(ui),
+                                            );
+                                        }
+                                        BenchmarkSubTab::Internet => {
+                                            let max_net = net_d.max(net_u).max(100.0);
+                                            draw_metric_gauge(
+                                                ui,
+                                                "Download",
+                                                format!("{} Mbps", six_character_ratio(net_d)),
+                                                Some((net_d / max_net) * 3.0),
+                                                hig_green(ui),
+                                            );
+                                            ui.add_space(SPACE_SM);
+                                            draw_metric_gauge(
+                                                ui,
+                                                "Upload",
+                                                format!("{} Mbps", six_character_ratio(net_u)),
+                                                Some((net_u / max_net) * 3.0),
+                                                hig_blue(ui),
+                                            );
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(SPACE_MD);
+
+                                // Structured Recent Benchmark History Table filtered to active tab
+                                // (with `All` available under `OverallScore`)
+                                hig_card(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.vertical(|ui| {
+                                            hig_card_header(
+                                                ui,
+                                                "Recent Benchmark History",
+                                                "Persisted runs stored locally (up to 100 entries per category).",
+                                                accent,
+                                            );
+                                        });
+                                        if active_tab == BenchmarkSubTab::OverallScore {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::TOP),
+                                                |ui| {
+                                                    for (filter_val, lbl) in [
+                                                        (
+                                                            Some(BenchmarkCategory::Internet),
+                                                            "Network",
+                                                        ),
+                                                        (Some(BenchmarkCategory::Disk), "Disk"),
+                                                        (Some(BenchmarkCategory::GPU), "GPU"),
+                                                        (Some(BenchmarkCategory::CPU), "CPU"),
+                                                        (None, "All"),
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                self.bench_history_filter
+                                                                    == filter_val,
+                                                                lbl,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.bench_history_filter = filter_val;
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
+
+                                    let effective_filter = match active_tab.category() {
+                                        Some(cat) => Some(cat),
+                                        None => self.bench_history_filter,
+                                    };
+                                    let st = self
+                                        .bench_state
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let cats_to_show: &[BenchmarkCategory] = match effective_filter {
+                                        Some(c) => std::slice::from_ref(match c {
+                                            BenchmarkCategory::CPU => &BenchmarkCategory::CPU,
+                                            BenchmarkCategory::GPU => &BenchmarkCategory::GPU,
+                                            BenchmarkCategory::Disk => &BenchmarkCategory::Disk,
+                                            BenchmarkCategory::Internet => {
+                                                &BenchmarkCategory::Internet
+                                            }
+                                        }),
+                                        None => &BenchmarkCategory::ALL,
+                                    };
+
+                                    let mut rows: Vec<(
+                                        BenchmarkCategory,
+                                        i64,
+                                        f64,
+                                        f64,
+                                        Option<f64>,
+                                        String,
+                                    )> = Vec::new();
+                                    for &cat in cats_to_show {
+                                        let entries = st.history.entries(cat);
+                                        for (idx, e) in entries.iter().take(15).enumerate() {
+                                            let delta_pct = entries.get(idx + 1).and_then(|prev| {
+                                                if prev.left > 0.0
+                                                    && prev.left.is_finite()
+                                                    && e.left.is_finite()
+                                                {
+                                                    Some(((e.left - prev.left) / prev.left) * 100.0)
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                            rows.push((
+                                                cat,
+                                                e.recorded_at,
+                                                e.left,
+                                                e.right,
+                                                delta_pct,
+                                                e.note.clone(),
+                                            ));
+                                        }
+                                    }
+                                    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+                                    rows.truncate(25);
+
+                                    if rows.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "No saved benchmark runs yet. Click Start above to record baseline history.",
+                                            )
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    } else {
+                                        egui::ScrollArea::horizontal()
+                                            .id_salt("bench_history_table_scroll")
+                                            .show(ui, |ui| {
+                                                egui::Grid::new("bench_history_table")
+                                                    .num_columns(6)
+                                                    .striped(true)
+                                                    .spacing([14.0, 6.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new("Category").strong(),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("Timestamp").strong(),
+                                                        );
+                                                        ui.label(RichText::new("Primary").strong());
+                                                        ui.label(
+                                                            RichText::new("Secondary").strong(),
+                                                        );
+                                                        ui.label(RichText::new("Delta").strong());
+                                                        ui.label(RichText::new("Note").strong());
+                                                        ui.end_row();
+                                                        for (cat, ts, left, right, delta, note) in
+                                                            rows
+                                                        {
+                                                            let (cat_lbl, cat_col, p_unit, s_unit) =
+                                                                match cat {
+                                                                    BenchmarkCategory::CPU => (
+                                                                        "CPU",
+                                                                        hig_blue(ui),
+                                                                        "Mops/s",
+                                                                        "Mops/s",
+                                                                    ),
+                                                                    BenchmarkCategory::GPU => (
+                                                                        "GPU",
+                                                                        hig_purple(ui),
+                                                                        "GFLOPS",
+                                                                        "GFLOPS",
+                                                                    ),
+                                                                    BenchmarkCategory::Disk => (
+                                                                        "Disk",
+                                                                        hig_amber(ui),
+                                                                        "MB/s",
+                                                                        "MB/s",
+                                                                    ),
+                                                                    BenchmarkCategory::Internet => (
+                                                                        "Network",
+                                                                        hig_green(ui),
+                                                                        "Mbps",
+                                                                        "Mbps",
+                                                                    ),
+                                                                };
+                                                            hig_status_pill(ui, cat_lbl, cat_col);
+                                                            ui.label(format_unix_timestamp_utc(ts));
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} {p_unit}",
+                                                                    six_character_ratio(left)
+                                                                ))
+                                                                .strong(),
+                                                            );
+                                                            ui.label(format!(
+                                                                "{} {s_unit}",
+                                                                six_character_ratio(right)
+                                                            ));
+                                                            match delta {
+                                                                Some(d) if d >= 0.5 => {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "+{d:.1}%"
+                                                                        ))
+                                                                        .strong()
+                                                                        .color(hig_green(ui)),
+                                                                    );
+                                                                }
+                                                                Some(d) if d <= -0.5 => {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{d:.1}%"
+                                                                        ))
+                                                                        .strong()
+                                                                        .color(hig_red(ui)),
+                                                                    );
+                                                                }
+                                                                Some(d) => {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{d:+.1}%"
+                                                                        ))
+                                                                        .color(
+                                                                            ui.visuals()
+                                                                                .weak_text_color(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                None => {
+                                                                    ui.label(
+                                                                        RichText::new("--").color(
+                                                                            ui.visuals()
+                                                                                .weak_text_color(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(note)
+                                                                    .font(FontId::proportional(
+                                                                        TEXT_CAPTION,
+                                                                    ))
+                                                                    .color(
+                                                                        ui.visuals()
+                                                                            .weak_text_color(),
+                                                                    ),
+                                                            );
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                            });
+                                    }
+                                });
                             });
-                            ui.add_space(SPACE_SM);
-                            ui.horizontal(|ui| {
-                                let status_col = if running {
-                                    hig_blue(ui)
-                                } else if status == "Completed" {
-                                    hig_green(ui)
-                                } else {
-                                    hig_gray(ui)
-                                };
-                                hig_status_pill(
-                                    ui,
-                                    &format!("{active_suite} · {status}"),
-                                    status_col,
-                                );
-                                if score > 0 {
-                                    hig_status_pill(
-                                        ui,
-                                        &format!("{:.2}x Reference Baseline", (score as f64) / 100.0),
-                                        accent,
-                                    );
-                                }
-                            });
-                            ui.add_space(SPACE_SM);
+                    },
+                );
+            },
+        );
 
-                            // Visual 100 = Baseline comparison gauge bar (0..300)
-                            let gauge_w = ui.available_width().max(180.0);
-                            let (g_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(gauge_w, 16.0),
-                                egui::Sense::hover(),
-                            );
-                            let painter = ui.painter_at(g_rect);
-                            let track = if ui.visuals().dark_mode {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-                            } else {
-                                Color32::from_rgba_unmultiplied(15, 23, 42, 18)
-                            };
-                            painter.rect_filled(g_rect, CornerRadius::same(6), track);
-                            let fill_frac = (score.clamp(0, 300) as f32 / 300.0).clamp(0.0, 1.0);
-                            if fill_frac > 0.005 {
-                                painter.rect_filled(
-                                    Rect::from_min_size(
-                                        g_rect.min,
-                                        Vec2::new(g_rect.width() * fill_frac, g_rect.height()),
-                                    ),
-                                    CornerRadius::same(6),
-                                    accent,
-                                );
-                            }
-                            let baseline_x = g_rect.min.x + g_rect.width() * (100.0 / 300.0);
-                            painter.line_segment(
-                                [
-                                    Pos2::new(baseline_x, g_rect.min.y - 2.0),
-                                    Pos2::new(baseline_x, g_rect.max.y + 2.0),
-                                ],
-                                Stroke::new(2.0, hig_amber(ui)),
-                            );
-                            if running {
-                                ui.add_space(SPACE_XS);
-                                ui.add(egui::ProgressBar::new(progress).show_percentage());
-                            }
-                        });
-                    });
-                });
-
-                ui.add_space(SPACE_MD);
-
-                // 4 Category Cards with plain-English relative multipliers
-                ui.columns(4, |cols| {
-                    hig_card(&mut cols[0], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(ui, "Processor (CPU)", "SplitMix64 throughput (Mops/s)", accent);
-                        ui.label(
-                            RichText::new(format!("Single: {} Mops/s", six_character_ratio(cpu_s)))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!("{:.2}x Reference Single-Core", ratios[0]))
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(hig_blue(ui)),
-                        );
-                        ui.add_space(SPACE_XS);
-                        ui.label(
-                            RichText::new(format!("Multi: {} Mops/s", six_character_ratio(cpu_m)))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!("{:.2}x Reference Multi-Core", ratios[1]))
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(hig_green(ui)),
-                        );
-                    });
-                    hig_card(&mut cols[1], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(ui, "Graphics (GPU)", "Offscreen Metal/wgpu (GFLOPS/s)", accent);
-                        ui.label(
-                            RichText::new(format!(
-                                "Compute: {} GFLOPS",
-                                six_character_ratio(gpu_c)
-                            ))
-                            .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!("{:.2}x Reference Compute", ratios[2]))
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(hig_blue(ui)),
-                        );
-                        ui.add_space(SPACE_XS);
-                        ui.label(
-                            RichText::new(format!(
-                                "Graphics: {} GFLOPS",
-                                six_character_ratio(gpu_g)
-                            ))
-                            .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!("{:.2}x Reference Graphics", ratios[3]))
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(hig_green(ui)),
-                        );
-                    });
-                    hig_card(&mut cols[2], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(ui, "Storage (Disk)", "Uncached F_NOCACHE (MB/s)", accent);
-                        ui.label(
-                            RichText::new(format!("Read: {} MB/s", six_character_ratio(disk_r)))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!("{:.2}x Reference Read", ratios[4]))
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(hig_blue(ui)),
-                        );
-                        ui.add_space(SPACE_XS);
-                        ui.label(
-                            RichText::new(format!("Write: {} MB/s", six_character_ratio(disk_w)))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(format!("{:.2}x Reference Write", ratios[5]))
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(hig_green(ui)),
-                        );
-                    });
-                    hig_card(&mut cols[3], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(ui, "Network (Internet)", "Live HTTPS throughput (Mbps)", accent);
-                        ui.label(
-                            RichText::new(format!("Down: {} Mbps", six_character_ratio(net_d)))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new("Download transfer rate")
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                        ui.add_space(SPACE_XS);
-                        ui.label(
-                            RichText::new(format!("Up: {} Mbps", six_character_ratio(net_u)))
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new("Upload transfer rate")
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                });
-
-                ui.add_space(SPACE_MD);
-
-                // Recent Benchmark History Card
-                hig_card(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    hig_card_header(
-                        ui,
-                        "Recent Benchmark History",
-                        "Persisted benchmark runs stored locally (up to 100 entries per category).",
-                        accent,
-                    );
-                    let st = self.bench_state.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut any_entries = false;
-                    for cat in BenchmarkCategory::ALL {
-                        let entries = st.history.entries(cat);
-                        if entries.is_empty() {
-                            continue;
-                        }
-                        any_entries = true;
-                        ui.label(RichText::new(cat.as_str()).strong().color(accent));
-                        for e in entries.iter().take(5) {
-                            ui.label(format!(
-                                "• ts={} · primary={} · secondary={} · {}",
-                                e.recorded_at,
-                                six_character_ratio(e.left),
-                                six_character_ratio(e.right),
-                                e.note
-                            ));
-                        }
-                        ui.add_space(SPACE_XS);
-                    }
-                    if !any_entries {
-                        ui.label(
-                            RichText::new("No saved benchmark runs yet. Run any suite above to record baseline history.")
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    }
-                });
-            });
+        if let Some(suites) = requested_suites {
+            self.launch_benchmark_worker(suites);
+        }
     }
 
     fn launch_benchmark_worker(&self, suites: Vec<BenchmarkCategory>) {
@@ -10445,6 +13255,85 @@ impl GuiApp {
 
                 hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    hig_card_header(
+                        ui,
+                        "Audited Sensor Provenance Matrix",
+                        "Current reading, 8-state value contract, measurement quality tier, and collector origin.",
+                        accent,
+                    );
+                    egui::ScrollArea::horizontal()
+                        .id_salt("honesty_matrix_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            egui::Grid::new("honesty_provenance_grid")
+                                .num_columns(5)
+                                .striped(true)
+                                .spacing([16.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Sensor").strong().color(accent));
+                                    ui.label(RichText::new("Reading").strong().color(accent));
+                                    ui.label(RichText::new("ValueState").strong().color(accent));
+                                    ui.label(RichText::new("Quality").strong().color(accent));
+                                    ui.label(
+                                        RichText::new("Collector Source").strong().color(accent),
+                                    );
+                                    ui.end_row();
+
+                                    for (name, desc, m, unit) in items {
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(220.0);
+                                            ui.label(RichText::new(desc).strong());
+                                            ui.label(
+                                                RichText::new(name)
+                                                    .font(FontId::proportional(TEXT_CAPTION))
+                                                    .color(ui.visuals().weak_text_color()),
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.set_min_width(72.0);
+                                            ui.label(
+                                                RichText::new(m.format_with_unit(1, unit))
+                                                    .monospace(),
+                                            );
+                                        });
+                                        let st = m.state();
+                                        let st_col = match st {
+                                            ValueState::Valid => hig_green(ui),
+                                            ValueState::Zero => hig_blue(ui),
+                                            ValueState::NotYetAvailable | ValueState::Stale => {
+                                                hig_amber(ui)
+                                            }
+                                            ValueState::NotApplicable => hig_gray(ui),
+                                            ValueState::Unsupported
+                                            | ValueState::AccessDenied
+                                            | ValueState::TransientError => hig_red(ui),
+                                        };
+                                        ui.horizontal(|ui| {
+                                            hig_status_pill(ui, st.as_str(), st_col);
+                                        });
+
+                                        let q = m.provenance.quality;
+                                        let q_col = match q {
+                                            MetricQuality::Authoritative => hig_green(ui),
+                                            MetricQuality::Fallback => hig_amber(ui),
+                                            MetricQuality::Estimated => hig_blue(ui),
+                                            MetricQuality::Unknown => hig_gray(ui),
+                                        };
+                                        ui.horizontal(|ui| {
+                                            hig_status_pill(ui, q.as_str(), q_col);
+                                        });
+
+                                        ui.label(self.snapshot.source_name(m.provenance.source));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+
+                ui.add_space(SPACE_SM);
+
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     let (guide_title, guide_sub) = if cfg!(target_os = "macos") {
                         (
                             "Permissions & Feature Unlock Guide",
@@ -10461,7 +13350,6 @@ impl GuiApp {
                             "How to unlock protected SYSTEM processes, Service Control Manager actions, and volume scans on Windows.",
                         )
                     };
-                    hig_card_header(ui, guide_title, guide_sub, accent);
 
                     let draw_unlock_row = |ui: &mut egui::Ui,
                                            title: &str,
@@ -10479,17 +13367,28 @@ impl GuiApp {
                                 ui.set_min_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
-                                        ui.set_max_width((ui.available_width() - 180.0).max(200.0));
-                                        ui.label(
-                                            RichText::new(title)
-                                                .font(FontId::proportional(TEXT_BODY))
-                                                .strong()
-                                                .color(ui.visuals().strong_text_color()),
+                                        let text_w = if button_label.is_some() {
+                                            (ui.available_width() - 190.0).max(180.0)
+                                        } else {
+                                            ui.available_width()
+                                        };
+                                        ui.set_max_width(text_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(title)
+                                                    .font(FontId::proportional(TEXT_BODY))
+                                                    .strong()
+                                                    .color(ui.visuals().strong_text_color()),
+                                            )
+                                            .wrap(),
                                         );
-                                        ui.label(
-                                            RichText::new(bullet)
-                                                .font(FontId::proportional(TEXT_BODY))
-                                                .color(ui.visuals().text_color()),
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(bullet)
+                                                    .font(FontId::proportional(TEXT_BODY))
+                                                    .color(ui.visuals().text_color()),
+                                            )
+                                            .wrap(),
                                         );
                                         if let Some((cmd, salt)) = command {
                                             ui.add_space(SPACE_XS);
@@ -10519,171 +13418,117 @@ impl GuiApp {
                         clicked
                     };
 
-                    if cfg!(target_os = "macos") {
-                        if draw_unlock_row(
-                            ui,
-                            "Full Disk Access (Disk Space & Containers)",
-                            "• Open System Settings › Privacy & Security › Full Disk Access and toggle Nexus System Monitor ON.",
-                            None,
-                            Some("Open Full Disk Access"),
-                        ) {
-                            crate::desktop_views::open_macos_privacy_pane(
-                                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                            );
-                        }
-                        if draw_unlock_row(
-                            ui,
-                            "App Management (Safe Trash Uninstaller)",
-                            "• Open System Settings › Privacy & Security › App Management and toggle Nexus System Monitor ON.",
-                            None,
-                            Some("Open App Management"),
-                        ) {
-                            crate::desktop_views::open_macos_privacy_pane(
-                                "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
-                            );
-                        }
-                        if draw_unlock_row(
-                            ui,
-                            "Location Services (Wi-Fi SSID Names)",
-                            "• Open System Settings › Privacy & Security › Location Services and toggle Nexus System Monitor ON.",
-                            None,
-                            Some("Open Location Services"),
-                        ) {
-                            crate::desktop_views::open_macos_privacy_pane(
-                                "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices",
-                            );
-                        }
-                        if draw_unlock_row(
-                            ui,
-                            "Login Items & Extensions (Launchd & DriverKit)",
-                            "• Open System Settings › General › Login Items & Extensions to manage background items or DriverKit extensions.",
-                            None,
-                            Some("Open Login Items"),
-                        ) {
-                            crate::desktop_views::open_macos_privacy_pane(
-                                "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
-                            );
-                        }
-                    } else if cfg!(target_os = "linux") {
-                        if draw_unlock_row(
-                            ui,
-                            "Full Filesystem & /proc/[pid]/fd Attribution",
-                            "• Elevate privileges or grant CAP_DAC_READ_SEARCH / CAP_SYS_PTRACE to inspect root-owned sockets and directories:",
-                            Some(("sudo nexus-monitor", "honesty_sudo_linux_fs")),
-                            Some("Reveal Binary"),
-                        ) {
-                            crate::desktop_views::reveal_app_in_finder();
-                        }
-                        let _ = draw_unlock_row(
-                            ui,
-                            "Wireless & Netlink RF Scanning",
-                            "• Grant CAP_NET_ADMIN for active nl80211 Wi-Fi scans:",
-                            Some((
-                                "sudo setcap cap_net_admin+ep ./nexus-monitor",
-                                "honesty_setcap_linux",
-                            )),
-                            None,
+                    egui::CollapsingHeader::new(
+                        RichText::new(guide_title)
+                            .font(FontId::proportional(TEXT_SECTION))
+                            .strong(),
+                    )
+                    .id_salt("honesty_permissions_unlock_guide")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(guide_sub)
+                                .font(FontId::proportional(TEXT_CAPTION))
+                                .color(ui.visuals().weak_text_color()),
                         );
-                    } else if draw_unlock_row(
-                        ui,
-                        "Administrator Elevation (SYSTEM Processes & SCM)",
-                        "• Right-click nexus-monitor.exe and choose Run as administrator to inspect protected SYSTEM processes and control services.",
-                        None,
-                        Some("Reveal Executable"),
-                    ) {
-                        crate::desktop_views::reveal_app_in_finder();
-                    }
-
-                    if cfg!(windows) {
-                        if draw_unlock_row(
+                        ui.add_space(SPACE_XS);
+                        if cfg!(target_os = "macos") {
+                            if draw_unlock_row(
+                                ui,
+                                "Full Disk Access (Disk Space & Containers)",
+                                "• Open System Settings › Privacy & Security › Full Disk Access and toggle Nexus System Monitor ON.",
+                                None,
+                                Some("Open Full Disk Access"),
+                            ) {
+                                crate::desktop_views::open_macos_privacy_pane(
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                                );
+                            }
+                            if draw_unlock_row(
+                                ui,
+                                "App Management (Safe Trash Uninstaller)",
+                                "• Open System Settings › Privacy & Security › App Management and toggle Nexus System Monitor ON.",
+                                None,
+                                Some("Open App Management"),
+                            ) {
+                                crate::desktop_views::open_macos_privacy_pane(
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
+                                );
+                            }
+                            if draw_unlock_row(
+                                ui,
+                                "Location Services (Wi-Fi SSID Names)",
+                                "• Open System Settings › Privacy & Security › Location Services and toggle Nexus System Monitor ON.",
+                                None,
+                                Some("Open Location Services"),
+                            ) {
+                                crate::desktop_views::open_macos_privacy_pane(
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices",
+                                );
+                            }
+                            if draw_unlock_row(
+                                ui,
+                                "Login Items & Extensions (Launchd & DriverKit)",
+                                "• Open System Settings › General › Login Items & Extensions to manage background items or DriverKit extensions.",
+                                None,
+                                Some("Open Login Items"),
+                            ) {
+                                crate::desktop_views::open_macos_privacy_pane(
+                                    "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+                                );
+                            }
+                        } else if cfg!(target_os = "linux") {
+                            if draw_unlock_row(
+                                ui,
+                                "Full Filesystem & /proc/[pid]/fd Attribution",
+                                "• Elevate privileges or grant CAP_DAC_READ_SEARCH / CAP_SYS_PTRACE to inspect root-owned sockets and directories:",
+                                Some(("sudo nexus-monitor", "honesty_sudo_linux_fs")),
+                                Some("Reveal Binary"),
+                            ) {
+                                crate::desktop_views::reveal_app_in_finder();
+                            }
+                            let _ = draw_unlock_row(
+                                ui,
+                                "Wireless & Netlink RF Scanning",
+                                "• Grant CAP_NET_ADMIN for active nl80211 Wi-Fi scans:",
+                                Some((
+                                    "sudo setcap cap_net_admin+ep ./nexus-monitor",
+                                    "honesty_setcap_linux",
+                                )),
+                                None,
+                            );
+                        } else if draw_unlock_row(
                             ui,
-                            "Root Daemons & Kernel Sockets (SYSTEM)",
-                            "• Run an elevated Administrator terminal to inspect all system-wide handles:",
-                            Some(("nexus.exe top", "honesty_sudo_windows")),
-                            Some("Reveal Binary"),
+                            "Administrator Elevation (SYSTEM Processes & SCM)",
+                            "• Right-click nexus-monitor.exe and choose Run as administrator to inspect protected SYSTEM processes and control services.",
+                            None,
+                            Some("Reveal Executable"),
                         ) {
                             crate::desktop_views::reveal_app_in_finder();
                         }
-                    } else if draw_unlock_row(
-                        ui,
-                        "Root Daemons & Kernel Sockets (UID 0)",
-                        "• Elevate privileges in Terminal to inspect root-owned process footprints and socket PIDs:",
-                        Some(("sudo nexus-monitor", "honesty_sudo_macos")),
-                        Some(if cfg!(target_os = "macos") {
-                            "Reveal App in Finder"
-                        } else {
-                            "Reveal Binary"
-                        }),
-                    ) {
-                        crate::desktop_views::reveal_app_in_finder();
-                    }
-                });
 
-                ui.add_space(SPACE_SM);
-
-                hig_card(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    hig_card_header(
-                        ui,
-                        "Audited Sensor Provenance Matrix",
-                        "Current reading, 8-state value contract, measurement quality tier, and collector origin.",
-                        accent,
-                    );
-                    egui::Grid::new("honesty_provenance_grid")
-                        .num_columns(5)
-                        .striped(true)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Sensor").strong().color(accent));
-                            ui.label(RichText::new("Reading").strong().color(accent));
-                            ui.label(RichText::new("ValueState").strong().color(accent));
-                            ui.label(RichText::new("Quality").strong().color(accent));
-                            ui.label(RichText::new("Collector Source").strong().color(accent));
-                            ui.end_row();
-
-                            for (name, desc, m, unit) in items {
-                                ui.vertical(|ui| {
-                                    ui.set_min_width(220.0);
-                                    ui.label(RichText::new(desc).strong());
-                                    ui.label(
-                                        RichText::new(name)
-                                            .font(FontId::proportional(TEXT_CAPTION))
-                                            .color(ui.visuals().weak_text_color()),
-                                    );
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.set_min_width(72.0);
-                                    ui.label(RichText::new(m.format_with_unit(1, unit)).monospace());
-                                });
-                                let st = m.state();
-                                let st_col = match st {
-                                    ValueState::Valid => hig_green(ui),
-                                    ValueState::Zero => hig_blue(ui),
-                                    ValueState::NotYetAvailable | ValueState::Stale => hig_amber(ui),
-                                    ValueState::NotApplicable => hig_gray(ui),
-                                    ValueState::Unsupported
-                                    | ValueState::AccessDenied
-                                    | ValueState::TransientError => hig_red(ui),
-                                };
-                                ui.horizontal(|ui| {
-                                    hig_status_pill(ui, st.as_str(), st_col);
-                                });
-
-                                let q = m.provenance.quality;
-                                let q_col = match q {
-                                    MetricQuality::Authoritative => hig_green(ui),
-                                    MetricQuality::Fallback => hig_amber(ui),
-                                    MetricQuality::Estimated => hig_blue(ui),
-                                    MetricQuality::Unknown => hig_gray(ui),
-                                };
-                                ui.horizontal(|ui| {
-                                    hig_status_pill(ui, q.as_str(), q_col);
-                                });
-
-                                ui.label(self.snapshot.source_name(m.provenance.source));
-                                ui.end_row();
+                        if cfg!(windows) {
+                            if draw_unlock_row(
+                                ui,
+                                "Root Daemons & Kernel Sockets (SYSTEM)",
+                                "• Run an elevated Administrator terminal to inspect all system-wide handles:",
+                                Some(("nexus.exe top", "honesty_sudo_windows")),
+                                Some("Reveal Binary"),
+                            ) {
+                                crate::desktop_views::reveal_app_in_finder();
                             }
-                        });
+                        } else if cfg!(target_os = "macos")
+                            && draw_unlock_row(
+                                ui,
+                                "Root Daemons & Kernel Sockets (UID 0)",
+                                "• Elevate privileges in Terminal to inspect root-owned process footprints and socket PIDs:",
+                                Some(("sudo nexus-monitor", "honesty_sudo_macos")),
+                                Some("Reveal App in Finder"),
+                            )
+                        {
+                            crate::desktop_views::reveal_app_in_finder();
+                        }
+                    });
                 });
             });
     }
@@ -11000,6 +13845,7 @@ enum ProcessRowAction {
     Suspend,
     Resume,
     Priority,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Affinity,
     /// Index into `nexus_automation::common_signals()`.
     Signal(usize),
@@ -11009,13 +13855,14 @@ enum ProcessRowAction {
 }
 
 impl ProcessRowAction {
-    const ALL: [Self; 10] = [
+    const ALL: &[Self] = &[
         Self::Inspect,
         Self::Quit,
         Self::ForceQuit,
         Self::Suspend,
         Self::Resume,
         Self::Priority,
+        #[cfg(not(target_os = "macos"))]
         Self::Affinity,
         Self::Pin,
         Self::CopyPid,
@@ -11098,7 +13945,7 @@ fn signal_menu(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRowAction> {
 /// Returns the clicked action.
 fn process_action_buttons(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRowAction> {
     let mut out = None;
-    for a in ProcessRowAction::ALL {
+    for &a in ProcessRowAction::ALL {
         let reason = a.platform_reason();
         let r = ui.add_enabled(enabled && reason.is_none(), egui::Button::new(a.label()));
         let r = match reason {
@@ -11119,6 +13966,16 @@ impl ApplicationHandler<UserEvent> for GuiApp {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if cause == StartCause::Init {
             self.init_tray_if_needed();
+            #[cfg(target_os = "macos")]
+            {
+                nexus_collectors_macos::macos_app::install_macos_app_menu();
+                let reopen_proxy = self.event_proxy.clone();
+                nexus_collectors_macos::macos_app::install_macos_reopen_handler(Box::new(
+                    move || {
+                        let _ = reopen_proxy.send_event(UserEvent::Ipc(IpcCommand::ActivateWindow));
+                    },
+                ));
+            }
         } else if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             // Reset expired WaitUntil immediately so winit does not spin at 100% CPU
             // re-emitting ResumeTimeReached before RedrawRequested is dispatched.
@@ -11356,12 +14213,11 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                             event_loop.set_control_flow(ControlFlow::WaitUntil(
                                 Instant::now() + Duration::from_millis(16),
                             ));
+                        } else if let Some(limit_ms) = self.auto_exit_ms {
+                            let exit_at = self.start_instant + Duration::from_millis(limit_ms);
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(exit_at));
                         } else {
-                            let refresh_wait =
-                                Duration::from_millis(self.preferred_interval_ms.max(250));
-                            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                                Instant::now() + refresh_wait,
-                            ));
+                            event_loop.set_control_flow(ControlFlow::Wait);
                         }
                     }
                 }
@@ -11397,6 +14253,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 if self.tray.is_some() && self.auto_exit_ms.is_none() {
                     self.save_preferences();
                     self.window_visible = false;
+                    self.sync_cadence_lease();
                     window.set_visible(false);
                     if let Some(pop_win) = &self.popout_window {
                         pop_win.request_redraw();
@@ -11504,15 +14361,26 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 };
                 let egui_ctx = self.egui_ctx.clone();
                 self.last_frame_start = Instant::now();
-                let scroll_interval = crate::desktop_views::scroll_repaint_interval(
+                let scroll_interval = crate::desktop_views::smooth_scroll_repaint_interval(
+                    self.app.theme.smooth_graph_scrolling,
                     self.gaming_mode.visual_throttle().visual_frame_rate,
                     window.has_focus(),
                 );
                 egui_ctx.data_mut(|d| {
                     d.insert_temp(
-                        egui::Id::unique(crate::desktop_views::SCROLL_REPAINT_INTERVAL_ID),
-                        scroll_interval,
+                        egui::Id::unique(crate::desktop_views::SMOOTH_GRAPH_SCROLLING_ID),
+                        scroll_interval.is_some(),
                     );
+                    if let Some(interval) = scroll_interval {
+                        d.insert_temp(
+                            egui::Id::unique(crate::desktop_views::SCROLL_REPAINT_INTERVAL_ID),
+                            interval,
+                        );
+                    } else {
+                        d.remove::<Duration>(egui::Id::unique(
+                            crate::desktop_views::SCROLL_REPAINT_INTERVAL_ID,
+                        ));
+                    }
                 });
                 let mut full_output = egui_ctx.run_ui(raw_input.take(), |ui| {
                     self.draw_ui(ui);
@@ -11644,18 +14512,23 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     } else {
                         // Never start a frame sooner than MIN_FRAME_INTERVAL after the previous
                         // one, so a non-blocking present (Mailbox/Immediate, RDP) cannot spin.
-                        // Graph scrolling asks for request_repaint_after(1/target fps), which is
-                        // measured from this frame's start so the achieved rate meets the target.
+                        // Graph catch-up or interactive animations use WaitUntil(deadline);
+                        // otherwise sleep in ControlFlow::Wait until SnapshotReady or input arrives.
                         const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(4);
-                        let refresh_wait =
-                            Duration::from_millis(self.preferred_interval_ms.max(250));
-                        let wait_dur = root_repaint_delay.min(refresh_wait).max(MIN_FRAME_INTERVAL);
-                        let deadline = self.last_frame_start + wait_dur;
-                        if deadline <= Instant::now() {
-                            window.request_redraw();
-                            event_loop.set_control_flow(ControlFlow::Wait);
+                        if root_repaint_delay <= Duration::from_secs(60) {
+                            let wait_dur = root_repaint_delay.max(MIN_FRAME_INTERVAL);
+                            let deadline = self.last_frame_start + wait_dur;
+                            if deadline <= Instant::now() {
+                                window.request_redraw();
+                                event_loop.set_control_flow(ControlFlow::Wait);
+                            } else {
+                                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                            }
+                        } else if let Some(limit_ms) = self.auto_exit_ms {
+                            let exit_at = self.start_instant + Duration::from_millis(limit_ms);
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(exit_at));
                         } else {
-                            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                            event_loop.set_control_flow(ControlFlow::Wait);
                         }
                     }
                 }
@@ -12001,6 +14874,9 @@ pub fn run_desktop_app() {
                     harness.popout_skin_id = Some(s);
                 }
             }
+            "--popout-settings" => {
+                harness.popout_settings = true;
+            }
             "--text-scale" => {
                 if let Some(pct) = args.next().and_then(|s| s.parse::<u16>().ok()) {
                     harness.text_scale = Some(pct);
@@ -12069,6 +14945,15 @@ pub fn run_desktop_app() {
         auto_exit_ms = Some(parsed);
     }
 
+    #[cfg(target_os = "macos")]
+    let event_loop = {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        EventLoop::<UserEvent>::with_user_event()
+            .with_default_menu(false)
+            .build()
+            .expect("failed to build winit EventLoop")
+    };
+    #[cfg(not(target_os = "macos"))]
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .expect("failed to build winit EventLoop");
@@ -12480,6 +15365,112 @@ fn push_graph_metric(
     graph.push_metric(sec, m);
 }
 
+fn stepped_control_fill(base: Color32, is_dark: bool) -> Color32 {
+    let (tr, tg, tb, t) = if is_dark {
+        (255.0_f32, 255.0_f32, 255.0_f32, 0.22_f32)
+    } else {
+        (15.0_f32, 23.0_f32, 42.0_f32, 0.18_f32)
+    };
+    let lerp = |a: u8, b: f32| -> u8 {
+        ((f32::from(a) * (1.0 - t) + b * t).round().clamp(0.0, 255.0)) as u8
+    };
+    let alpha = if base.a() < 200 { 220 } else { base.a() };
+    Color32::from_rgba_unmultiplied(lerp(base.r(), tr), lerp(base.g(), tg), lerp(base.b(), tb), alpha)
+}
+
+fn draw_legend_item(ui: &mut egui::Ui, color: Color32, text: &str, font: FontId) {
+    let galley = egui::WidgetText::from(RichText::new(text).font(font.clone()).color(color))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            font,
+        );
+    let dot_col_w = 12.0_f32;
+    let size = Vec2::new(dot_col_w + galley.size().x, galley.size().y.max(14.0));
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .circle_filled(egui::pos2(rect.left() + 4.0, rect.center().y), 3.5, color);
+        ui.painter().galley(
+            egui::pos2(rect.left() + dot_col_w, rect.center().y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_responsive_bar_row(
+    ui: &mut egui::Ui,
+    label_text: &str,
+    strong_label: bool,
+    caption_font: bool,
+    frac: f32,
+    bar_height: f32,
+    bar_color: Color32,
+    value_text: &str,
+    value_color: Option<Color32>,
+) {
+    let avail = ui.available_width().max(160.0);
+    let gap = ui.spacing().item_spacing.x;
+    let val_w = 64.0_f32;
+    let bar_w = (avail * 0.28).clamp(56.0, 105.0);
+    let name_w = (avail - val_w - bar_w - gap * 2.0).max(60.0);
+    let row_h = 18.0_f32;
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(avail, row_h), egui::Sense::hover());
+
+    let mut lbl_rt = RichText::new(label_text);
+    if strong_label {
+        lbl_rt = lbl_rt.strong();
+    }
+    if caption_font {
+        lbl_rt = lbl_rt.font(FontId::proportional(TEXT_CAPTION));
+    }
+    let name_rect = egui::Rect::from_min_max(
+        row_rect.min,
+        egui::pos2(row_rect.left() + name_w, row_rect.bottom()),
+    );
+    let mut name_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(name_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    name_ui.set_clip_rect(name_rect);
+    name_ui.add(egui::Label::new(lbl_rt).truncate());
+
+    let bar_left = name_rect.right() + gap;
+    let bar_top = row_rect.center().y - bar_height * 0.5;
+    let bar_rect = egui::Rect::from_min_max(
+        egui::pos2(bar_left, bar_top),
+        egui::pos2((bar_left + bar_w).min(row_rect.right() - val_w - gap), bar_top + bar_height),
+    );
+    let mut bar_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(bar_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    draw_hig_progress_bar(&mut bar_ui, bar_rect.width(), bar_height, frac.clamp(0.0, 1.0), bar_color);
+
+    let mut val_rt = RichText::new(value_text);
+    if caption_font {
+        val_rt = val_rt.font(FontId::proportional(TEXT_CAPTION));
+    }
+    if let Some(c) = value_color {
+        val_rt = val_rt.color(c);
+    }
+    let val_rect = egui::Rect::from_min_max(
+        egui::pos2((row_rect.right() - val_w).max(bar_rect.right() + gap), row_rect.top()),
+        row_rect.max,
+    );
+    let mut val_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(val_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    val_ui.add(egui::Label::new(val_rt).wrap_mode(egui::TextWrapMode::Extend));
+}
+
 fn draw_hig_progress_bar(ui: &mut egui::Ui, width: f32, height: f32, frac: f32, fill: Color32) {
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(width.max(40.0), height), egui::Sense::hover());
@@ -12724,6 +15715,12 @@ pub fn render_hardware_architecture_view_for_platform(
         None => ("Temp Unavailable".to_string(), hig_gray(ui)),
     };
 
+    let perf_levels = if !snap.system.perf_levels.is_empty() {
+        snap.system.perf_levels.as_slice()
+    } else {
+        hw.map_or(&[][..], |h| h.perf_levels.as_slice())
+    };
+
     egui::ScrollArea::vertical()
         .id_salt("apple_silicon_scroll")
         .max_height((ui.available_height() - 4.0).max(200.0))
@@ -12733,6 +15730,13 @@ pub fn render_hardware_architecture_view_for_platform(
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     hig_status_pill(ui, &format!("Processor: {chip_name}"), accent);
+                    if !perf_levels.is_empty() {
+                        hig_status_pill(
+                            ui,
+                            &format!("Topology: {}", format_perf_levels(perf_levels)),
+                            hig_purple(ui),
+                        );
+                    }
                     if !platform.is_macos() && !snap.system.gpu_model.is_empty() {
                         hig_status_pill(
                             ui,
@@ -12772,302 +15776,320 @@ pub fn render_hardware_architecture_view_for_platform(
 
             if platform.is_macos() {
                 // Row 1: Efficiency Cluster & Performance Cluster
-                ui.columns(2, |cols| {
-                    hig_card(&mut cols[0], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Efficiency Cluster",
-                            "Background tasks and low-power background threads run on E-cores to save battery.",
-                            accent,
-                        );
-                        let e_res = measured_opt(&sp.e_cluster_active_residency_percent);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    sp.e_cluster_active_residency_percent.format_with_unit(1, "%"),
-                                )
-                                .font(FontId::proportional(TEXT_TITLE))
-                                .strong()
-                                .color(hig_green(ui)),
-                            );
-                            let e_mhz_suffix = measured_opt(&sp.e_cluster_mhz)
-                                .map_or_else(String::new, |m| format!(" · {m:.0} MHz"));
-                            hig_status_pill(
+                hig_columns_2_equal(
+                    ui,
+                    "as_clusters_row",
+                    |left_ui| {
+                        hig_card(left_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
                                 ui,
-                                &format!(
-                                    "{} cores{e_mhz_suffix}",
-                                    snap.system.efficiency_core_count
-                                ),
+                                "Efficiency Cluster",
+                                "Active residency (time spent non-idle) on E-cores for background and low-power tasks.",
+                                accent,
+                            );
+                            let e_res = measured_opt(&sp.e_cluster_active_residency_percent);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        sp.e_cluster_active_residency_percent.format_with_unit(1, "%"),
+                                    )
+                                    .font(FontId::proportional(TEXT_TITLE))
+                                    .strong()
+                                    .color(hig_green(ui)),
+                                );
+                                let e_mhz_suffix = measured_opt(&sp.e_cluster_mhz)
+                                    .map_or_else(String::new, |m| format!(" · {m:.0} MHz"));
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "Active Residency · {} cores{e_mhz_suffix}",
+                                        snap.system.efficiency_core_count
+                                    ),
+                                    hig_green(ui),
+                                );
+                            });
+                            ui.add_space(SPACE_XS);
+                            draw_hig_progress_bar(
+                                ui,
+                                ui.available_width(),
+                                10.0,
+                                (e_res.unwrap_or(0.0) / 100.0) as f32,
                                 hig_green(ui),
                             );
                         });
-                        ui.add_space(SPACE_XS);
-                        draw_hig_progress_bar(
-                            ui,
-                            ui.available_width(),
-                            10.0,
-                            (e_res.unwrap_or(0.0) / 100.0) as f32,
-                            hig_green(ui),
-                        );
-                    });
-
-                    hig_card(&mut cols[1], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Performance Cluster",
-                            "Interactive applications, builds, and heavy compute run on high-clock P-cores.",
-                            accent,
-                        );
-                        let p_res = measured_opt(&sp.p_cluster_active_residency_percent);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    sp.p_cluster_active_residency_percent.format_with_unit(1, "%"),
-                                )
-                                .font(FontId::proportional(TEXT_TITLE))
-                                .strong()
-                                .color(hig_blue(ui)),
-                            );
-                            let p_mhz_suffix = measured_opt(&sp.p_cluster_mhz)
-                                .map_or_else(String::new, |m| format!(" · {m:.0} MHz"));
-                            hig_status_pill(
+                    },
+                    |right_ui| {
+                        hig_card(right_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
                                 ui,
-                                &format!(
-                                    "{} cores{p_mhz_suffix}",
-                                    snap.system.performance_core_count
-                                ),
+                                "Performance Cluster",
+                                "Active residency (time spent non-idle) on P-cores for interactive apps and heavy compute.",
+                                accent,
+                            );
+                            let p_res = measured_opt(&sp.p_cluster_active_residency_percent);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        sp.p_cluster_active_residency_percent.format_with_unit(1, "%"),
+                                    )
+                                    .font(FontId::proportional(TEXT_TITLE))
+                                    .strong()
+                                    .color(hig_blue(ui)),
+                                );
+                                let p_mhz_suffix = measured_opt(&sp.p_cluster_mhz)
+                                    .map_or_else(String::new, |m| format!(" · {m:.0} MHz"));
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "Active Residency · {} cores{p_mhz_suffix}",
+                                        snap.system.performance_core_count
+                                    ),
+                                    hig_blue(ui),
+                                );
+                            });
+                            ui.add_space(SPACE_XS);
+                            draw_hig_progress_bar(
+                                ui,
+                                ui.available_width(),
+                                10.0,
+                                (p_res.unwrap_or(0.0) / 100.0) as f32,
                                 hig_blue(ui),
                             );
+                            if perf_levels.len() > 2 {
+                                ui.add_space(SPACE_XS);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "3-tier topology active ({}): higher-tier cores report under P-cluster residency.",
+                                        format_perf_levels(perf_levels)
+                                    ))
+                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                            }
                         });
-                        ui.add_space(SPACE_XS);
-                        draw_hig_progress_bar(
-                            ui,
-                            ui.available_width(),
-                            10.0,
-                            (p_res.unwrap_or(0.0) / 100.0) as f32,
-                            hig_blue(ui),
-                        );
-                    });
-                });
+                    },
+                );
 
                 ui.add_space(SPACE_MD);
 
                 // Row 2: Apple GPU & Neural Engine (ANE)
-                ui.columns(2, |cols| {
-                    hig_card(&mut cols[0], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Apple GPU",
-                            "Unified-memory Metal graphics and compute cores.",
-                            accent,
-                        );
-                        let gpu_pct = measured_opt(&snap.system.gpu_utilization_percent);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    snap.system.gpu_utilization_percent.format_with_unit(1, "%"),
-                                )
-                                .font(FontId::proportional(TEXT_TITLE))
-                                .strong()
-                                .color(accent),
+                hig_columns_2_equal(
+                    ui,
+                    "as_gpu_ane_row",
+                    |left_ui| {
+                        hig_card(left_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
+                                ui,
+                                "Apple GPU",
+                                "Unified-memory Metal graphics and compute cores.",
+                                accent,
                             );
-                            let gpu_badge = match measured_opt(&sp.gpu_clock_mhz) {
-                                Some(mhz) => format!(
-                                    "{mhz:.0} MHz · {}",
-                                    sp.gpu_watts.format_with_unit(2, "W")
-                                ),
-                                None => format!("Power: {}", sp.gpu_watts.format_with_unit(2, "W")),
-                            };
-                            hig_status_pill(ui, &gpu_badge, accent);
-                        });
-                        ui.add_space(SPACE_XS);
-                        draw_hig_progress_bar(
-                            ui,
-                            ui.available_width(),
-                            10.0,
-                            (gpu_pct.unwrap_or(0.0) / 100.0) as f32,
-                            accent,
-                        );
-                        ui.add_space(SPACE_XS);
-                        ui.label(
-                            RichText::new(format!(
-                                "Memory In-Use: {} · Allocated: {}",
-                                format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
-                                format_metric_bytes(&snap.system.gpu_alloc_memory_bytes),
-                            ))
-                            .font(FontId::proportional(TEXT_CAPTION))
-                            .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-
-                    hig_card(&mut cols[1], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Neural Engine (ANE)",
-                            "Dedicated machine-learning matrix accelerators for CoreML and on-device AI.",
-                            accent,
-                        );
-                        let ane_res = measured_opt(&sp.ane_active_residency_percent);
-                        let ane_watts = measured_opt(&sp.ane_watts);
-                        let ane_headline = if ane_res.is_some() {
-                            sp.ane_active_residency_percent.format_with_unit(1, "%")
-                        } else if let Some(w) = ane_watts {
-                            if w <= 0.005 {
-                                "Idle (0.00 W)".to_string()
-                            } else {
-                                format!("Active ({w:.2} W)")
-                            }
-                        } else {
-                            sp.ane_active_residency_percent.format_with_unit(1, "%")
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(ane_headline)
+                            let gpu_pct = measured_opt(&snap.system.gpu_utilization_percent);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        snap.system.gpu_utilization_percent.format_with_unit(1, "%"),
+                                    )
                                     .font(FontId::proportional(TEXT_TITLE))
                                     .strong()
-                                    .color(hig_purple(ui)),
-                            );
-                            hig_status_pill(
+                                    .color(accent),
+                                );
+                                let gpu_badge = match measured_opt(&sp.gpu_clock_mhz) {
+                                    Some(mhz) => format!(
+                                        "{mhz:.0} MHz · {}",
+                                        sp.gpu_watts.format_with_unit(2, "W")
+                                    ),
+                                    None => {
+                                        format!("Power: {}", sp.gpu_watts.format_with_unit(2, "W"))
+                                    }
+                                };
+                                hig_status_pill(ui, &gpu_badge, accent);
+                            });
+                            ui.add_space(SPACE_XS);
+                            draw_hig_progress_bar(
                                 ui,
-                                &format!(
-                                    "ANE Power: {} · SoC Floor: {}",
-                                    sp.ane_watts.format_with_unit(2, "W"),
-                                    sp.soc_floor_residency_percent.format_with_unit(1, "%")
-                                ),
-                                hig_purple(ui),
+                                ui.available_width(),
+                                10.0,
+                                (gpu_pct.unwrap_or(0.0) / 100.0) as f32,
+                                accent,
+                            );
+                            ui.add_space(SPACE_XS);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Memory In-Use: {} · Allocated: {}",
+                                    format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
+                                    format_metric_bytes(&snap.system.gpu_alloc_memory_bytes),
+                                ))
+                                .font(FontId::proportional(TEXT_CAPTION))
+                                .color(ui.visuals().weak_text_color()),
                             );
                         });
-                        ui.add_space(SPACE_XS);
-                        draw_hig_progress_bar(
-                            ui,
-                            ui.available_width(),
-                            10.0,
-                            (ane_res.unwrap_or(0.0) / 100.0) as f32,
-                            hig_purple(ui),
-                        );
-                        ui.add_space(SPACE_XS);
-                        ui.label(
-                            RichText::new(format!(
-                                "PMP / Auxiliary SoC Power: {}",
-                                sp.pmp_power_watts.format_with_unit(2, "W")
-                            ))
-                            .font(FontId::proportional(TEXT_CAPTION))
-                            .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                });
+                    },
+                    |right_ui| {
+                        hig_card(right_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
+                                ui,
+                                "Neural Engine (ANE)",
+                                "Dedicated machine-learning matrix accelerators for CoreML and on-device AI.",
+                                accent,
+                            );
+                            let ane_res = measured_opt(&sp.ane_active_residency_percent);
+                            let ane_watts = measured_opt(&sp.ane_watts);
+                            let ane_headline = if ane_res.is_some() {
+                                sp.ane_active_residency_percent.format_with_unit(1, "%")
+                            } else if let Some(w) = ane_watts {
+                                if w <= 0.005 {
+                                    "Idle (0.00 W)".to_string()
+                                } else {
+                                    format!("Active ({w:.2} W)")
+                                }
+                            } else {
+                                sp.ane_active_residency_percent.format_with_unit(1, "%")
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(ane_headline)
+                                        .font(FontId::proportional(TEXT_TITLE))
+                                        .strong()
+                                        .color(hig_purple(ui)),
+                                );
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "ANE Power: {} · SoC Floor: {}",
+                                        sp.ane_watts.format_with_unit(2, "W"),
+                                        sp.soc_floor_residency_percent.format_with_unit(1, "%")
+                                    ),
+                                    hig_purple(ui),
+                                );
+                            });
+                            ui.add_space(SPACE_XS);
+                            draw_hig_progress_bar(
+                                ui,
+                                ui.available_width(),
+                                10.0,
+                                (ane_res.unwrap_or(0.0) / 100.0) as f32,
+                                hig_purple(ui),
+                            );
+                            ui.add_space(SPACE_XS);
+                            ui.label(
+                                RichText::new(format!(
+                                    "PMP / Auxiliary SoC Power: {}",
+                                    sp.pmp_power_watts.format_with_unit(2, "W")
+                                ))
+                                .font(FontId::proportional(TEXT_CAPTION))
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    },
+                );
 
                 ui.add_space(SPACE_MD);
 
                 // Row 3: Media Engine Blocks & Thermal Sensors
-                ui.columns(2, |cols| {
-                    hig_card(&mut cols[0], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Media Engine Blocks",
-                            "Dedicated hardware video encoders, decoders, and ProRes pipelines.",
-                            accent,
-                        );
-                        if sp.media_blocks.is_empty() {
-                            ui.label(
-                                RichText::new("No active media engine residency counters reported.")
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        } else {
-                            for block in &sp.media_blocks {
-                                let v = measured_opt(&block.active_residency_percent).unwrap_or(0.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [140.0, 18.0],
-                                        egui::Label::new(
-                                            RichText::new(block.label.as_str()).strong(),
-                                        ),
-                                    );
-                                    draw_hig_progress_bar(
-                                        ui,
-                                        120.0,
-                                        8.0,
-                                        (v / 100.0).clamp(0.0, 1.0) as f32,
-                                        hig_blue(ui),
-                                    );
-                                    ui.label(
-                                        block.active_residency_percent.format_with_unit(1, "%"),
-                                    );
-                                });
-                            }
-                        }
-                    });
-
-                    hig_card(&mut cols[1], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Thermal Sensors (AppleSMC)",
-                            "Selector 2 die temperature sensors and macOS thermal warning state.",
-                            accent,
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            hig_status_pill(ui, &temp_badge, temp_col);
-                            hig_status_pill(
+                hig_columns_2_equal(
+                    ui,
+                    "as_media_thermals_row",
+                    |left_ui| {
+                        hig_card(left_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
                                 ui,
-                                &format!(
-                                    "Warning Level: {}",
-                                    th.warning_level.format_with_unit(0, "")
-                                ),
-                                if measured_zero(&th.warning_level) > 0.0 {
-                                    hig_amber(ui)
-                                } else {
-                                    hig_green(ui)
-                                },
+                                "Media Engine Blocks",
+                                "Dedicated hardware video encoders, decoders, and ProRes pipelines.",
+                                accent,
                             );
-                        });
-                        ui.add_space(SPACE_SM);
-                        if th.sensors.is_empty() {
-                            ui.label(
-                                RichText::new("No individual SMC die sensors available.")
+                            if sp.media_blocks.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No active media engine residency counters reported.",
+                                    )
                                     .color(ui.visuals().weak_text_color()),
+                                );
+                            } else {
+                                for block in &sp.media_blocks {
+                                    let v = measured_opt(&block.active_residency_percent)
+                                        .unwrap_or(0.0);
+                                    draw_responsive_bar_row(
+                                        ui,
+                                        block.label.as_str(),
+                                        true,
+                                        false,
+                                        (v / 100.0) as f32,
+                                        8.0,
+                                        hig_blue(ui),
+                                        &block.active_residency_percent.format_with_unit(1, "%"),
+                                        None,
+                                    );
+                                }
+                            }
+                        });
+                    },
+                    |right_ui| {
+                        hig_card(right_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
+                                ui,
+                                "Thermal Sensors (AppleSMC)",
+                                "Selector 2 die temperature sensors and macOS thermal warning state.",
+                                accent,
                             );
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt("smc_thermals_scroll")
-                                .max_height(210.0)
-                                .show(ui, |ui| {
-                                    for s in &th.sensors {
-                                        let tc = measured_opt(&s.celsius);
-                                        let col = match tc {
-                                            Some(t) if t > 85.0 => hig_red(ui),
-                                            Some(t) if t >= 65.0 => hig_amber(ui),
-                                            Some(_) => hig_green(ui),
-                                            None => hig_gray(ui),
-                                        };
-                                        ui.horizontal(|ui| {
-                                            ui.add_sized(
-                                                [155.0, 18.0],
-                                                egui::Label::new(s.name.as_str()).truncate(),
-                                            );
-                                            draw_hig_progress_bar(
+                            ui.horizontal_wrapped(|ui| {
+                                hig_status_pill(ui, &temp_badge, temp_col);
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "Warning Level: {}",
+                                        th.warning_level.format_with_unit(0, "")
+                                    ),
+                                    if measured_zero(&th.warning_level) > 0.0 {
+                                        hig_amber(ui)
+                                    } else {
+                                        hig_green(ui)
+                                    },
+                                );
+                            });
+                            ui.add_space(SPACE_SM);
+                            if th.sensors.is_empty() {
+                                ui.label(
+                                    RichText::new("No individual SMC die sensors available.")
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("smc_thermals_scroll")
+                                    .max_height(210.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for s in &th.sensors {
+                                            let tc = measured_opt(&s.celsius);
+                                            let col = match tc {
+                                                Some(t) if t > 85.0 => hig_red(ui),
+                                                Some(t) if t >= 65.0 => hig_amber(ui),
+                                                Some(_) => hig_green(ui),
+                                                None => hig_gray(ui),
+                                            };
+                                            draw_responsive_bar_row(
                                                 ui,
-                                                105.0,
+                                                s.name.as_str(),
+                                                false,
+                                                false,
+                                                (tc.unwrap_or(0.0) / 110.0) as f32,
                                                 7.0,
-                                                (tc.unwrap_or(0.0) / 110.0).clamp(0.0, 1.0)
-                                                    as f32,
                                                 col,
+                                                &s.celsius.format_with_unit(1, "C"),
+                                                Some(col),
                                             );
-                                            ui.label(
-                                                RichText::new(s.celsius.format_with_unit(1, "C"))
-                                                    .color(col),
-                                            );
-                                        });
-                                    }
-                                });
-                        }
-                    });
-                });
+                                        }
+                                    });
+                            }
+                        });
+                    },
+                );
             } else {
                 // Windows & Linux 4-Card Processor, GPU & Thermal Architecture Layout
                 let phys_cores = hw.map_or(snap.system.performance_core_count, |h| {
@@ -13077,310 +16099,294 @@ pub fn render_hardware_architecture_view_for_platform(
                     hw.map_or(snap.system.cores.len() as u32, |h| h.logical_cores.max(1));
 
                 // Row 1: (1) CPU Core & Thread Topology Card + (2) Dedicated & Integrated GPU Telemetry Card
-                ui.columns(2, |cols| {
-                    hig_card(&mut cols[0], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "CPU Core & Thread Topology",
-                            "Processor model, physical cores, logical threads, clock frequency, and per-core load.",
-                            accent,
-                        );
-                        let cpu_pct = measured_opt(&snap.system.cpu_percent);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(snap.system.cpu_percent.format_with_unit(1, "%"))
-                                    .font(FontId::proportional(TEXT_TITLE))
-                                    .strong()
-                                    .color(hig_blue(ui)),
-                            );
-                            let mhz_suffix = measured_opt(&sp.p_cluster_mhz)
-                                .map_or_else(String::new, |m| format!(" · {m:.0} MHz"));
-                            hig_status_pill(
+                hig_columns_2_equal(
+                    ui,
+                    "win_linux_cpu_gpu_row",
+                    |left_ui| {
+                        hig_card(left_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
                                 ui,
-                                &format!(
-                                    "{phys_cores} Cores / {logical_threads} Threads{mhz_suffix}"
-                                ),
-                                hig_blue(ui),
+                                "CPU Core & Thread Topology",
+                                "Processor model, physical cores, logical threads, clock frequency, and per-core load.",
+                                accent,
                             );
-                        });
-                        ui.add_space(SPACE_XS);
-                        draw_hig_progress_bar(
-                            ui,
-                            ui.available_width(),
-                            10.0,
-                            (cpu_pct.unwrap_or(0.0) / 100.0) as f32,
-                            hig_blue(ui),
-                        );
-                        ui.add_space(SPACE_SM);
-                        ui.label(
-                            RichText::new(format!("Model: {chip_name}"))
-                                .font(FontId::proportional(TEXT_BODY))
-                                .strong(),
-                        );
-                        if !snap.system.cores.is_empty() {
-                            ui.add_space(SPACE_XS);
-                            egui::ScrollArea::vertical()
-                                .id_salt("win_linux_core_topology_scroll")
-                                .max_height(145.0)
-                                .show(ui, |ui| {
-                                    for c in &snap.system.cores {
-                                        let cv = measured_opt(&c.total_percent).unwrap_or(0.0);
-                                        ui.horizontal(|ui| {
-                                            ui.add_sized(
-                                                [78.0, 16.0],
-                                                egui::Label::new(
-                                                    RichText::new(format!(
-                                                        "Thread #{}",
-                                                        c.core_index
-                                                    ))
-                                                    .font(FontId::proportional(TEXT_CAPTION)),
-                                                ),
-                                            );
-                                            draw_hig_progress_bar(
-                                                ui,
-                                                110.0,
-                                                7.0,
-                                                (cv / 100.0).clamp(0.0, 1.0) as f32,
-                                                hig_blue(ui),
-                                            );
-                                            ui.label(
-                                                RichText::new(c.total_percent.format_with_unit(1, "%"))
-                                                    .font(FontId::proportional(TEXT_CAPTION)),
-                                            );
-                                        });
-                                    }
-                                });
-                        }
-                    });
-
-                    hig_card(&mut cols[1], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let gpu_title = if !snap.system.gpu_model.is_empty() {
-                            format!(
-                                "Dedicated & Integrated GPU Telemetry ({})",
-                                snap.system.gpu_model
-                            )
-                        } else {
-                            "Dedicated & Integrated GPU Telemetry".to_string()
-                        };
-                        hig_card_header(
-                            ui,
-                            &gpu_title,
-                            "GPU core load, dedicated VRAM used/total, board power draw, clocks, and fan speed.",
-                            accent,
-                        );
-                        let gpu_pct = measured_opt(&snap.system.gpu_utilization_percent);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    snap.system
-                                        .gpu_utilization_percent
-                                        .format_with_unit(1, "%"),
-                                )
-                                .font(FontId::proportional(TEXT_TITLE))
-                                .strong()
-                                .color(accent),
-                            );
-                            let gpu_badge = match measured_opt(&sp.gpu_clock_mhz) {
-                                Some(mhz) => format!(
-                                    "{mhz:.0} MHz · {}",
-                                    sp.gpu_watts.format_with_unit(1, "W")
-                                ),
-                                None => format!(
-                                    "Board Power: {}",
-                                    sp.gpu_watts.format_with_unit(1, "W")
-                                ),
-                            };
-                            hig_status_pill(ui, &gpu_badge, accent);
-                            if let Some(fan_block) =
-                                sp.media_blocks.iter().find(|b| b.id == "gpu_fan")
-                                && let Some(fan_pct) =
-                                    measured_opt(&fan_block.active_residency_percent)
-                            {
+                            let cpu_pct = measured_opt(&snap.system.cpu_percent);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(snap.system.cpu_percent.format_with_unit(1, "%"))
+                                        .font(FontId::proportional(TEXT_TITLE))
+                                        .strong()
+                                        .color(hig_blue(ui)),
+                                );
+                                let mhz_suffix = measured_opt(&sp.p_cluster_mhz)
+                                    .map_or_else(String::new, |m| format!(" · {m:.0} MHz"));
                                 hig_status_pill(
                                     ui,
-                                    &format!("Fan: {fan_pct:.0}%"),
-                                    hig_green(ui),
+                                    &format!(
+                                        "{phys_cores} Cores / {logical_threads} Threads{mhz_suffix}"
+                                    ),
+                                    hig_blue(ui),
+                                );
+                            });
+                            ui.add_space(SPACE_XS);
+                            draw_hig_progress_bar(
+                                ui,
+                                ui.available_width(),
+                                10.0,
+                                (cpu_pct.unwrap_or(0.0) / 100.0) as f32,
+                                hig_blue(ui),
+                            );
+                            ui.add_space(SPACE_SM);
+                            ui.label(
+                                RichText::new(format!("Model: {chip_name}"))
+                                    .font(FontId::proportional(TEXT_BODY))
+                                    .strong(),
+                            );
+                            if !snap.system.cores.is_empty() {
+                                ui.add_space(SPACE_XS);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("win_linux_core_topology_scroll")
+                                    .max_height(145.0)
+                                    .show(ui, |ui| {
+                                        for c in &snap.system.cores {
+                                            let cv = measured_opt(&c.total_percent).unwrap_or(0.0);
+                                            draw_responsive_bar_row(
+                                                ui,
+                                                &format!("Thread #{}", c.core_index),
+                                                false,
+                                                true,
+                                                (cv / 100.0) as f32,
+                                                7.0,
+                                                hig_blue(ui),
+                                                &c.total_percent.format_with_unit(1, "%"),
+                                                None,
+                                            );
+                                        }
+                                    });
+                            }
+                        });
+                    },
+                    |right_ui| {
+                        hig_card(right_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let gpu_title = if !snap.system.gpu_model.is_empty() {
+                                format!(
+                                    "Dedicated & Integrated GPU Telemetry ({})",
+                                    snap.system.gpu_model
+                                )
+                            } else {
+                                "Dedicated & Integrated GPU Telemetry".to_string()
+                            };
+                            hig_card_header(
+                                ui,
+                                &gpu_title,
+                                "GPU core load, dedicated VRAM used/total, board power draw, clocks, and fan speed.",
+                                accent,
+                            );
+                            let gpu_pct = measured_opt(&snap.system.gpu_utilization_percent);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        snap.system
+                                            .gpu_utilization_percent
+                                            .format_with_unit(1, "%"),
+                                    )
+                                    .font(FontId::proportional(TEXT_TITLE))
+                                    .strong()
+                                    .color(accent),
+                                );
+                                let gpu_badge = match measured_opt(&sp.gpu_clock_mhz) {
+                                    Some(mhz) => format!(
+                                        "{mhz:.0} MHz · {}",
+                                        sp.gpu_watts.format_with_unit(1, "W")
+                                    ),
+                                    None => format!(
+                                        "Board Power: {}",
+                                        sp.gpu_watts.format_with_unit(1, "W")
+                                    ),
+                                };
+                                hig_status_pill(ui, &gpu_badge, accent);
+                                if let Some(fan_block) =
+                                    sp.media_blocks.iter().find(|b| b.id == "gpu_fan")
+                                    && let Some(fan_pct) =
+                                        measured_opt(&fan_block.active_residency_percent)
+                                {
+                                    hig_status_pill(
+                                        ui,
+                                        &format!("Fan: {fan_pct:.0}%"),
+                                        hig_green(ui),
+                                    );
+                                }
+                            });
+                            ui.add_space(SPACE_XS);
+                            draw_hig_progress_bar(
+                                ui,
+                                ui.available_width(),
+                                10.0,
+                                (gpu_pct.unwrap_or(0.0) / 100.0) as f32,
+                                accent,
+                            );
+                            ui.add_space(SPACE_SM);
+                            let vram_used = measured_zero(&snap.system.gpu_in_use_memory_bytes);
+                            let vram_tot = measured_zero(&snap.system.gpu_alloc_memory_bytes);
+                            let vram_frac = if vram_tot > 0.0 {
+                                (vram_used / vram_tot).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.0
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "VRAM Used: {} / {}",
+                                    format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
+                                    format_metric_bytes(&snap.system.gpu_alloc_memory_bytes),
+                                ))
+                                .font(FontId::proportional(TEXT_BODY))
+                                .strong(),
+                            );
+                            ui.add_space(SPACE_XS);
+                            draw_hig_progress_bar(
+                                ui,
+                                ui.available_width(),
+                                8.0,
+                                vram_frac,
+                                hig_purple(ui),
+                            );
+                            if !sp.cluster_clocks.is_empty() {
+                                ui.add_space(SPACE_XS);
+                                let clocks_str = sp
+                                    .cluster_clocks
+                                    .iter()
+                                    .map(|c| {
+                                        format!(
+                                            "{}: {}",
+                                            c.cluster_name,
+                                            c.effective_mhz.format_with_unit(0, "MHz")
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                ui.label(
+                                    RichText::new(clocks_str)
+                                        .font(FontId::proportional(TEXT_CAPTION))
+                                        .color(ui.visuals().weak_text_color()),
                                 );
                             }
                         });
-                        ui.add_space(SPACE_XS);
-                        draw_hig_progress_bar(
-                            ui,
-                            ui.available_width(),
-                            10.0,
-                            (gpu_pct.unwrap_or(0.0) / 100.0) as f32,
-                            accent,
-                        );
-                        ui.add_space(SPACE_SM);
-                        let vram_used = measured_zero(&snap.system.gpu_in_use_memory_bytes);
-                        let vram_tot = measured_zero(&snap.system.gpu_alloc_memory_bytes);
-                        let vram_frac = if vram_tot > 0.0 {
-                            (vram_used / vram_tot).clamp(0.0, 1.0) as f32
-                        } else {
-                            0.0
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "VRAM Used: {} / {}",
-                                format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
-                                format_metric_bytes(&snap.system.gpu_alloc_memory_bytes),
-                            ))
-                            .font(FontId::proportional(TEXT_BODY))
-                            .strong(),
-                        );
-                        ui.add_space(SPACE_XS);
-                        draw_hig_progress_bar(
-                            ui,
-                            ui.available_width(),
-                            8.0,
-                            vram_frac,
-                            hig_purple(ui),
-                        );
-                        if !sp.cluster_clocks.is_empty() {
-                            ui.add_space(SPACE_XS);
-                            let clocks_str = sp
-                                .cluster_clocks
-                                .iter()
-                                .map(|c| {
-                                    format!(
-                                        "{}: {}",
-                                        c.cluster_name,
-                                        c.effective_mhz.format_with_unit(0, "MHz")
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            ui.label(
-                                RichText::new(clocks_str)
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        }
-                    });
-                });
+                    },
+                );
 
                 ui.add_space(SPACE_MD);
 
                 // Row 2: (3) Compute & Media Engines Card + (4) Hardware Thermal Sensors Card
-                ui.columns(2, |cols| {
-                    hig_card(&mut cols[0], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Compute & Media Engines",
-                            "3D graphics, compute shaders, DMA copy, and hardware video decode/encode engine load.",
-                            accent,
-                        );
-                        if sp.media_blocks.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "No individual 3D / Compute / Video engine counters reported.",
-                                )
-                                .color(ui.visuals().weak_text_color()),
-                            );
-                        } else {
-                            for block in &sp.media_blocks {
-                                let v =
-                                    measured_opt(&block.active_residency_percent).unwrap_or(0.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        [165.0, 18.0],
-                                        egui::Label::new(
-                                            RichText::new(block.label.as_str()).strong(),
-                                        ),
-                                    );
-                                    draw_hig_progress_bar(
-                                        ui,
-                                        115.0,
-                                        8.0,
-                                        (v / 100.0).clamp(0.0, 1.0) as f32,
-                                        hig_blue(ui),
-                                    );
-                                    ui.label(
-                                        block.active_residency_percent.format_with_unit(1, "%"),
-                                    );
-                                });
-                            }
-                        }
-                    });
-
-                    hig_card(&mut cols[1], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            &format!(
-                                "Hardware Thermal Sensors ({})",
-                                platform.thermal_source_badge()
-                            ),
-                            "GPU core temperature, CPU package / ACPI thermal zones, and thermal throttling state.",
-                            accent,
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            hig_status_pill(ui, &temp_badge, temp_col);
-                            hig_status_pill(
+                hig_columns_2_equal(
+                    ui,
+                    "win_linux_media_thermals_row",
+                    |left_ui| {
+                        hig_card(left_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
                                 ui,
-                                &format!("Source: {}", platform.thermal_source_badge()),
-                                hig_blue(ui),
+                                "Compute & Media Engines",
+                                "3D graphics, compute shaders, DMA copy, and hardware video decode/encode engine load.",
+                                accent,
                             );
-                            hig_status_pill(
+                            if sp.media_blocks.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No individual 3D / Compute / Video engine counters reported.",
+                                    )
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                            } else {
+                                for block in &sp.media_blocks {
+                                    let v = measured_opt(&block.active_residency_percent)
+                                        .unwrap_or(0.0);
+                                    draw_responsive_bar_row(
+                                        ui,
+                                        block.label.as_str(),
+                                        true,
+                                        false,
+                                        (v / 100.0) as f32,
+                                        8.0,
+                                        hig_blue(ui),
+                                        &block.active_residency_percent.format_with_unit(1, "%"),
+                                        None,
+                                    );
+                                }
+                            }
+                        });
+                    },
+                    |right_ui| {
+                        hig_card(right_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            hig_card_header(
                                 ui,
                                 &format!(
-                                    "Warning Level: {}",
-                                    th.warning_level.format_with_unit(0, "")
+                                    "Hardware Thermal Sensors ({})",
+                                    platform.thermal_source_badge()
                                 ),
-                                if measured_zero(&th.warning_level) > 0.0 {
-                                    hig_amber(ui)
-                                } else {
-                                    hig_green(ui)
-                                },
+                                "GPU core temperature, CPU package / ACPI thermal zones, and thermal throttling state.",
+                                accent,
                             );
-                        });
-                        ui.add_space(SPACE_SM);
-                        if th.sensors.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "No hardware thermal sensors reported by active drivers.",
-                                )
-                                .color(ui.visuals().weak_text_color()),
-                            );
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt("hw_thermals_scroll")
-                                .max_height(210.0)
-                                .show(ui, |ui| {
-                                    for s in &th.sensors {
-                                        let tc = measured_opt(&s.celsius);
-                                        let col = match tc {
-                                            Some(t) if t > 85.0 => hig_red(ui),
-                                            Some(t) if t >= 65.0 => hig_amber(ui),
-                                            Some(_) => hig_green(ui),
-                                            None => hig_gray(ui),
-                                        };
-                                        ui.horizontal(|ui| {
-                                            ui.add_sized(
-                                                [165.0, 18.0],
-                                                egui::Label::new(s.name.as_str()).truncate(),
-                                            );
-                                            draw_hig_progress_bar(
+                            ui.horizontal_wrapped(|ui| {
+                                hig_status_pill(ui, &temp_badge, temp_col);
+                                hig_status_pill(
+                                    ui,
+                                    &format!("Source: {}", platform.thermal_source_badge()),
+                                    hig_blue(ui),
+                                );
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "Warning Level: {}",
+                                        th.warning_level.format_with_unit(0, "")
+                                    ),
+                                    if measured_zero(&th.warning_level) > 0.0 {
+                                        hig_amber(ui)
+                                    } else {
+                                        hig_green(ui)
+                                    },
+                                );
+                            });
+                            ui.add_space(SPACE_SM);
+                            if th.sensors.is_empty() {
+                                ui.label(
+                                    RichText::new(
+                                        "No hardware thermal sensors reported by active drivers.",
+                                    )
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("hw_thermals_scroll")
+                                    .max_height(210.0)
+                                    .show(ui, |ui| {
+                                        for s in &th.sensors {
+                                            let tc = measured_opt(&s.celsius);
+                                            let col = match tc {
+                                                Some(t) if t > 85.0 => hig_red(ui),
+                                                Some(t) if t >= 65.0 => hig_amber(ui),
+                                                Some(_) => hig_green(ui),
+                                                None => hig_gray(ui),
+                                            };
+                                            draw_responsive_bar_row(
                                                 ui,
-                                                105.0,
+                                                s.name.as_str(),
+                                                false,
+                                                false,
+                                                (tc.unwrap_or(0.0) / 110.0) as f32,
                                                 7.0,
-                                                (tc.unwrap_or(0.0) / 110.0).clamp(0.0, 1.0)
-                                                    as f32,
                                                 col,
+                                                &s.celsius.format_with_unit(1, "C"),
+                                                Some(col),
                                             );
-                                            ui.label(
-                                                RichText::new(s.celsius.format_with_unit(1, "C"))
-                                                    .color(col),
-                                            );
-                                        });
-                                    }
-                                });
-                        }
-                    });
-                });
+                                        }
+                                    });
+                            }
+                        });
+                    },
+                );
             }
         });
 }
@@ -13394,8 +16400,54 @@ enum ChromeAction {
     ResetConfirmations,
 }
 
-/// Display, VFD, refresh rate, Gaming Mode and popout controls (moved out of the top bar and
-/// sidebar, UX plan step 3). Returns (prefs dirty, deferred actions).
+/// Formats the quiet single-line bottom health strip.
+fn format_status_bar_text(
+    snapshot: &SystemSnapshot,
+    primary_ip: Option<&str>,
+    alert_count: usize,
+    action_status: &str,
+) -> String {
+    let provider_str = if snapshot.provider_health.is_empty() {
+        "Native providers initializing".to_string()
+    } else {
+        let total = snapshot.provider_health.len();
+        let unhealthy = snapshot
+            .provider_health
+            .iter()
+            .filter(|p| p.state != ProviderHealthState::Healthy)
+            .count();
+        if unhealthy == 0 {
+            "Native providers healthy".to_string()
+        } else if unhealthy == total {
+            "Native providers unavailable".to_string()
+        } else {
+            format!("Native providers degraded ({unhealthy}/{total})")
+        }
+    };
+    let proc_count = snapshot.processes.len();
+    let proc_str = if proc_count == 1 {
+        "1 process".to_string()
+    } else {
+        format!("{proc_count} processes")
+    };
+    let ip_str = match primary_ip.map(str::trim) {
+        Some(ip) if !ip.is_empty() => format!("IP {ip}"),
+        _ => "IP unavailable".to_string(),
+    };
+    let mut line = format!("{provider_str} · {proc_str} · {ip_str}");
+    if alert_count > 0 {
+        line.push_str(&format!(" · Alerts: {alert_count}"));
+    }
+    let trimmed_action = action_status.trim();
+    if !trimmed_action.is_empty() {
+        line.push_str(" · ");
+        line.push_str(trimmed_action);
+    }
+    line
+}
+
+/// Display, VFD, refresh rate, Gaming Mode and popout controls for the Popout & Display tab.
+/// Returns (prefs dirty, deferred actions).
 fn draw_chrome_controls(
     ui: &mut egui::Ui,
     theme: &mut crate::theme::ThemeEngine,
@@ -13403,22 +16455,20 @@ fn draw_chrome_controls(
     rate_ms: u64,
     gaming_active: bool,
     popout_active: bool,
-    skips_set: bool,
+    accent: Color32,
 ) -> (bool, Vec<ChromeAction>) {
     let mut dirty = false;
     let mut actions = Vec::new();
-    ui.add_space(SPACE_SM);
     hig_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
         hig_card_header(
             ui,
-            "Display, VFD, Refresh & Popout",
-            "Controls that used to sit in the top bar and sidebar.",
-            ui.visuals().text_color(),
+            "Display & Telemetry Cadence",
+            "Configure display tint, VFD phosphor color, telemetry refresh cadence, and Gaming Mode.",
+            accent,
         );
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Display:").color(ui.visuals().weak_text_color()));
-            let is_tint = !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
+        let is_tint = !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
+        settings_row(ui, "Display Mode", |ui| {
             if ui
                 .selectable_label(theme.display_mode == DisplayMode::Color, "Color")
                 .on_hover_text("Use full-color Crystal Glass theme palette")
@@ -13467,8 +16517,7 @@ fn draw_chrome_controls(
                     .on_hover_text("Choose phosphor tint hue");
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("VFD color:").color(ui.visuals().weak_text_color()));
+        settings_row(ui, "VFD Color", |ui| {
             for (vc, label) in [
                 (VfdTextColor::Automatic, "Auto"),
                 (VfdTextColor::Amber, "Amber"),
@@ -13485,8 +16534,7 @@ fn draw_chrome_controls(
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Refresh rate:").color(ui.visuals().weak_text_color()));
+        settings_row(ui, "Refresh Rate", |ui| {
             for (ms, label, tip) in [
                 (250u64, "4Hz", "Fast telemetry sampling (250 ms)"),
                 (500, "2Hz", "Normal telemetry sampling (500 ms)"),
@@ -13502,8 +16550,7 @@ fn draw_chrome_controls(
                 }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Gaming Mode:").color(ui.visuals().weak_text_color()));
+        settings_row(ui, "Gaming Mode", |ui| {
             let label = if gaming_active { "Turn off" } else { "Turn on" };
             if ui
                 .button(label)
@@ -13515,8 +16562,19 @@ fn draw_chrome_controls(
                 actions.push(ChromeAction::ToggleGaming);
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Popout Mini-Monitor:").color(ui.visuals().weak_text_color()));
+    });
+
+    ui.add_space(SPACE_SM);
+
+    hig_card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        hig_card_header(
+            ui,
+            "Popout Mini-Monitor",
+            "Configure the floating .nexusskin desktop mini-monitor window, skin, opacity, and placement.",
+            accent,
+        );
+        settings_row(ui, "Popout Window", |ui| {
             let toggle_lbl = if popout_active {
                 "Dock Popout (On Desktop)"
             } else {
@@ -13531,27 +16589,11 @@ fn draw_chrome_controls(
             {
                 actions.push(ChromeAction::TogglePopout);
             }
-            if ui
-                .button("Reset Popout Position")
-                .on_hover_text(
-                    "Move the floating desktop mini-monitor back to its default screen position",
-                )
-                .clicked()
-            {
-                actions.push(ChromeAction::ResetPopoutPosition);
-            }
-            if ui
-                .add_enabled(skips_set, egui::Button::new("Reset Confirmations"))
-                .on_hover_text(
-                    "Ask for confirmation again before Quit, Force Quit, Suspend, Resume and Set Priority",
-                )
-                .clicked()
-            {
-                actions.push(ChromeAction::ResetConfirmations);
-            }
+        });
+        settings_row(ui, "Popout Skin", |ui| {
             let cur_skin_label = popout_skin_short_label(theme.active_skin_id.as_str());
             egui::ComboBox::from_id_salt("settings_popout_skin_combo")
-                .selected_text(format!("Skin: {cur_skin_label}"))
+                .selected_text(cur_skin_label)
                 .show_ui(ui, |ui| {
                     for (skin_id, skin_label) in [
                         ("com.nexus.console", "Console (Default)"),
@@ -13570,8 +16612,161 @@ fn draw_chrome_controls(
                     }
                 });
         });
+        if popout_active {
+            settings_row(ui, "Window Level", |ui| {
+                for (pm, lbl) in [
+                    (PopoutMode::TopMost, "TopMost"),
+                    (PopoutMode::Normal, "Normal"),
+                    (PopoutMode::Desktop, "Desktop"),
+                ] {
+                    if ui
+                        .selectable_label(theme.popout_mode == pm, lbl)
+                        .clicked()
+                    {
+                        theme.popout_mode = pm;
+                        dirty = true;
+                    }
+                }
+            });
+        }
+        settings_row(ui, "Popout Opacity", |ui| {
+            if ui
+                .add(egui::Slider::new(&mut theme.popout_opacity, 0.20..=1.0).fixed_decimals(2))
+                .changed()
+            {
+                dirty = true;
+            }
+        });
+        settings_row(ui, "Full Opacity on Hover", |ui| {
+            if ui.checkbox(&mut theme.popout_opaque_on_hover, "").changed() {
+                dirty = true;
+            }
+        });
+        settings_row(ui, "Default Placement", |ui| {
+            if ui
+                .button("Reset Popout Position")
+                .on_hover_text(
+                    "Move the floating desktop mini-monitor back to its default screen position",
+                )
+                .clicked()
+            {
+                actions.push(ChromeAction::ResetPopoutPosition);
+            }
+        });
     });
+
     (dirty, actions)
+}
+
+fn draw_watchdog_rules_card(
+    ui: &mut egui::Ui,
+    snapshot: &SystemSnapshot,
+    rules_engine: &mut RulesEngine,
+    mem_reclaim: &MemoryReclaimService,
+    new_rule_pattern: &mut String,
+    new_rule_cpu_threshold: &mut f64,
+    accent: Color32,
+) -> bool {
+    let mut rules_changed = false;
+    hig_card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        hig_card_header(
+            ui,
+            "Watchdog Rules",
+            "Create persistent process patterns that automatically adjust priority or trigger alerts.",
+            accent,
+        );
+        settings_row(ui, "Process Pattern", |ui| {
+            let w = (ui.available_width() * 0.45).clamp(150.0, 220.0);
+            ui.add(
+                egui::TextEdit::singleline(new_rule_pattern)
+                    .hint_text("e.g. mdworker, node, python")
+                    .desired_width(w),
+            );
+        });
+        settings_row(ui, "CPU % Threshold", |ui| {
+            ui.add(egui::Slider::new(new_rule_cpu_threshold, 0.5..=95.0).fixed_decimals(1));
+        });
+        settings_row(ui, "Save Watchdog Rule", |ui| {
+            let can_add = !new_rule_pattern.trim().is_empty();
+            if ui
+                .add_enabled(can_add, egui::Button::new("Add Rule & Persist"))
+                .clicked()
+            {
+                let id = format!("rule.{}", rules_engine.rules.len() + 1);
+                rules_engine.add_rule(ProcessRule {
+                    id: CompactString::from(id),
+                    process_pattern: CompactString::from(new_rule_pattern.trim()),
+                    cpu_percent_threshold: Some(*new_rule_cpu_threshold),
+                    target_priority: Some(10),
+                    ..Default::default()
+                });
+                rules_changed = true;
+            }
+        });
+        ui.add_space(SPACE_XS);
+        let events = rules_engine.evaluate_snapshot(snapshot, now_unix_ms());
+        let reclaim_candidates = mem_reclaim.candidates(snapshot, 5);
+        ui.horizontal_wrapped(|ui| {
+            hig_status_pill(
+                ui,
+                &format!("Persisted Rules: {}", rules_engine.rules.len()),
+                hig_blue(ui),
+            );
+            hig_status_pill(
+                ui,
+                &format!("Active Triggers: {}", events.len()),
+                if events.is_empty() {
+                    hig_green(ui)
+                } else {
+                    hig_amber(ui)
+                },
+            );
+            hig_status_pill(
+                ui,
+                &format!("Memory Reclaim Candidates: {}", reclaim_candidates.len()),
+                hig_purple(ui),
+            );
+        });
+        if !events.is_empty() {
+            ui.add_space(SPACE_XS);
+            for ev in events.iter().take(8) {
+                let target = ev
+                    .target_priority
+                    .map_or_else(|| "alert".to_string(), |n| format!("nice {n:+}"));
+                ui.label(format!(
+                    "• [{}] {} (PID {}) -> {}",
+                    ev.rule_id, ev.process_name, ev.process_key.pid, target,
+                ));
+            }
+        }
+    });
+    rules_changed
+}
+
+fn draw_confirmations_card(ui: &mut egui::Ui, skips_set: bool, accent: Color32) -> bool {
+    let mut reset_clicked = false;
+    hig_card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        hig_card_header(
+            ui,
+            "Safety & Confirmations",
+            "Restore confirmation prompts for Quit, Force Quit, Suspend, Resume, and Set Priority.",
+            accent,
+        );
+        settings_row(ui, "Process Action Confirmations", |ui| {
+            if ui
+                .add_enabled(skips_set, egui::Button::new("Reset Confirmations"))
+                .on_hover_text(
+                    "Ask for confirmation again before Quit, Force Quit, Suspend, Resume and Set Priority",
+                )
+                .clicked()
+            {
+                reset_clicked = true;
+            }
+        });
+    });
+    reset_clicked
 }
 
 fn popout_skin_short_label(skin_id: &str) -> &'static str {
@@ -13583,6 +16778,170 @@ fn popout_skin_short_label(skin_id: &str) -> &'static str {
         "com.nexus.wintaskman" => "Win2000",
         _ => "Console",
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SummaryTileTarget {
+    CpuMeter,
+    PowerMeter,
+    TempMeter,
+    GpuMeter,
+    CpuOverview,
+    MemoryUtilization,
+    Network,
+    Disks,
+    AneNpu,
+    SystemPressureHealth,
+}
+
+fn summary_tile_route(target: SummaryTileTarget) -> (Destination, PerfSubTab) {
+    let subtab = match target {
+        SummaryTileTarget::CpuMeter | SummaryTileTarget::CpuOverview => PerfSubTab::Cpu,
+        SummaryTileTarget::PowerMeter => PerfSubTab::Energy,
+        SummaryTileTarget::TempMeter => PerfSubTab::Thermals,
+        SummaryTileTarget::GpuMeter => PerfSubTab::Gpu,
+        SummaryTileTarget::MemoryUtilization | SummaryTileTarget::SystemPressureHealth => {
+            PerfSubTab::Memory
+        }
+        SummaryTileTarget::Network => PerfSubTab::Network,
+        SummaryTileTarget::Disks => PerfSubTab::Disks,
+        SummaryTileTarget::AneNpu => PerfSubTab::Npu,
+    };
+    (Destination::Performance, subtab)
+}
+
+fn top_cpu_indices(processes: &[ProcessSnapshot], limit: usize) -> Vec<usize> {
+    if limit == 0 || processes.is_empty() {
+        return Vec::new();
+    }
+    let mut indices: Vec<usize> = (0..processes.len()).collect();
+    let cmp = |&ia: &usize, &ib: &usize| {
+        let a = &processes[ia];
+        let b = &processes[ib];
+        let ca = measured_opt(&a.cpu_percent).unwrap_or(0.0);
+        let cb = measured_opt(&b.cpu_percent).unwrap_or(0.0);
+        cb.partial_cmp(&ca)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                let ma = metric_mib(&a.phys_footprint_bytes);
+                let mb = metric_mib(&b.phys_footprint_bytes);
+                mb.partial_cmp(&ma).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.key.pid.cmp(&b.key.pid))
+    };
+    if indices.len() > limit {
+        indices.select_nth_unstable_by(limit, cmp);
+        indices.truncate(limit);
+    }
+    indices.sort_by(cmp);
+    indices
+}
+
+#[cfg(test)]
+fn rank_top_cpu_processes(
+    processes: &[ProcessSnapshot],
+    limit: usize,
+) -> Vec<&ProcessSnapshot> {
+    top_cpu_indices(processes, limit)
+        .into_iter()
+        .map(|idx| &processes[idx])
+        .collect()
+}
+
+fn process_visible_limit(
+    rows: &[ProcessTableRowView],
+    selected_pid: Option<i32>,
+    base_limit: usize,
+) -> usize {
+    let Some(pid) = selected_pid else {
+        return base_limit;
+    };
+    rows.iter()
+        .position(|r| r.snapshot.key.pid == pid)
+        .map_or(base_limit, |idx| (idx + 10).max(base_limit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_summary_bottom_tile(
+    ui: &mut egui::Ui,
+    min_inner_h: f32,
+    title: &str,
+    kpi: &str,
+    detail: &str,
+    kpi_color: Color32,
+    accent: Color32,
+    hover_hint: &str,
+) -> egui::Response {
+    let fill = ui.visuals().extreme_bg_color;
+    let existing = ui.visuals().widgets.noninteractive.bg_stroke;
+    let hairline = if existing.width > 0.0 && existing.color != Color32::TRANSPARENT {
+        existing.color
+    } else if ui.visuals().dark_mode {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 22)
+    };
+    let margin = ui.style().spacing.window_margin;
+    let inner = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, hairline))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(min_inner_h);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .font(FontId::proportional(TEXT_BODY))
+                            .strong()
+                            .color(ui.visuals().strong_text_color()),
+                    )
+                    .truncate(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("›")
+                            .font(FontId::proportional(TEXT_SECTION))
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                });
+            });
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(kpi)
+                        .font(FontId::proportional(TEXT_SECTION))
+                        .strong()
+                        .color(kpi_color),
+                )
+                .truncate(),
+            );
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(detail)
+                        .font(FontId::proportional(TEXT_CAPTION))
+                        .color(ui.visuals().weak_text_color()),
+                )
+                .truncate(),
+            );
+        });
+    let resp = inner
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover_hint);
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(10),
+            Stroke::new(1.25, accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp
 }
 
 /// The process a context-menu action targets: the key captured when the menu opened,
@@ -13598,6 +16957,7 @@ fn resolve_menu_target(
 #[cfg(test)]
 mod menu_target_tests {
     use super::*;
+    use nexus_core::ProviderHealth;
 
     fn key(pid: i32) -> ProcessKey {
         ProcessKey {
@@ -13624,5 +16984,214 @@ mod menu_target_tests {
             None
         );
         assert_eq!(resolve_menu_target(None, live.iter().copied()), None);
+    }
+
+    #[test]
+    fn status_bar_formats_quiet_health_strip_and_optional_suffixes() {
+        let mut snap = SystemSnapshot::new_empty(1, 100);
+        snap.provider_health.push(ProviderHealth {
+            id: CompactString::const_new("macos.cpu"),
+            state: ProviderHealthState::Healthy,
+            consecutive_failures: 0,
+            last_success_at_ns: 100,
+            last_error: None,
+        });
+        snap.provider_health.push(ProviderHealth {
+            id: CompactString::const_new("macos.memory"),
+            state: ProviderHealthState::Healthy,
+            consecutive_failures: 0,
+            last_success_at_ns: 100,
+            last_error: None,
+        });
+
+        assert_eq!(
+            format_status_bar_text(&snap, Some("10.0.0.40"), 0, ""),
+            "Native providers healthy · 0 processes · IP 10.0.0.40"
+        );
+        assert_eq!(
+            format_status_bar_text(&snap, Some("10.0.0.40"), 2, "Gaming Mode on"),
+            "Native providers healthy · 0 processes · IP 10.0.0.40 · Alerts: 2 · Gaming Mode on"
+        );
+
+        snap.provider_health[1].state = ProviderHealthState::Unavailable;
+        assert_eq!(
+            format_status_bar_text(&snap, None, 0, ""),
+            "Native providers degraded (1/2) · 0 processes · IP unavailable"
+        );
+    }
+
+    #[test]
+    fn summary_tile_routing_maps_each_component_to_expected_perf_subtab() {
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::CpuMeter),
+            (Destination::Performance, PerfSubTab::Cpu)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::CpuOverview),
+            (Destination::Performance, PerfSubTab::Cpu)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::PowerMeter),
+            (Destination::Performance, PerfSubTab::Energy)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::TempMeter),
+            (Destination::Performance, PerfSubTab::Thermals)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::GpuMeter),
+            (Destination::Performance, PerfSubTab::Gpu)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::MemoryUtilization),
+            (Destination::Performance, PerfSubTab::Memory)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::Network),
+            (Destination::Performance, PerfSubTab::Network)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::Disks),
+            (Destination::Performance, PerfSubTab::Disks)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::AneNpu),
+            (Destination::Performance, PerfSubTab::Npu)
+        );
+        assert_eq!(
+            summary_tile_route(SummaryTileTarget::SystemPressureHealth),
+            (Destination::Performance, PerfSubTab::Memory)
+        );
+    }
+
+    #[test]
+    fn top_cpu_process_ranking_and_jump_visibility_work() {
+        let prov = nexus_core::MetricProvenance {
+            source: nexus_core::SourceId(1),
+            unit_tag: None,
+            sampled_at_ns: 100,
+            window_ns: 100,
+            quality: MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        let mk_proc = |pid: i32, cpu: f64, mem_mib: f64| ProcessSnapshot {
+            key: ProcessKey {
+                pid,
+                creation_token_us: pid as u64,
+                uid: Some(501),
+            },
+            ppid: 1,
+            name: CompactString::from(format!("proc_{pid}")),
+            cpu_percent: Metric::measured(cpu, prov),
+            phys_footprint_bytes: Metric::measured(mem_mib * 1024.0 * 1024.0, prov),
+            resident_bytes: Metric::measured(mem_mib * 1024.0 * 1024.0, prov),
+            disk_read_bytes: Metric::measured(0.0, prov),
+            disk_write_bytes: Metric::measured(0.0, prov),
+            exited_at_ns: None,
+        };
+        let procs = vec![
+            mk_proc(10, 4.0, 2000.0),
+            mk_proc(20, 42.5, 100.0),
+            mk_proc(30, 18.0, 500.0),
+            mk_proc(40, 18.0, 900.0),
+        ];
+        let ranked = rank_top_cpu_processes(&procs, 3);
+        assert_eq!(
+            ranked.iter().map(|p| p.key.pid).collect::<Vec<_>>(),
+            vec![20, 40, 30]
+        );
+
+        let mut snap = SystemSnapshot::new_empty(1, 100);
+        for i in 1..=80 {
+            snap.processes
+                .push(mk_proc(i, if i == 75 { 80.0 } else { 1.0 }, (100 - i) as f64));
+        }
+        let mut table = crate::views::ProcessTableState::new();
+        let rows = table.build_rows(&snap);
+        assert_eq!(process_visible_limit(&rows, None, 60), 60);
+        // PID 75 has small memory so in default Memory-descending sort it sits past index 60.
+        let limit = process_visible_limit(&rows, Some(75), 60);
+        assert!(limit > 60, "expected visible limit > 60, got {limit}");
+        assert!(rows.iter().take(limit).any(|r| r.snapshot.key.pid == 75));
+    }
+
+    #[test]
+    fn ensure_pid_visible_in_tree_expands_collapsed_ancestors() {
+        let prov = nexus_core::MetricProvenance {
+            source: nexus_core::SourceId(1),
+            unit_tag: None,
+            sampled_at_ns: 100,
+            window_ns: 100,
+            quality: MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        let mk_proc = |pid: i32, ppid: i32| ProcessSnapshot {
+            key: ProcessKey {
+                pid,
+                creation_token_us: pid as u64,
+                uid: Some(501),
+            },
+            ppid,
+            name: CompactString::from(format!("proc_{pid}")),
+            cpu_percent: Metric::measured(1.0, prov),
+            phys_footprint_bytes: Metric::measured(64.0 * 1024.0 * 1024.0, prov),
+            resident_bytes: Metric::measured(64.0 * 1024.0 * 1024.0, prov),
+            disk_read_bytes: Metric::measured(0.0, prov),
+            disk_write_bytes: Metric::measured(0.0, prov),
+            exited_at_ns: None,
+        };
+        let mut snap = SystemSnapshot::new_empty(1, 100);
+        snap.processes.push(mk_proc(10, 1));
+        snap.processes.push(mk_proc(20, 10));
+        snap.processes.push(mk_proc(30, 20));
+
+        let mut table = crate::views::ProcessTableState::new();
+        table.set_tree(true);
+        let initial = table.build_rows(&snap);
+        // Only root PID 10 starts expanded, so child PID 20 is visible while grandchild PID 30 is collapsed.
+        assert!(initial.iter().any(|r| r.snapshot.key.pid == 20));
+        assert!(!initial.iter().any(|r| r.snapshot.key.pid == 30));
+
+        // Jumping to PID 30 expands its ancestors and makes it visible.
+        table.ensure_pid_visible_in_tree(&snap, 30);
+        let expanded = table.build_rows(&snap);
+        assert!(expanded.iter().any(|r| r.snapshot.key.pid == 30));
+
+        // Collapsing root PID 10 hides grandchild PID 30 again, and re-jumping reveals it.
+        table.toggle_tree_node(&snap.processes[0].key);
+        let collapsed = table.build_rows(&snap);
+        assert!(!collapsed.iter().any(|r| r.snapshot.key.pid == 30));
+
+        table.ensure_pid_visible_in_tree(&snap, 30);
+        let re_expanded = table.build_rows(&snap);
+        assert!(re_expanded.iter().any(|r| r.snapshot.key.pid == 30));
+    }
+
+    #[test]
+    fn benchmark_subtab_defaults_and_installed_apps_and_process_actions_match_spec() {
+        assert_eq!(BenchmarkSubTab::default(), BenchmarkSubTab::OverallScore);
+        assert_eq!(BenchmarkSubTab::ALL.len(), 5);
+        assert_eq!(BenchmarkSubTab::OverallScore.suites().len(), 4);
+        assert_eq!(
+            BenchmarkSubTab::Cpu.suites(),
+            vec![BenchmarkCategory::CPU]
+        );
+        assert_eq!(
+            BenchmarkSubTab::Internet.category(),
+            Some(BenchmarkCategory::Internet)
+        );
+
+        let app_cols = crate::faces::default_app_columns();
+        let visible_ids: Vec<&str> = app_cols
+            .iter()
+            .filter(|c| c.style != ColumnDisplayStyle::Hidden)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(visible_ids, vec!["name", "size"]);
+
+        #[cfg(target_os = "macos")]
+        assert!(!ProcessRowAction::ALL.contains(&ProcessRowAction::Affinity));
+        #[cfg(not(target_os = "macos"))]
+        assert!(ProcessRowAction::ALL.contains(&ProcessRowAction::Affinity));
     }
 }

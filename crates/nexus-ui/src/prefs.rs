@@ -61,9 +61,9 @@ where
     }
 }
 
-/// The preferences schema this build writes. 4 added `density` (Edit Page spec PR 9); every
-/// field added since revision 3 has a serde default, so older files load unchanged.
-pub const SCHEMA_REVISION: u32 = 4;
+/// The preferences schema this build writes. 4 added `density` (Edit Page spec PR 9); 5
+/// migrates legacy all-visible `app_columns` to the slim 2-column default (`App Name`, `Size`).
+pub const SCHEMA_REVISION: u32 = 5;
 
 /// Persistent user configuration storing active `DisplayMode`, `VfdTextColor`, `CrystalGlassPreset`,
 /// custom preset JSON, workspace profile, `.nexusskin` selection, update cadence, text scale,
@@ -118,6 +118,8 @@ pub struct UserPreferences {
     pub smooth_graph_curves: bool,
     #[serde(default = "default_true")]
     pub high_frequency_visuals: bool,
+    #[serde(default)]
+    pub smooth_graph_scrolling: bool,
     #[serde(default = "default_one_f32")]
     pub display_saturation: f32,
     #[serde(default)]
@@ -181,6 +183,7 @@ impl Default for UserPreferences {
             autobalance_enabled: true,
             smooth_graph_curves: true,
             high_frequency_visuals: true,
+            smooth_graph_scrolling: false,
             display_saturation: 1.0,
             saved_custom_presets: Vec::new(),
             process_columns: default_process_columns(),
@@ -319,8 +322,30 @@ impl UserPreferences {
                 });
             }
         }
-        if prefs.schema_revision < SCHEMA_REVISION {
+        if prefs.schema_revision < 4 {
             // 3 -> 4 adds `density` only (serde default Comfortable); nothing to migrate.
+            prefs.schema_revision = 4;
+        }
+        if prefs.schema_revision < SCHEMA_REVISION {
+            let legacy_all_visible = [
+                "name",
+                "version",
+                "size",
+                "cpu",
+                "mem",
+                "bundle_id",
+                "inspect",
+            ]
+            .iter()
+            .all(|id| {
+                prefs
+                    .app_columns
+                    .iter()
+                    .any(|c| c.id == *id && c.style != ColumnDisplayStyle::Hidden)
+            });
+            if legacy_all_visible {
+                prefs.app_columns = default_app_columns();
+            }
             prefs.schema_revision = SCHEMA_REVISION;
         }
         for missing_col in default_app_columns() {
@@ -375,6 +400,7 @@ impl UserPreferences {
         theme.display_saturation = self.display_saturation.clamp(0.0, 1.5);
         theme.smooth_graph_curves = self.smooth_graph_curves;
         theme.high_frequency_visuals = self.high_frequency_visuals;
+        theme.smooth_graph_scrolling = self.smooth_graph_scrolling;
         theme.density = self.density;
     }
 
@@ -401,6 +427,7 @@ impl UserPreferences {
             custom_preset: theme.custom_preset.clone(),
             smooth_graph_curves: theme.smooth_graph_curves,
             high_frequency_visuals: theme.high_frequency_visuals,
+            smooth_graph_scrolling: theme.smooth_graph_scrolling,
             density: theme.density,
             display_saturation: theme.display_saturation.clamp(0.0, 1.5),
             ..Self::default()
@@ -462,5 +489,36 @@ mod tests {
         let loaded = UserPreferences::load_from(&path).expect("load");
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.workspace_profile, prefs.workspace_profile);
+    }
+
+    #[test]
+    fn smooth_graph_scrolling_defaults_false_and_round_trips() {
+        assert!(!UserPreferences::default().smooth_graph_scrolling);
+        let mut theme = ThemeEngine::new();
+        assert!(!theme.smooth_graph_scrolling);
+
+        theme.smooth_graph_scrolling = true;
+        let prefs = UserPreferences::capture_from(&theme, 500, &[]);
+        assert!(prefs.smooth_graph_scrolling);
+
+        let path = tmp_file("smooth_scroll");
+        prefs.save_to(&path).expect("save");
+        let raw = std::fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("\"smoothGraphScrolling\": true"));
+
+        let loaded = UserPreferences::load_from(&path).expect("load");
+        assert!(loaded.smooth_graph_scrolling);
+
+        let mut restored_theme = ThemeEngine::new();
+        loaded.apply_to_theme(&mut restored_theme);
+        assert!(restored_theme.smooth_graph_scrolling);
+
+        // Missing field in older JSON files defaults to false.
+        let mut v: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+        v.as_object_mut().unwrap().remove("smoothGraphScrolling");
+        std::fs::write(&path, v.to_string()).expect("write without field");
+        let legacy = UserPreferences::load_from(&path).expect("load legacy");
+        let _ = std::fs::remove_file(&path);
+        assert!(!legacy.smooth_graph_scrolling);
     }
 }

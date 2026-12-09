@@ -6,13 +6,11 @@
 //! [`upgrade_from_template`], which is versioned by `Page::template_revision`.
 
 use super::edit::{all_ids, tile_count};
-use super::migrate::migrate_legacy_page;
 use super::model::{
-    BindingRole, Column, FaceConfig, FaceId, NodeId, Page, RangeConfig, Row, RowHeight, RowKind,
-    Section, SensorBinding, SensorSelector, TemplateId, Tile,
+    BindingRole, Column, FaceConfig, FaceId, LoadMode, NodeId, Page, PageId, PageMargin,
+    RangeConfig, Row, RowHeight, RowKind, Section, SensorBinding, SensorSelector, TemplateId, Tile,
 };
-use super::store::{MAX_ROWS, MAX_TILES_PER_PAGE};
-use crate::faces::PageEngine;
+use super::store::{DASHBOARD_PAGE_ID, MAX_ROWS, MAX_TILES_PER_PAGE};
 use std::collections::{BTreeMap, HashSet};
 
 /// Template id of the Dashboard page.
@@ -251,13 +249,19 @@ pub fn upgrade_from_template(page: &mut Page) -> Result<bool, UpgradeSkip> {
     Ok(true)
 }
 
-/// The Dashboard as a new install gets it: the template rows, then the Pro rows migrated from
-/// the default legacy layout (cluster grid, SoC power and disk ocean among them, spec
-/// migration step 3). "Reset to template" uses this.
+/// The Dashboard as a new install gets it: the template rows without the migrated legacy
+/// "Pro Telemetry Workspace" tiles. "Reset to template" uses this.
 pub fn builtin_dashboard() -> Page {
-    let (mut page, _) = migrate_legacy_page(&PageEngine::new_default_summary());
-    page.template = Some(TemplateId(DASHBOARD_TEMPLATE_ID.to_string()));
-    // The default page is far below the limits, so the upgrade always applies.
+    let mut page = Page {
+        id: PageId(DASHBOARD_PAGE_ID.to_string()),
+        title: "Dashboard".to_string(),
+        icon: Some("gauge".to_string()),
+        template: Some(TemplateId(DASHBOARD_TEMPLATE_ID.to_string())),
+        template_revision: 0,
+        margin: PageMargin::Large,
+        load: LoadMode::OnStart,
+        rows: Vec::new(),
+    };
     let _ = upgrade_from_template(&mut page);
     page
 }
@@ -464,6 +468,8 @@ pub fn template_page(id: &TemplateId) -> Option<Page> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::faces::PageEngine;
+    use crate::pages::migrate::{PRO_ROW_TITLE, migrate_legacy_page};
     use crate::pages::model::{PageFile, page_file_to_json, parse_page_file};
 
     #[test]
@@ -617,11 +623,23 @@ mod tests {
     fn reset_page_for_dashboard_template() {
         let t = template_page(&TemplateId(DASHBOARD_TEMPLATE_ID.into())).expect("known");
         assert_eq!(t.template_revision, DASHBOARD_TEMPLATE_REVISION);
-        assert_eq!(
-            t.rows.len(),
-            dashboard_template_rows().len() + migrated_legacy().rows.len()
-        );
+        assert_eq!(t.rows.len(), dashboard_template_rows().len());
+        assert_eq!(tile_count(&t), template_tiles());
         assert!(template_page(&TemplateId("builtin.nope".into())).is_none());
+    }
+
+    #[test]
+    fn builtin_dashboard_excludes_pro_telemetry_workspace() {
+        let page = builtin_dashboard();
+        assert_eq!(tile_count(&page), template_tiles());
+        let has_pro_title = page
+            .rows
+            .iter()
+            .any(|r| matches!(&r.kind, RowKind::Title { text } if text == PRO_ROW_TITLE));
+        assert!(
+            !has_pro_title,
+            "builtin_dashboard() must not include the migrated Pro Telemetry Workspace title row"
+        );
     }
 
     #[test]

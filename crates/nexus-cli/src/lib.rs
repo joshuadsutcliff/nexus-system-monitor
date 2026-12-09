@@ -17,7 +17,7 @@ use nexus_core::{
     ConnectionProtocol, DEFAULT_NEXUS_BASELINE, DEFAULT_REMOTE_PORT, DisplayMode, GrafanaDashboard,
     HealthScoring, Metric, MetricReading, PopoutMode, RemoteServerConfig, RemoteServerHandle,
     SystemSnapshot, TelegrafConfigGenerator, ValueState, VfdTextColor, benchmark_ratios, bundled,
-    nexus_score, render_prometheus_metrics, run_cpu_suite, six_character_ratio,
+    format_perf_levels, nexus_score, render_prometheus_metrics, run_cpu_suite, six_character_ratio,
 };
 use nexus_disk::{
     BenchmarkCategory, BenchmarkHistoryStore, DiskSnapshotStore, MetricsHistoryStore,
@@ -828,7 +828,9 @@ pub fn run_cli() -> std::process::ExitCode {
                     report.bottleneck.headline
                 );
                 safe_println!("Explanation: {}", report.bottleneck.explanation);
-                safe_println!("Advice:      {}", report.bottleneck.upgrade_advice);
+                if !report.bottleneck.upgrade_advice.is_empty() {
+                    safe_println!("Advice:      {}", report.bottleneck.upgrade_advice);
+                }
                 for sub in [
                     &report.cpu,
                     &report.memory,
@@ -2001,13 +2003,21 @@ fn print_snapshot_table(snap: &SystemSnapshot) {
         snap.schema_version,
         snap.first_coherence_fault()
     );
-    safe_println!(
-        "Topology: {} P-cores, {} E-cores ({} total logical), GPU: {}",
-        snap.system.performance_core_count,
-        snap.system.efficiency_core_count,
-        snap.system.cores.len(),
-        snap.system.gpu_model
-    );
+    let topology = if snap.system.perf_levels.len() > 2 {
+        format!(
+            "{} ({} total logical)",
+            format_perf_levels(&snap.system.perf_levels),
+            snap.system.cores.len()
+        )
+    } else {
+        format!(
+            "{} P-cores, {} E-cores ({} total logical)",
+            snap.system.performance_core_count,
+            snap.system.efficiency_core_count,
+            snap.system.cores.len()
+        )
+    };
+    safe_println!("Topology: {}, GPU: {}", topology, snap.system.gpu_model);
     safe_println!(
         "{:<32} | {:<18} | {:<16} | {:<13} | {:>10} | Provenance Source",
         "Metric",
@@ -2173,7 +2183,7 @@ fn print_honesty_report(snap1: &SystemSnapshot, snap2: &SystemSnapshot) {
     let skins = bundled::load_bundled_skins().expect("bundled skins must validate");
     safe_println!(
         "\nGPU UI & Assets Verified: 3 WGSL shaders (naga OK) + {} font faces + {} .nexusskin v1 definitions",
-        theme.font_system.db().faces().count(),
+        theme.font_system().db().faces().count(),
         skins.len()
     );
     for s in &skins {

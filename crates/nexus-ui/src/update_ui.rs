@@ -320,23 +320,31 @@ impl UpdateController {
 
     /// Settings controls: auto-check checkbox and manual check button.
     pub fn settings_controls(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
-        ui.heading("Updates");
         let mut auto = self.state.auto_check;
-        if ui
-            .checkbox(&mut auto, "Check for updates on launch")
-            .changed()
-        {
-            self.state.auto_check = auto;
-            self.save_state();
-        }
+        ui.horizontal(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label("Check for updates on launch");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.checkbox(&mut auto, "").changed() {
+                    self.state.auto_check = auto;
+                    self.save_state();
+                }
+            });
+        });
+        ui.add_space(4.0);
         let busy = matches!(self.phase, Phase::Checking | Phase::Downloading);
-        if ui
-            .add_enabled(!busy, egui::Button::new("Check for Updates..."))
-            .clicked()
-        {
-            self.request_manual_check();
-        }
+        ui.horizontal(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(format!("Current version: v{CURRENT_VERSION}"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Check for Updates..."))
+                    .clicked()
+                {
+                    self.request_manual_check();
+                }
+            });
+        });
     }
 }
 

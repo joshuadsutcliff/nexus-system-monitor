@@ -62,7 +62,7 @@ pub use theme::{
     vfd_positional_unlit_srgb,
 };
 pub use views::{
-    Destination, ExitedRowWashStyle, ProcessGroupingMode, ProcessInspectorDossier,
+    Destination, ExitedRowWashStyle, PerfSubTab, ProcessGroupingMode, ProcessInspectorDossier,
     ProcessSortColumn, ProcessTableRowView, ProcessTableState, RankGlowEntry,
     compute_exited_row_wash, heat_ramp_rgba, process_update_excitation,
 };
@@ -128,7 +128,7 @@ impl TaskManagerApp {
         );
     }
 
-    /// Records a snapshot into history and rebuilds process rows only when `sampled_at_ns` advances.
+    /// Records a snapshot into history only when `sampled_at_ns` advances.
     pub fn record_snapshot_history(&mut self, snap: &SystemSnapshot) -> bool {
         if let Some(prev) = self.last_recorded_ns
             && snap.sampled_at_ns <= prev
@@ -138,7 +138,6 @@ impl TaskManagerApp {
         self.last_recorded_ns = Some(snap.sampled_at_ns);
         let sec = (snap.sampled_at_ns as f64) / 1_000_000_000.0;
         self.cpu_history.push_metric(sec, &snap.system.cpu_percent);
-        let _ = self.process_table.build_rows(snap);
         true
     }
 
@@ -150,7 +149,6 @@ impl TaskManagerApp {
             .push_metric(pre_sec, &snap.system.cpu_percent);
         self.cpu_history.push_metric(sec, &snap.system.cpu_percent);
         self.last_recorded_ns = Some(snap.sampled_at_ns);
-        let _ = self.process_table.build_rows(snap);
     }
 
     pub fn apply_snapshot(&mut self, snap: &SystemSnapshot, dt_seconds: f64) {
@@ -218,7 +216,7 @@ mod tests {
         assert_eq!(imported.id.as_str(), "crystal-glass");
 
         // Verify Michroma and LED Dot-Matrix fonts were loaded into cosmic-text fontdb
-        let face_count = theme.font_system.db().faces().count();
+        let face_count = theme.font_system().db().faces().count();
         assert!(
             face_count >= 2,
             "expected at least 2 bundled font faces, got {face_count}"
@@ -815,6 +813,28 @@ mod tests {
     }
 
     #[test]
+    fn revision_4_legacy_all_visible_app_columns_migrates_to_slim_default() {
+        let dir = std::env::temp_dir().join(format!("nexus_rev4_apps_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("prefs.json");
+        let mut legacy = UserPreferences {
+            schema_revision: 4,
+            ..UserPreferences::default()
+        };
+        for col in &mut legacy.app_columns {
+            if col.style == ColumnDisplayStyle::Hidden {
+                col.style = ColumnDisplayStyle::TextOnly;
+            }
+        }
+        legacy.save_to(&path).unwrap();
+
+        let loaded = UserPreferences::load_from(&path).expect("rev 4 loads");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.schema_revision, crate::prefs::SCHEMA_REVISION);
+        assert_eq!(loaded.app_columns, default_app_columns());
+    }
+
+    #[test]
     fn kde_presets_map_scheme_roles_onto_theme_and_visuals() {
         use crate::theme::kde::KdeScheme;
         let dark = KdeScheme::breeze_dark();
@@ -979,6 +999,9 @@ mod tests {
             for dest in Destination::ALL {
                 platform_strings.push(dest.title_for(platform).to_string());
             }
+            for sub in PerfSubTab::ALL {
+                platform_strings.push(sub.label_for(platform).to_string());
+            }
             let joined_labels = platform_strings.join(" | ");
             for forbidden in forbidden_macos_substrings {
                 assert!(
@@ -1097,6 +1120,7 @@ mod tests {
                 logical_cores: 16,
                 p_cores: 8,
                 e_cores: 0,
+                perf_levels: Vec::new(),
                 l2_cache_kb: 4096,
                 l3_cache_kb: 98304,
                 total_ram_bytes: 32 * 1024 * 1024 * 1024,

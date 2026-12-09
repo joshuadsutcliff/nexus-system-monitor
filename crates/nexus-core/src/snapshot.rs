@@ -14,6 +14,23 @@ pub enum LogicalProcessorClass {
     Unknown,
 }
 
+/// One CPU performance tier from `hw.perflevel{i}.*` (e.g., Super, Performance, Efficiency).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerfLevelCount {
+    pub name: CompactString,
+    pub physical_cores: u32,
+    pub logical_cores: u32,
+}
+
+/// Formats CPU performance tiers (e.g., `"2 Super, 4 Performance, 6 Efficiency"`).
+pub fn format_perf_levels(perf_levels: &[PerfLevelCount]) -> String {
+    perf_levels
+        .iter()
+        .map(|t| format!("{} {}", t.physical_cores, t.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoreTelemetry {
     pub core_index: u32,
@@ -31,6 +48,8 @@ pub struct SystemMetrics {
     pub cpu_kernel_percent: Metric<f64>,
     pub performance_core_count: u32,
     pub efficiency_core_count: u32,
+    #[serde(default)]
+    pub perf_levels: Vec<PerfLevelCount>,
     pub cores: Vec<CoreTelemetry>,
     pub load_avg_1m: Metric<f64>,
     pub load_avg_5m: Metric<f64>,
@@ -75,6 +94,7 @@ impl SystemMetrics {
             cpu_kernel_percent: unavail,
             performance_core_count: 0,
             efficiency_core_count: 0,
+            perf_levels: Vec::new(),
             cores: Vec::new(),
             load_avg_1m: unavail,
             load_avg_5m: unavail,
@@ -356,6 +376,17 @@ impl SystemSnapshot {
         }
         if !percent_is_valid(&self.system.gpu_utilization_percent) {
             return Some("system.gpuUtilizationPercent");
+        }
+        if !self.system.perf_levels.is_empty() && !self.system.cores.is_empty() {
+            let perf_logical_sum: usize = self
+                .system
+                .perf_levels
+                .iter()
+                .map(|t| t.logical_cores as usize)
+                .sum();
+            if perf_logical_sum != self.system.cores.len() {
+                return Some("system.perfLevelsCoreCountMismatch");
+            }
         }
 
         let mut proc_keys = HashSet::with_capacity(self.processes.len());

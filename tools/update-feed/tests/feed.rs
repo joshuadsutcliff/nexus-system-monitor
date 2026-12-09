@@ -138,6 +138,12 @@ fn no_published_key_is_a_v090_portable_key() {
             .iter()
             .any(|(k, _)| *k == "linux-x86_64-portable2")
     );
+    assert!(
+        update_feed::ASSET_MAP
+            .iter()
+            .any(|(k, tmpl)| *k == "macos-aarch64-app"
+                && *tmpl == "NexusMonitor-MacOS-arm64-Portable-{v}.tar.gz")
+    );
 }
 
 #[test]

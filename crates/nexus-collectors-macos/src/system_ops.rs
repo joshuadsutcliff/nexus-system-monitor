@@ -1756,7 +1756,63 @@ pub fn detect_local_subnet() -> String {
     "192.168.1.0/24".to_string()
 }
 
+/// Detects the primary non-loopback, non-link-local IPv4 address for status display.
+pub fn detect_primary_ip() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = Command::new("/sbin/ifconfig")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Some(ip) = parse_ifconfig_primary_ip(&text) {
+            return Some(ip);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(out) = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if let Some(pos) = parts.iter().position(|&t| t == "inet")
+                && let Some(cidr) = parts.get(pos + 1)
+                && let Some((ip_s, _)) = cidr.split_once('/')
+                && let Ok(ip) = ip_s.parse::<Ipv4Addr>()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+            {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("8.8.8.8:80").is_ok()
+        && let Ok(SocketAddr::V4(local)) = sock.local_addr()
+        && !local.ip().is_loopback()
+    {
+        return Some(local.ip().to_string());
+    }
+    None
+}
+
+pub fn parse_ifconfig_primary_ip(ifconfig_out: &str) -> Option<String> {
+    parse_ifconfig_primary_ipv4_and_mask(ifconfig_out).map(|(ip, _)| ip.to_string())
+}
+
 pub fn parse_ifconfig_primary_subnet(ifconfig_out: &str) -> Option<String> {
+    let (ip, mask_u32) = parse_ifconfig_primary_ipv4_and_mask(ifconfig_out)?;
+    let net_u32 = u32::from(ip) & mask_u32;
+    let prefix = mask_u32.count_ones();
+    Some(format!("{}/{}", Ipv4Addr::from(net_u32), prefix))
+}
+
+fn parse_ifconfig_primary_ipv4_and_mask(ifconfig_out: &str) -> Option<(Ipv4Addr, u32)> {
     let mut cur_iface_up = false;
     let mut cur_loopback = false;
     for line in ifconfig_out.lines() {
@@ -1779,9 +1835,7 @@ pub fn parse_ifconfig_primary_subnet(ifconfig_out: &str) -> Option<String> {
             {
                 let mask_hex = parts[2].trim_start_matches("0x");
                 if let Ok(mask_u32) = u32::from_str_radix(mask_hex, 16) {
-                    let net_u32 = u32::from(ip) & mask_u32;
-                    let prefix = mask_u32.count_ones();
-                    return Some(format!("{}/{}", Ipv4Addr::from(net_u32), prefix));
+                    return Some((ip, mask_u32));
                 }
             }
         }
@@ -2402,8 +2456,7 @@ pub fn collect_system_hardware() -> &'static SystemHardwareSummary {
                 .unwrap_or_else(|| "Apple Silicon".to_string());
             let physical_cores = sysctl_u32("hw.physicalcpu").unwrap_or(0);
             let logical_cores = sysctl_u32("hw.logicalcpu").unwrap_or(0);
-            let p_cores = sysctl_u32("hw.perflevel0.physicalcpu").unwrap_or(0);
-            let e_cores = sysctl_u32("hw.perflevel1.physicalcpu").unwrap_or(0);
+            let topo = crate::query_macos_cpu_topology();
             let l2_cache_kb = sysctl_u64("hw.l2cachesize").unwrap_or(0) / 1024;
             let l3_cache_kb = sysctl_u64("hw.l3cachesize").unwrap_or(0) / 1024;
             let total_ram_bytes = sysctl_u64("hw.memsize").unwrap_or(0);
@@ -2417,8 +2470,9 @@ pub fn collect_system_hardware() -> &'static SystemHardwareSummary {
                 chip_model: CompactString::from(chip_model),
                 physical_cores,
                 logical_cores,
-                p_cores,
-                e_cores,
+                p_cores: topo.perf_cores,
+                e_cores: topo.eff_cores,
+                perf_levels: topo.perf_levels,
                 l2_cache_kb,
                 l3_cache_kb,
                 total_ram_bytes,
@@ -2449,6 +2503,7 @@ pub fn collect_system_hardware() -> &'static SystemHardwareSummary {
                 logical_cores: 1,
                 p_cores: 1,
                 e_cores: 0,
+                perf_levels: Vec::new(),
                 l2_cache_kb: 0,
                 l3_cache_kb: 0,
                 total_ram_bytes: 0,
@@ -2576,6 +2631,7 @@ fn linux_system_hardware() -> SystemHardwareSummary {
         logical_cores,
         p_cores: physical_cores,
         e_cores: 0,
+        perf_levels: Vec::new(),
         l2_cache_kb,
         l3_cache_kb,
         total_ram_bytes,
@@ -2641,7 +2697,7 @@ fn query_io_accelerator_gpu_info() -> (Option<String>, Option<u32>) {
 }
 
 #[cfg(target_os = "macos")]
-fn sysctl_string(name: &str) -> Option<String> {
+pub(crate) fn sysctl_string(name: &str) -> Option<String> {
     let cname = CString::new(name).ok()?;
     let mut size: usize = 0;
     // SAFETY: First `sysctlbyname` queries string length.
@@ -4643,6 +4699,7 @@ mod win32_ops {
             logical_cores,
             p_cores: logical_cores,
             e_cores: 0,
+            perf_levels: Vec::new(),
             l2_cache_kb: 0,
             l3_cache_kb: 0,
             total_ram_bytes,
@@ -4785,10 +4842,13 @@ udp4       0      0  *.5353                 *.*                                 
         assert!(!disabled.contains("com.apple.foo"));
         assert!(disabled.contains("com.example.bar"));
 
-        let subnet = parse_ifconfig_primary_subnet(
-            "lo0: flags=8049<UP,LOOPBACK,RUNNING>\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST,SMART,RUNNING>\n\tinet 10.0.0.40 netmask 0xffffff00 broadcast 10.0.0.255\n",
-        );
+        let ifconfig_sample = "lo0: flags=8049<UP,LOOPBACK,RUNNING>\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST,SMART,RUNNING>\n\tinet 10.0.0.40 netmask 0xffffff00 broadcast 10.0.0.255\n";
+        let subnet = parse_ifconfig_primary_subnet(ifconfig_sample);
         assert_eq!(subnet.as_deref(), Some("10.0.0.0/24"));
+        assert_eq!(
+            parse_ifconfig_primary_ip(ifconfig_sample).as_deref(),
+            Some("10.0.0.40")
+        );
 
         let arp_sample = "\
 ? (10.0.0.0) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]

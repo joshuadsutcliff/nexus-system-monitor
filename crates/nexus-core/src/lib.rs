@@ -47,8 +47,9 @@ pub use remote::{
 };
 pub use snapshot::{
     ClusterClockMetric, CoreTelemetry, DiskSnapshot, HardwareTelemetryFrame, LogicalProcessorClass,
-    MediaEngineBlockMetric, NetworkSnapshot, ProcessSnapshot, ProviderHealth, SocPowerMetrics,
-    SystemMetrics, SystemSnapshot, ThermalMetrics, ThermalSensorReading, repair_snapshot_coherence,
+    MediaEngineBlockMetric, NetworkSnapshot, PerfLevelCount, ProcessSnapshot, ProviderHealth,
+    SocPowerMetrics, SystemMetrics, SystemSnapshot, ThermalMetrics, ThermalSensorReading,
+    format_perf_levels, repair_snapshot_coherence,
 };
 pub use telemetry::{GrafanaDashboard, TelegrafConfigGenerator, render_prometheus_metrics};
 pub use tokens::{
@@ -721,6 +722,67 @@ mod tests {
     }
 
     #[test]
+    fn coherence_check_validates_perf_levels_against_cores() {
+        let mut snap = SystemSnapshot::new_empty(1, 5_000_000_000);
+        // Empty perf_levels + empty or non-empty cores -> no false positive
+        assert_eq!(snap.first_coherence_fault(), None);
+
+        let prov = sample_prov(Some(UnitTag::PERCENT));
+        let make_core = |idx: u32, class: LogicalProcessorClass| CoreTelemetry {
+            core_index: idx,
+            class,
+            total_percent: Metric::measured(5.0, prov),
+            user_percent: Metric::measured(3.0, prov),
+            system_percent: Metric::measured(2.0, prov),
+            idle_percent: Metric::measured(95.0, prov),
+        };
+
+        // 12 cores on Apple M6 (2 Super + 4 Performance + 6 Efficiency)
+        for idx in 0..6 {
+            snap.system
+                .cores
+                .push(make_core(idx, LogicalProcessorClass::Efficiency));
+        }
+        for idx in 6..12 {
+            snap.system
+                .cores
+                .push(make_core(idx, LogicalProcessorClass::Performance));
+        }
+        assert_eq!(snap.first_coherence_fault(), None);
+
+        // Matching perf_levels -> no fault
+        snap.system.perf_levels = vec![
+            PerfLevelCount {
+                name: CompactString::const_new("Super"),
+                physical_cores: 2,
+                logical_cores: 2,
+            },
+            PerfLevelCount {
+                name: CompactString::const_new("Performance"),
+                physical_cores: 4,
+                logical_cores: 4,
+            },
+            PerfLevelCount {
+                name: CompactString::const_new("Efficiency"),
+                physical_cores: 6,
+                logical_cores: 6,
+            },
+        ];
+        assert_eq!(snap.first_coherence_fault(), None);
+
+        // Mismatched perf_levels logical sum (10 != 12) -> descriptive coherence fault
+        snap.system.perf_levels[2].logical_cores = 4;
+        assert_eq!(
+            snap.first_coherence_fault(),
+            Some("system.perfLevelsCoreCountMismatch")
+        );
+
+        // Empty cores with non-empty perf_levels -> no false positive
+        snap.system.cores.clear();
+        assert_eq!(snap.first_coherence_fault(), None);
+    }
+
+    #[test]
     fn process_key_verifies_creation_token_and_uid() {
         let k1 = ProcessKey {
             pid: 4242,
@@ -797,6 +859,8 @@ mod tests {
         assert_eq!(hub.automation_rx.try_recv().unwrap().generation, 3);
         assert_eq!(hub.storage_rx.try_recv().unwrap().generation, 2);
         assert_eq!(hub.storage_rx.try_recv().unwrap().generation, 3);
+        assert_eq!(SnapshotHub::AUTOMATION_CAPACITY, 8);
+        assert_eq!(SnapshotHub::STORAGE_CAPACITY, 8);
     }
 
     #[test]

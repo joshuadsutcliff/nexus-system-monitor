@@ -58,3 +58,8 @@ nexus-collectors-windows = { path = "crates/nexus-collectors-windows" }
 nexus-disk = { path = "crates/nexus-disk" }
 nexus-automation = { path = "crates/nexus-automation" }
 nexus-ui = { path = "crates/nexus-ui" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

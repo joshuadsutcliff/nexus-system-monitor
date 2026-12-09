@@ -1,4 +1,4 @@
-use crate::{Metric, ProcessKey};
+use crate::{Metric, PerfLevelCount, ProcessKey};
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
@@ -524,6 +524,8 @@ pub struct SystemHardwareSummary {
     pub logical_cores: u32,
     pub p_cores: u32,
     pub e_cores: u32,
+    #[serde(default)]
+    pub perf_levels: Vec<PerfLevelCount>,
     pub l2_cache_kb: u64,
     pub l3_cache_kb: u64,
     pub total_ram_bytes: u64,

@@ -6,9 +6,10 @@ use nexus_core::{
 };
 use nexus_disk::DiskScanReport;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 fn default_span() -> u8 {
     1
@@ -1583,7 +1584,7 @@ pub fn default_app_columns() -> Vec<TableColumnConfig> {
             id: CompactString::const_new("version"),
             label: CompactString::const_new("Version"),
             is_percentage: false,
-            style: ColumnDisplayStyle::TextOnly,
+            style: ColumnDisplayStyle::Hidden,
         },
         TableColumnConfig {
             id: CompactString::const_new("size"),
@@ -1595,25 +1596,25 @@ pub fn default_app_columns() -> Vec<TableColumnConfig> {
             id: CompactString::const_new("cpu"),
             label: CompactString::const_new("CPU %"),
             is_percentage: true,
-            style: ColumnDisplayStyle::LineChartScaled100,
+            style: ColumnDisplayStyle::Hidden,
         },
         TableColumnConfig {
             id: CompactString::const_new("mem"),
             label: CompactString::const_new("Memory"),
             is_percentage: false,
-            style: ColumnDisplayStyle::HorizontalBar,
+            style: ColumnDisplayStyle::Hidden,
         },
         TableColumnConfig {
             id: CompactString::const_new("bundle_id"),
             label: CompactString::const_new("Bundle ID"),
             is_percentage: false,
-            style: ColumnDisplayStyle::TextOnly,
+            style: ColumnDisplayStyle::Hidden,
         },
         TableColumnConfig {
             id: CompactString::const_new("inspect"),
             label: CompactString::const_new("Inspect"),
             is_percentage: false,
-            style: ColumnDisplayStyle::TextOnly,
+            style: ColumnDisplayStyle::Hidden,
         },
     ]
 }
@@ -1745,11 +1746,15 @@ pub struct BezierSegment {
 /// Face 2: `CompressedHistoryGraph` with 4-band non-linear time compression and EMA gap subpaths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompressedHistoryGraph {
-    pub samples: Vec<TimedHistorySample>,
+    pub samples: VecDeque<TimedHistorySample>,
     pub capacity: usize,
     pub interval_ema_sec: f64,
     pub missing_observation_pending: bool,
     pub forced_break_pending: bool,
+    #[serde(skip)]
+    cached_stats: OnceLock<Option<(f64, f64, f64)>>,
+    #[serde(skip)]
+    cached_subpaths: OnceLock<Vec<Vec<BezierSegment>>>,
 }
 
 impl Default for CompressedHistoryGraph {
@@ -1761,12 +1766,23 @@ impl Default for CompressedHistoryGraph {
 impl CompressedHistoryGraph {
     pub fn new(capacity: usize) -> Self {
         Self {
-            samples: Vec::with_capacity(capacity.max(16)),
+            samples: VecDeque::with_capacity(capacity.max(16)),
             capacity: capacity.max(16),
             interval_ema_sec: 1.0,
             missing_observation_pending: false,
             forced_break_pending: false,
+            cached_stats: OnceLock::new(),
+            cached_subpaths: OnceLock::new(),
         }
+    }
+
+    /// Clears all samples and invalidates cached stats and curve subpaths.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.missing_observation_pending = false;
+        self.forced_break_pending = false;
+        self.cached_stats = OnceLock::new();
+        self.cached_subpaths = OnceLock::new();
     }
 
     pub fn push_metric(&mut self, sampled_at_sec: f64, metric: &Metric<f64>) {
@@ -1779,7 +1795,7 @@ impl CompressedHistoryGraph {
 
     pub fn push_raw(&mut self, sampled_at_sec: f64, value: Option<f64>) {
         let mut break_before = self.forced_break_pending || self.missing_observation_pending;
-        if let Some(last) = self.samples.last() {
+        if let Some(last) = self.samples.back() {
             let dt = (sampled_at_sec - last.sampled_at_sec).max(0.0);
             if dt > 4.25 * self.interval_ema_sec {
                 break_before = true;
@@ -1796,14 +1812,43 @@ impl CompressedHistoryGraph {
             self.forced_break_pending = false;
         }
 
-        if self.samples.len() >= self.capacity {
-            self.samples.remove(0);
+        while self.samples.len() >= self.capacity {
+            self.samples.pop_front();
         }
-        self.samples.push(TimedHistorySample {
+        self.samples.push_back(TimedHistorySample {
             sampled_at_sec,
             value,
             break_before,
         });
+        self.cached_stats = OnceLock::new();
+        self.cached_subpaths = OnceLock::new();
+    }
+
+    /// Returns cached `(cur, avg, peak)` over finite samples, computed once per snapshot mutation.
+    pub fn stats(&self) -> Option<(f64, f64, f64)> {
+        *self.cached_stats.get_or_init(|| {
+            let mut count = 0usize;
+            let mut sum = 0.0_f64;
+            let mut peak = f64::NEG_INFINITY;
+            let mut latest: Option<f64> = None;
+            for s in &self.samples {
+                if let Some(v) = s.value.filter(|v| v.is_finite()) {
+                    count += 1;
+                    sum += v;
+                    if v > peak {
+                        peak = v;
+                    }
+                    latest = Some(v);
+                }
+            }
+            if count > 0
+                && let Some(cur) = latest
+            {
+                Some((cur, sum / (count as f64), peak))
+            } else {
+                None
+            }
+        })
     }
 
     /// Solves $1 + r + r^2 + r^3 = M$. Result is cached per multiplier (bit pattern) per thread,
@@ -1923,8 +1968,19 @@ impl CompressedHistoryGraph {
         }
     }
 
+    /// Returns cached disconnected Catmull-Rom / cubic Bezier subpaths broken cleanly at unavailable samples or gaps.
+    pub fn curve_subpaths(&self) -> &[Vec<BezierSegment>] {
+        self.cached_subpaths
+            .get_or_init(|| self.compute_curve_subpaths())
+            .as_slice()
+    }
+
     /// Builds disconnected Catmull-Rom / cubic Bezier subpaths broken cleanly at unavailable samples or gaps.
     pub fn build_curve_subpaths(&self) -> Vec<Vec<BezierSegment>> {
+        self.curve_subpaths().to_vec()
+    }
+
+    fn compute_curve_subpaths(&self) -> Vec<Vec<BezierSegment>> {
         let mut subpaths: Vec<Vec<[f64; 2]>> = Vec::new();
         for s in &self.samples {
             let Some(val) = s.value else {
@@ -2310,6 +2366,28 @@ mod compressed_history_perf_tests {
             );
         }
         assert!(worst <= 1e-4, "worst LUT error {worst}");
+    }
+
+    #[test]
+    fn stats_and_curve_subpaths_cache_and_invalidate() {
+        let mut g = G::new(32);
+        assert_eq!(g.stats(), None);
+        assert!(g.curve_subpaths().is_empty());
+
+        g.push_raw(1.0, Some(10.0));
+        g.push_raw(2.0, Some(30.0));
+        assert_eq!(g.stats(), Some((30.0, 20.0, 30.0)));
+        let p1 = g.curve_subpaths().as_ptr();
+        let p2 = g.curve_subpaths().as_ptr();
+        assert_eq!(p1, p2, "curve_subpaths must be cached between mutations");
+
+        g.push_raw(3.0, Some(20.0));
+        assert_eq!(g.stats(), Some((20.0, 20.0, 30.0)));
+        assert_eq!(g.curve_subpaths()[0].len(), 2);
+
+        g.clear();
+        assert_eq!(g.stats(), None);
+        assert!(g.curve_subpaths().is_empty());
     }
 
     #[test]

@@ -310,29 +310,52 @@ impl HealthScoring {
 
         let bottleneck = BottleneckDetector::analyse(snapshot);
 
-        let mut consumers: Vec<TopConsumerEntry> = snapshot
+        let mut scored: Vec<(usize, Option<f64>, Option<f64>, f64)> = snapshot
             .processes
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(idx, p)| {
                 let c = measured_val(&p.cpu_percent);
-                let m = measured_val(&p.phys_footprint_bytes);
+                let fp = measured_val(&p.phys_footprint_bytes);
+                let rss = measured_val(&p.resident_bytes);
+                let m = match (fp, rss) {
+                    (Some(fp_val), Some(rss_val))
+                        if rss_val < 1024.0 * 1024.0
+                            && fp_val > 512.0 * 1024.0 * 1024.0
+                            && c.unwrap_or(0.0) < 1.0 =>
+                    {
+                        Some(rss_val)
+                    }
+                    (Some(fp_val), _) => Some(fp_val),
+                    (None, rss_opt) => rss_opt,
+                };
                 let m_gib = m.unwrap_or(0.0) / (1024.0 * 1024.0 * 1024.0);
                 let impact = c.unwrap_or(0.0) * 1.5 + m_gib * 10.0;
+                (idx, c, m, impact)
+            })
+            .collect();
+        let cmp = |a: &(usize, Option<f64>, Option<f64>, f64),
+                   b: &(usize, Option<f64>, Option<f64>, f64)| {
+            b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal)
+        };
+        if scored.len() > 5 {
+            scored.select_nth_unstable_by(5, cmp);
+            scored.truncate(5);
+        }
+        scored.sort_by(cmp);
+        let consumers: Vec<TopConsumerEntry> = scored
+            .into_iter()
+            .map(|(idx, cpu_percent, memory_bytes, impact_score)| {
+                let p = &snapshot.processes[idx];
                 TopConsumerEntry {
                     key: p.key,
                     name: p.name.clone(),
-                    cpu_percent: c,
-                    memory_bytes: m,
-                    impact_score: impact,
+                    cpu_percent,
+                    memory_bytes,
+                    impact_score,
                 }
             })
             .collect();
-        consumers.sort_by(|a, b| {
-            b.impact_score
-                .partial_cmp(&a.impact_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        consumers.truncate(5);
 
         SystemHealthReport {
             overall_score,
@@ -544,5 +567,106 @@ mod tests {
             degrading.record((i as u64 + 1) * 1_000_000_000, score);
         }
         assert_eq!(degrading.trend(), TrendDirection::Degrading);
+    }
+
+    #[test]
+    fn top_consumers_fallback_to_resident_bytes_and_guard_idle_footprint_outlier() {
+        use crate::{
+            Metric, MetricProvenance, MetricQuality, ProcessKey, ProcessSnapshot, SourceId,
+            UnavailableReason, UnitTag,
+        };
+
+        let mut snap = SystemSnapshot::new_empty(1, 5_000_000_000);
+        let pct_prov = MetricProvenance {
+            source: SourceId(0),
+            unit_tag: Some(UnitTag::PERCENT),
+            sampled_at_ns: 5_000_000_000,
+            window_ns: 0,
+            quality: MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        let bytes_prov = MetricProvenance {
+            source: SourceId(0),
+            unit_tag: Some(UnitTag::BYTES),
+            sampled_at_ns: 5_000_000_000,
+            window_ns: 0,
+            quality: MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+
+        // 1. EPERM process with Unavailable phys_footprint_bytes and measured resident_bytes
+        snap.processes.push(ProcessSnapshot {
+            key: ProcessKey {
+                pid: 101,
+                creation_token_us: 100,
+                uid: Some(0),
+            },
+            ppid: 1,
+            name: CompactString::const_new("root_daemon"),
+            cpu_percent: Metric::measured(2.0, pct_prov),
+            phys_footprint_bytes: Metric::unavailable(UnavailableReason::AccessDenied, bytes_prov),
+            resident_bytes: Metric::measured(256.0 * 1024.0 * 1024.0, bytes_prov),
+            disk_read_bytes: Metric::measured(0.0, bytes_prov),
+            disk_write_bytes: Metric::measured(0.0, bytes_prov),
+            exited_at_ns: None,
+        });
+
+        // 2. Idle outlier (e.g. idle grep with 64 KiB RSS and 6371.4 MiB footprint)
+        snap.processes.push(ProcessSnapshot {
+            key: ProcessKey {
+                pid: 102,
+                creation_token_us: 101,
+                uid: Some(501),
+            },
+            ppid: 1,
+            name: CompactString::const_new("grep"),
+            cpu_percent: Metric::measured(0.0, pct_prov),
+            phys_footprint_bytes: Metric::measured(6371.4 * 1024.0 * 1024.0, bytes_prov),
+            resident_bytes: Metric::measured(64.0 * 1024.0, bytes_prov),
+            disk_read_bytes: Metric::measured(0.0, bytes_prov),
+            disk_write_bytes: Metric::measured(0.0, bytes_prov),
+            exited_at_ns: None,
+        });
+
+        // 3. Active process with small RSS and large footprint (cpu >= 1.0%) keeps footprint
+        snap.processes.push(ProcessSnapshot {
+            key: ProcessKey {
+                pid: 103,
+                creation_token_us: 102,
+                uid: Some(501),
+            },
+            ppid: 1,
+            name: CompactString::const_new("active_worker"),
+            cpu_percent: Metric::measured(1.5, pct_prov),
+            phys_footprint_bytes: Metric::measured(600.0 * 1024.0 * 1024.0, bytes_prov),
+            resident_bytes: Metric::measured(512.0 * 1024.0, bytes_prov),
+            disk_read_bytes: Metric::measured(0.0, bytes_prov),
+            disk_write_bytes: Metric::measured(0.0, bytes_prov),
+            exited_at_ns: None,
+        });
+
+        let report = HealthScoring::evaluate_snapshot(&snap);
+        let root_entry = report
+            .top_consumers
+            .iter()
+            .find(|c| c.name == "root_daemon")
+            .unwrap();
+        assert_eq!(root_entry.memory_bytes, Some(256.0 * 1024.0 * 1024.0));
+        assert!((root_entry.impact_score - (2.0 * 1.5 + 0.25 * 10.0)).abs() < 1e-6);
+
+        let grep_entry = report
+            .top_consumers
+            .iter()
+            .find(|c| c.name == "grep")
+            .unwrap();
+        assert_eq!(grep_entry.memory_bytes, Some(64.0 * 1024.0));
+        assert!(grep_entry.impact_score < 0.01);
+
+        let active_entry = report
+            .top_consumers
+            .iter()
+            .find(|c| c.name == "active_worker")
+            .unwrap();
+        assert_eq!(active_entry.memory_bytes, Some(600.0 * 1024.0 * 1024.0));
     }
 }

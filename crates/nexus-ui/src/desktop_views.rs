@@ -16,25 +16,26 @@ use compact_str::CompactString;
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2,
 };
+use serde::{Deserialize, Serialize};
 use nexus_automation::{
     AlertNotification, AutoBalanceService, IdleThrottleService, PerformanceProfileService,
     QuietHoursService, RuleTriggerEvent,
 };
 use nexus_collectors_macos::system_ops::{
     StorageInspectorEntry, collect_drivers, collect_installed_apps, collect_mounted_volumes,
-    collect_system_hardware, collect_users, detect_local_subnet, driver_unload_refusal,
-    list_network_connections, list_services, list_startup_items, measure_path_size_bytes,
-    resolve_related_files, scan_lan_radar, scan_wifi, set_startup_item_enabled,
-    uninstall_app_to_trash,
+    collect_system_hardware, collect_users, detect_local_subnet, detect_primary_ip,
+    driver_unload_refusal, list_network_connections, list_services, list_startup_items,
+    measure_path_size_bytes, resolve_related_files, scan_lan_radar, scan_wifi,
+    set_startup_item_enabled, uninstall_app_to_trash,
 };
 use nexus_core::{
-    BONJOUR_SERVICE_TYPE, BottleneckSeverity, DEFAULT_REMOTE_PORT, DriverEntry, DriverKind,
-    DriverScope, DriverState, HealthLevel, HealthScoring, HostPlatform, InstalledAppEntry,
-    LanRadarReport, Metric, MetricReading, NetworkConnectionEntry, ProcessKey, RelatedFileEntry,
-    RemoteServerConfig, RemoteServerHandle, ServiceEntry, ServiceStartType, ServiceState,
-    StartupItem, StartupItemType, SystemHardwareSummary, SystemHealthTracker, SystemSnapshot,
-    TcpState, TrendDirection, UserSessionEntry, VolumeSpaceSummary, WifiBand, WirelessScanReport,
-    constants,
+    BONJOUR_SERVICE_TYPE, BottleneckSeverity, DEFAULT_REMOTE_PORT, DisplayMode, DriverEntry,
+    DriverKind, DriverScope, DriverState, HealthLevel, HealthScoring, HostPlatform,
+    InstalledAppEntry, LanRadarReport, Metric, MetricReading, NetworkConnectionEntry, ProcessKey,
+    RelatedFileEntry, RemoteServerConfig, RemoteServerHandle, ServiceEntry, ServiceStartType,
+    ServiceState, StartupItem, StartupItemType, SystemHardwareSummary, SystemHealthTracker,
+    SystemSnapshot, TcpState, TrendDirection, UserSessionEntry, VfdTextColor, VolumeSpaceSummary,
+    WifiBand, WirelessScanReport, constants, format_perf_levels,
 };
 use nexus_disk::{
     DiskScanReport, DiskSnapshotDiff, DiskSnapshotInfo, DiskSnapshotStore, DuplicateGroup,
@@ -53,7 +54,7 @@ pub enum GuiView {
 }
 
 impl GuiView {
-    pub const ALL_SIDEBAR: [Self; 18] = [
+    pub const ALL_SIDEBAR: [Self; 17] = [
         Self::Dest(Destination::Summary),
         Self::Dest(Destination::Performance),
         Self::Dest(Destination::Processes),
@@ -70,7 +71,6 @@ impl GuiView {
         Self::Dest(Destination::Drivers),
         Self::Dest(Destination::FlightRecorder),
         Self::Dest(Destination::Benchmarks),
-        Self::Dest(Destination::Settings),
         Self::Honesty,
     ];
 
@@ -110,7 +110,6 @@ impl GuiView {
                 Self::Dest(Destination::FlightRecorder),
                 Self::Dest(Destination::Benchmarks),
                 Self::Honesty,
-                Self::Dest(Destination::Settings),
             ],
         ),
     ];
@@ -157,6 +156,128 @@ impl GuiView {
     }
 }
 
+#[derive(Clone, Copy)]
+struct EqualColsState {
+    width_q: i32,
+    left_nat_h: f32,
+    right_nat_h: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveColScope {
+    target_outer_h: Option<f32>,
+    measured_outer_h: Option<f32>,
+    card_count: usize,
+}
+
+fn active_col_scope_id() -> egui::Id {
+    egui::Id::NULL.with("nexus_active_col_height_scope")
+}
+
+/// Renders two equal-width columns whose top-level cards equalize to the taller column's
+/// natural height without ratcheting upward when content shrinks.
+pub fn hig_columns_2_equal(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    left_fn: impl FnOnce(&mut egui::Ui),
+    right_fn: impl FnOnce(&mut egui::Ui),
+) {
+    let mut left_fn = Some(left_fn);
+    let mut right_fn = Some(right_fn);
+    hig_columns_2_equal_idx(ui, id_salt, |col_ui, idx| {
+        if idx == 0 {
+            if let Some(f) = left_fn.take() {
+                f(col_ui);
+            }
+        } else if let Some(f) = right_fn.take() {
+            f(col_ui);
+        }
+    });
+}
+
+/// Index-dispatched variant of [`hig_columns_2_equal`] so callers with a single `&mut self`
+/// borrow can render both columns without creating two conflicting closures.
+pub fn hig_columns_2_equal_idx(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    mut draw_col: impl FnMut(&mut egui::Ui, usize),
+) {
+    let state_id = ui.make_persistent_id(id_salt);
+    let cur_w_q = (ui.available_width() * 0.5).round() as i32;
+    let prev = ui.ctx().data(|d| d.get_temp::<EqualColsState>(state_id));
+    let target_h = prev
+        .filter(|s| (s.width_q - cur_w_q).abs() <= 2)
+        .map(|s| s.left_nat_h.max(s.right_nat_h));
+
+    let scope_id = active_col_scope_id();
+    let mut left_nat = 0.0_f32;
+    let mut right_nat = 0.0_f32;
+    ui.columns(2, |cols| {
+        cols[0].ctx().data_mut(|d| {
+            d.insert_temp(
+                scope_id,
+                ActiveColScope {
+                    target_outer_h: target_h,
+                    measured_outer_h: None,
+                    card_count: 0,
+                },
+            );
+        });
+        let l_start = cols[0].cursor().min.y;
+        draw_col(&mut cols[0], 0);
+        let l_fallback = (cols[0].min_rect().max.y - l_start).max(0.0);
+        let l_scope = cols[0].ctx().data_mut(|d| {
+            let s = d.get_temp::<ActiveColScope>(scope_id);
+            d.remove::<ActiveColScope>(scope_id);
+            s
+        });
+        left_nat = l_scope
+            .and_then(|s| (s.card_count == 1).then_some(s.measured_outer_h).flatten())
+            .unwrap_or(l_fallback);
+
+        let right_target_h = prev
+            .filter(|s| (s.width_q - cur_w_q).abs() <= 2)
+            .map(|s| s.right_nat_h.max(left_nat))
+            .or(Some(left_nat));
+        cols[1].ctx().data_mut(|d| {
+            d.insert_temp(
+                scope_id,
+                ActiveColScope {
+                    target_outer_h: right_target_h,
+                    measured_outer_h: None,
+                    card_count: 0,
+                },
+            );
+        });
+        let r_start = cols[1].cursor().min.y;
+        draw_col(&mut cols[1], 1);
+        let r_fallback = (cols[1].min_rect().max.y - r_start).max(0.0);
+        let r_scope = cols[1].ctx().data_mut(|d| {
+            let s = d.get_temp::<ActiveColScope>(scope_id);
+            d.remove::<ActiveColScope>(scope_id);
+            s
+        });
+        right_nat = r_scope
+            .and_then(|s| (s.card_count == 1).then_some(s.measured_outer_h).flatten())
+            .unwrap_or(r_fallback);
+    });
+
+    let next = EqualColsState {
+        width_q: cur_w_q,
+        left_nat_h: left_nat,
+        right_nat_h: right_nat,
+    };
+    let changed = prev.is_none_or(|p| {
+        (p.width_q - next.width_q).abs() > 2
+            || (p.left_nat_h - next.left_nat_h).abs() > 1.0
+            || (p.right_nat_h - next.right_nat_h).abs() > 1.0
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(state_id, next));
+    if changed {
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Apple HIG inset grouped card container (`NSBox` / SwiftUI `GroupBox`).
 pub fn hig_card<R>(
     ui: &mut egui::Ui,
@@ -171,13 +292,36 @@ pub fn hig_card<R>(
     } else {
         Color32::from_rgba_unmultiplied(15, 23, 42, 22)
     };
+    let margin = ui.style().spacing.window_margin;
+    let pad_y = f32::from(margin.top) + f32::from(margin.bottom) + 2.0;
     egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, hairline_color))
         .corner_radius(CornerRadius::same(10))
         // Density card padding (spacing::apply_to_style puts it in window_margin).
-        .inner_margin(ui.style().spacing.window_margin)
-        .show(ui, add_contents)
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            let start_y = ui.cursor().min.y;
+            let res = add_contents(ui);
+            let nat_outer_h = (ui.min_rect().max.y - start_y).max(0.0) + pad_y;
+            let scope_id = active_col_scope_id();
+            let target_h = ui.ctx().data_mut(|d| {
+                let mut scope = d.get_temp::<ActiveColScope>(scope_id)?;
+                scope.card_count += 1;
+                if scope.card_count == 1 {
+                    scope.measured_outer_h = Some(nat_outer_h);
+                }
+                let target = (scope.card_count == 1).then_some(scope.target_outer_h).flatten();
+                d.insert_temp(scope_id, scope);
+                target
+            });
+            if let Some(th) = target_h
+                && th > nat_outer_h + 0.5
+            {
+                ui.expand_to_include_y(start_y + (th - pad_y).max(0.0));
+            }
+            res
+        })
 }
 
 /// Apple HIG card title + plain-English 1-line subtitle.
@@ -193,6 +337,38 @@ pub fn hig_card_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: 
             RichText::new(subtitle)
                 .font(FontId::proportional(TEXT_BODY))
                 .color(ui.visuals().weak_text_color()),
+        );
+    }
+    ui.add_space(6.0);
+}
+
+/// Apple HIG card header with title + right-aligned status pill above a wrapped subtitle.
+pub fn hig_card_header_with_pill(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    pill_text: &str,
+    pill_color: Color32,
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(title)
+                .font(FontId::proportional(TEXT_SECTION))
+                .strong()
+                .color(ui.visuals().strong_text_color()),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            hig_status_pill(ui, pill_text, pill_color);
+        });
+    });
+    if !subtitle.is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(subtitle)
+                    .font(FontId::proportional(TEXT_BODY))
+                    .color(ui.visuals().weak_text_color()),
+            )
+            .wrap(),
         );
     }
     ui.add_space(6.0);
@@ -221,22 +397,29 @@ pub fn hig_status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     let fill_alpha = if ui.visuals().dark_mode { 44 } else { 30 };
     let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
     let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 135);
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(text)
-                        .font(FontId::proportional(TEXT_CAPTION))
-                        .strong()
-                        .color(color),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
-        });
+    let rt = RichText::new(text)
+        .font(FontId::proportional(TEXT_CAPTION))
+        .strong()
+        .color(color);
+    let galley = egui::WidgetText::from(rt).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(8.0, 3.0);
+    let size = galley.size() + pad * 2.0;
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            fill,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(rect.min + pad, galley, color);
+    }
 }
 
 // ---- KDE scheme roles (UX plan step 6) ------------------------------------------------
@@ -397,44 +580,116 @@ pub fn hig_secondary_text(ui: &egui::Ui) -> Color32 {
     }
 }
 
-struct HigKpiItem {
-    label: String,
-    value: String,
-    detail: String,
-    color: Color32,
+/// Configuration for [`draw_slim_permission_banner`].
+pub struct SlimBannerSpec<'a> {
+    pub id_salt: &'a str,
+    pub badge: &'a str,
+    pub badge_color: Color32,
+    pub message: &'a str,
+    pub action_label: Option<&'a str>,
+    pub copy_cmd: Option<&'a str>,
+    pub accent: Color32,
 }
 
-fn draw_hig_kpi_strip(ui: &mut egui::Ui, items: &[HigKpiItem]) {
-    if items.is_empty() {
-        return;
+/// Slim, dismissible 1-line permission or privilege banner shown only when access is missing.
+/// Returns `true` if the action button was clicked.
+pub fn draw_slim_permission_banner(
+    ui: &mut egui::Ui,
+    spec: SlimBannerSpec<'_>,
+    dismissed: &mut bool,
+) -> bool {
+    if *dismissed {
+        return false;
     }
-    ui.columns(items.len(), |cols| {
-        for (idx, item) in items.iter().enumerate() {
-            hig_card(&mut cols[idx], |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(
-                    RichText::new(&item.label)
-                        .font(FontId::proportional(12.5))
-                        .strong()
-                        .color(ui.visuals().weak_text_color()),
+    let SlimBannerSpec {
+        id_salt,
+        badge,
+        badge_color,
+        message,
+        action_label,
+        copy_cmd,
+        accent,
+    } = spec;
+    let mut action_clicked = false;
+    let frame_bg = if ui.visuals().dark_mode {
+        Color32::from_rgba_unmultiplied(badge_color.r(), badge_color.g(), badge_color.b(), 18)
+    } else {
+        Color32::from_rgba_unmultiplied(badge_color.r(), badge_color.g(), badge_color.b(), 14)
+    };
+    let frame_stroke = Stroke::new(
+        1.0,
+        Color32::from_rgba_unmultiplied(badge_color.r(), badge_color.g(), badge_color.b(), 80),
+    );
+    egui::Frame::new()
+        .fill(frame_bg)
+        .stroke(frame_stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                hig_status_pill(ui, badge, badge_color);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(message)
+                            .font(FontId::proportional(TEXT_BODY))
+                            .color(ui.visuals().text_color()),
+                    )
+                    .truncate(),
                 );
-                ui.label(
-                    RichText::new(&item.value)
-                        .font(FontId::proportional(21.0))
-                        .strong()
-                        .color(item.color),
-                );
-                if !item.detail.is_empty() {
-                    ui.label(
-                        RichText::new(&item.detail)
-                            .font(FontId::proportional(12.0))
-                            .color(ui.visuals().weak_text_color()),
-                    );
+                if let Some(cmd) = copy_cmd {
+                    let copy_id = ui.make_persistent_id(("slim_banner_copy", id_salt, cmd));
+                    let now = ui.input(|i| i.time);
+                    let copied = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f64>(copy_id))
+                        .is_some_and(|t| (now - t) >= 0.0 && (now - t) < 1.5);
+                    if copied {
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
+                    if ui
+                        .small_button(
+                            RichText::new(if copied { "Copied" } else { cmd })
+                                .monospace()
+                                .color(accent),
+                        )
+                        .on_hover_text(format!("Copy {cmd} to clipboard"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(cmd.to_string());
+                        ui.ctx().data_mut(|d| d.insert_temp(copy_id, now));
+                    }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Dismiss").clicked() {
+                        *dismissed = true;
+                    }
+                    if let Some(lbl) = action_label
+                        && ui.small_button(RichText::new(lbl).strong()).clicked()
+                    {
+                        action_clicked = true;
+                    }
+                });
             });
-        }
-    });
-    ui.add_space(10.0);
+        });
+    action_clicked
+}
+
+/// Renders a clean striped two-column key-value table for System Info detail panes.
+fn draw_striped_kv_grid(ui: &mut egui::Ui, id_salt: &str, rows: &[(&str, String)]) {
+    egui::Grid::new(id_salt)
+        .num_columns(2)
+        .striped(true)
+        .spacing([18.0, 6.0])
+        .min_col_width(150.0)
+        .show(ui, |ui| {
+            let weak = ui.visuals().weak_text_color();
+            for (k, v) in rows {
+                ui.label(RichText::new(*k).color(weak));
+                ui.add(egui::Label::new(RichText::new(v.as_str()).strong()).wrap());
+                ui.end_row();
+            }
+        });
 }
 
 fn draw_hig_progress_bar(ui: &mut egui::Ui, width: f32, height: f32, frac: f32, fill: Color32) {
@@ -914,7 +1169,8 @@ pub fn draw_hsv_color_wheel(
 
     ui.horizontal(|ui| {
         let tex_id = state.ensure_wheel_texture(ui.ctx()).id();
-        let wheel_size = Vec2::splat(144.0);
+        let wheel_side = (ui.available_width() * 0.34).clamp(96.0, 144.0);
+        let wheel_size = Vec2::splat(wheel_side);
         let (wheel_rect, wheel_resp) =
             ui.allocate_exact_size(wheel_size, egui::Sense::click_and_drag());
         if (wheel_resp.dragged() || wheel_resp.clicked())
@@ -948,7 +1204,7 @@ pub fn draw_hsv_color_wheel(
 
         // Vertical Brightness (Value) strip
         let (val_rect, val_resp) =
-            ui.allocate_exact_size(Vec2::new(20.0, 144.0), egui::Sense::click_and_drag());
+            ui.allocate_exact_size(Vec2::new(18.0, wheel_side), egui::Sense::click_and_drag());
         if (val_resp.dragged() || val_resp.clicked())
             && let Some(pos) = val_resp.interact_pointer_pos()
         {
@@ -1041,9 +1297,10 @@ pub fn draw_hsv_color_wheel(
         });
     });
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Preset Name:");
-        ui.add(egui::TextEdit::singleline(&mut state.preset_name_buf).desired_width(150.0));
+        let name_w = (ui.available_width() - 160.0).clamp(96.0, 150.0);
+        ui.add(egui::TextEdit::singleline(&mut state.preset_name_buf).desired_width(name_w));
         if ui.button("Save as Named Preset").clicked() {
             let clean_name = state.preset_name_buf.trim();
             if !clean_name.is_empty() {
@@ -1114,6 +1371,174 @@ pub enum DiskSubTab {
     Volumes,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SysInfoGroup {
+    #[default]
+    Hardware,
+    Network,
+    Software,
+}
+
+impl SysInfoGroup {
+    pub const ALL: [Self; 3] = [Self::Hardware, Self::Network, Self::Software];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hardware => "Hardware",
+            Self::Network => "Network",
+            Self::Software => "Software",
+        }
+    }
+
+    pub const fn categories(self) -> &'static [SysInfoCategory] {
+        match self {
+            Self::Hardware => &[
+                SysInfoCategory::HardwareOverview,
+                SysInfoCategory::Memory,
+                SysInfoCategory::GraphicsDisplays,
+                SysInfoCategory::Storage,
+                SysInfoCategory::PowerThermals,
+            ],
+            Self::Network => &[SysInfoCategory::Wifi, SysInfoCategory::EthernetInterfaces],
+            Self::Software => &[
+                SysInfoCategory::OsHealthDiagnosis,
+                SysInfoCategory::StartupServices,
+                SysInfoCategory::Applications,
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SysInfoCategory {
+    #[default]
+    HardwareOverview,
+    Memory,
+    GraphicsDisplays,
+    Storage,
+    PowerThermals,
+    Wifi,
+    EthernetInterfaces,
+    OsHealthDiagnosis,
+    StartupServices,
+    Applications,
+}
+
+impl SysInfoCategory {
+    pub const ALL: [Self; 10] = [
+        Self::HardwareOverview,
+        Self::Memory,
+        Self::GraphicsDisplays,
+        Self::Storage,
+        Self::PowerThermals,
+        Self::Wifi,
+        Self::EthernetInterfaces,
+        Self::OsHealthDiagnosis,
+        Self::StartupServices,
+        Self::Applications,
+    ];
+
+    pub const fn group(self) -> SysInfoGroup {
+        match self {
+            Self::HardwareOverview
+            | Self::Memory
+            | Self::GraphicsDisplays
+            | Self::Storage
+            | Self::PowerThermals => SysInfoGroup::Hardware,
+            Self::Wifi | Self::EthernetInterfaces => SysInfoGroup::Network,
+            Self::OsHealthDiagnosis | Self::StartupServices | Self::Applications => {
+                SysInfoGroup::Software
+            }
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::HardwareOverview => "Hardware Overview",
+            Self::Memory => "Memory",
+            Self::GraphicsDisplays => "Graphics / Displays",
+            Self::Storage => "Storage",
+            Self::PowerThermals => "Power & Thermals",
+            Self::Wifi => "Wi-Fi",
+            Self::EthernetInterfaces => "Ethernet / Interfaces",
+            Self::OsHealthDiagnosis => "OS & Health Diagnosis",
+            Self::StartupServices => "Startup & Services",
+            Self::Applications => "Applications",
+        }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::HardwareOverview => "hardware-overview",
+            Self::Memory => "memory",
+            Self::GraphicsDisplays => "graphics-displays",
+            Self::Storage => "storage",
+            Self::PowerThermals => "power-thermals",
+            Self::Wifi => "wifi",
+            Self::EthernetInterfaces => "ethernet-interfaces",
+            Self::OsHealthDiagnosis => "os-health-diagnosis",
+            Self::StartupServices => "startup-services",
+            Self::Applications => "applications",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysInfoExportMode {
+    SelectedCategory,
+    AllCategories,
+    NexusDiagnostics,
+}
+
+impl SysInfoExportMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SelectedCategory => "Selected category...",
+            Self::AllCategories => "All categories...",
+            Self::NexusDiagnostics => "Nexus diagnostics...",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WirelessRadarTab {
+    #[default]
+    WifiSpectrum,
+    LanRadar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartupFilterMode {
+    #[default]
+    All,
+    Enabled,
+    UserManageable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsersFilterMode {
+    #[default]
+    All,
+    Console,
+    TerminalSsh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DriversFilterMode {
+    #[default]
+    All,
+    System,
+    ThirdParty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionsFilterMode {
+    #[default]
+    All,
+    Established,
+    Listening,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AutomationRuntimeState {
     pub active_rule_triggers: Vec<RuleTriggerEvent>,
@@ -1149,23 +1574,42 @@ pub struct AppLiveUsage {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcessSparklineHistory {
-    pub cpu: VecDeque<f64>,
-    pub mem_mib: VecDeque<f64>,
+    pub cpu: VecDeque<f32>,
+    pub mem_mib: VecDeque<f32>,
 }
 
 impl ProcessSparklineHistory {
     pub fn push(&mut self, cpu_pct: f64, mem_mib: f64) {
-        use crate::process_details::{HISTORY_SAMPLES, push_bounded};
-        push_bounded(&mut self.cpu, cpu_pct, HISTORY_SAMPLES);
-        push_bounded(&mut self.mem_mib, mem_mib, HISTORY_SAMPLES);
+        use crate::process_details::{HISTORY_SAMPLES, push_bounded_f32};
+        push_bounded_f32(&mut self.cpu, cpu_pct, HISTORY_SAMPLES);
+        push_bounded_f32(&mut self.mem_mib, mem_mib, HISTORY_SAMPLES);
+    }
+}
+
+/// Scalar sample type supported by sparkline renderers (`f32` and `f64`).
+pub trait SparklineScalar: Copy {
+    fn as_f64(self) -> f64;
+}
+
+impl SparklineScalar for f32 {
+    #[inline]
+    fn as_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl SparklineScalar for f64 {
+    #[inline]
+    fn as_f64(self) -> f64 {
+        self
     }
 }
 
 /// History line in chart colours: View background for the track, the focus colour for the line.
 /// Under a KDE scheme these are the scheme roles. `scale_100` pins the top to 100.
-pub fn draw_history_line(
+pub fn draw_history_line<T: SparklineScalar>(
     ui: &mut egui::Ui,
-    values: &VecDeque<f64>,
+    values: &VecDeque<T>,
     size: Vec2,
     scale_100: bool,
 ) -> egui::Response {
@@ -1181,7 +1625,10 @@ pub fn draw_history_line(
         let y_max = if scale_100 {
             100.0
         } else {
-            values.iter().copied().fold(1.0_f64, f64::max)
+            values
+                .iter()
+                .map(|v| v.as_f64())
+                .fold(1.0_f64, f64::max)
         };
         let n = values.len();
         let pts: Vec<Pos2> = values
@@ -1189,7 +1636,7 @@ pub fn draw_history_line(
             .enumerate()
             .map(|(i, &v)| {
                 let nx = (i as f32) / ((n - 1) as f32);
-                let ny = (v / y_max).clamp(0.0, 1.0) as f32;
+                let ny = (v.as_f64() / y_max).clamp(0.0, 1.0) as f32;
                 Pos2::new(
                     rect.min.x + nx * rect.width(),
                     rect.max.y - ny * rect.height(),
@@ -1201,15 +1648,140 @@ pub fn draw_history_line(
     resp
 }
 
-pub fn draw_inline_sparkline(
+/// Compact Crystal Glass sparkline for `VecDeque<f32>` history buffers.
+pub fn draw_mini_sparkline_f32(
     ui: &mut egui::Ui,
-    values: &VecDeque<f64>,
+    values: &VecDeque<f32>,
+    size: Vec2,
+    scale_100: bool,
+    color: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let track = if ui.visuals().dark_mode {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 12)
+    };
+    painter.rect_filled(rect, CornerRadius::same(4), track);
+    if values.len() >= 2 {
+        let y_max = if scale_100 {
+            100.0_f32
+        } else {
+            values
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .fold(1.0_f32, f32::max)
+                .max(1e-3)
+        };
+        let n = values.len();
+        let pts: Vec<Pos2> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let nx = (i as f32) / ((n - 1) as f32);
+                let val = if v.is_finite() { v.max(0.0) } else { 0.0 };
+                let ny = (val / y_max).clamp(0.0, 1.0);
+                Pos2::new(
+                    rect.min.x + nx * rect.width(),
+                    rect.max.y - 1.5 - ny * (rect.height() - 3.0),
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+    }
+    resp
+}
+
+/// Formats a Unix epoch timestamp (seconds) as `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn format_unix_timestamp_utc(ts_secs: i64) -> String {
+    let days = ts_secs.div_euclid(86_400);
+    let secs_of_day = ts_secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let sec = secs_of_day % 60;
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
+/// Maps a snapshot's interned provenance source id into a concise UI badge label.
+pub fn provenance_badge_label(
+    snap: &SystemSnapshot,
+    source: nexus_core::SourceId,
+    fallback: &str,
+) -> &'static str {
+    match snap.source_name(source) {
+        "macos.cpu.host_processor_info" | "macos.cpu.sysctl" => "Mach + IOReport",
+        "macos.memory.host_statistics64" | "macos.memory.sysctl" => "Mach vm_statistics64",
+        "macos.disk.ioblockstoragedriver" | "macos.disk.statfs" => "IOKit BlockStorage",
+        "macos.net.sysctl_iflist2" => "sysctl / if_data",
+        "macos.gpu.ioaccelerator" => "IOReport GPU",
+        "macos.power.ioreport.energy_model" | "macos.power.ioreg.power_telemetry" => {
+            "IOReport Energy"
+        }
+        "macos.thermal.applesmc" => "AppleSMC",
+        "macos.thermal.iopm" | "macos.thermal.darwin_notify" => "AppleSMC / IOPM",
+        "windows.win32.system_times" => "Win32 GetSystemTimes",
+        "windows.win32.global_memory_status" => "Win32 GlobalMemoryStatusEx",
+        "windows.ioctl.disk_performance" | "windows.win32.disk_free_space" => {
+            "Win32 IOCTL_DISK_PERFORMANCE"
+        }
+        "windows.iphlpapi.if_table2" => "Win32 GetIfTable2",
+        "windows.nvml.gpu" => "NVML",
+        "windows.d3dkmt.gpu" => "D3DKMT",
+        "windows.win32.power_information" => "Win32 PowerInfo",
+        "windows.wmi.thermal" => "WMI Thermal",
+        "linux.proc.stat" | "linux.sysfs.cpufreq" => "procfs / cpufreq",
+        "linux.proc.meminfo" | "linux.proc.pressure_memory" => "procfs / meminfo",
+        "linux.proc.diskstats" | "linux.disk.statvfs" => "procfs / diskstats",
+        "linux.proc.net_dev" => "procfs / net_dev",
+        "linux.sysfs.drm" | "linux.nvidia-smi" => "DRM / NVML",
+        "linux.sysfs.hwmon" | "linux.sysfs.thermal" => "sysfs hwmon",
+        "linux.sysfs.power_supply" => "sysfs power_supply",
+        _ => match fallback {
+            "Mach + IOReport" => "Mach + IOReport",
+            "Mach vm_statistics64" => "Mach vm_statistics64",
+            "IOKit BlockStorage" => "IOKit BlockStorage",
+            "sysctl / if_data" => "sysctl / if_data",
+            "IOReport GPU" => "IOReport GPU",
+            "IOReport ANE" => "IOReport ANE",
+            "IOReport Energy" => "IOReport Energy",
+            "AppleSMC" => "AppleSMC",
+            _ => "System Collector",
+        },
+    }
+}
+
+pub fn draw_inline_sparkline<T: SparklineScalar>(
+    ui: &mut egui::Ui,
+    values: &VecDeque<T>,
+    scale_100: bool,
+    label: &str,
+    accent: Color32,
+) {
+    draw_inline_sparkline_w(ui, 62.0, values, scale_100, label, accent);
+}
+
+pub fn draw_inline_sparkline_w<T: SparklineScalar>(
+    ui: &mut egui::Ui,
+    spark_w: f32,
+    values: &VecDeque<T>,
     scale_100: bool,
     label: &str,
     accent: Color32,
 ) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(62.0, 14.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(spark_w, 14.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         let track = if ui.visuals().dark_mode {
             Color32::from_rgb(12, 16, 24)
@@ -1221,13 +1793,17 @@ pub fn draw_inline_sparkline(
             let y_max = if scale_100 {
                 100.0
             } else {
-                values.iter().copied().fold(1.0_f64, f64::max).max(1.0)
+                values
+                    .iter()
+                    .map(|v| v.as_f64())
+                    .fold(1.0_f64, f64::max)
+                    .max(1.0)
             };
             let n = values.len();
             let mut pts = Vec::with_capacity(n);
             for (i, &v) in values.iter().enumerate() {
                 let nx = (i as f32) / ((n - 1) as f32);
-                let ny = (v / y_max).clamp(0.0, 1.0) as f32;
+                let ny = (v.as_f64() / y_max).clamp(0.0, 1.0) as f32;
                 pts.push(Pos2::new(
                     rect.min.x + nx * rect.width(),
                     rect.max.y - ny * rect.height(),
@@ -1240,8 +1816,18 @@ pub fn draw_inline_sparkline(
 }
 
 pub fn draw_inline_hbar(ui: &mut egui::Ui, frac: f32, label: &str, accent: Color32) {
+    draw_inline_hbar_w(ui, 56.0, frac, label, accent);
+}
+
+pub fn draw_inline_hbar_w(
+    ui: &mut egui::Ui,
+    bar_w: f32,
+    frac: f32,
+    label: &str,
+    accent: Color32,
+) {
     ui.horizontal(|ui| {
-        draw_hig_progress_bar(ui, 56.0, 8.0, frac, accent);
+        draw_hig_progress_bar(ui, bar_w, 8.0, frac, accent);
         ui.label(label);
     });
 }
@@ -1362,18 +1948,23 @@ pub struct PlatformDataCache {
     pub service_selection: crate::selection::SelectionSet<String>,
     pub startup_items: Vec<StartupItem>,
     pub startup_filter: String,
+    pub startup_filter_mode: StartupFilterMode,
     pub connections: Vec<NetworkConnectionEntry>,
     pub connection_filter: String,
+    pub connection_filter_mode: ConnectionsFilterMode,
     pub connection_projection: ConnectionProjection,
     pub connection_traffic: HashMap<String, ConnectionTrafficRecord>,
     pub wifi_report: Option<WirelessScanReport>,
     pub wifi_scanning: bool,
     pub lan_report: Option<LanRadarReport>,
     pub lan_scanning: bool,
+    pub wireless_radar_tab: WirelessRadarTab,
     pub subnet_input: String,
+    pub primary_ip: Option<String>,
     pub volumes: Vec<VolumeSpaceSummary>,
     pub hardware: Option<&'static SystemHardwareSummary>,
     pub users: Vec<UserSessionEntry>,
+    pub users_filter_mode: UsersFilterMode,
     pub installed_apps: Vec<InstalledAppEntry>,
     pub apps_slot: Arc<Mutex<Option<Vec<InstalledAppEntry>>>>,
     pub apps_size_slot: Arc<Mutex<Vec<(String, u64)>>>,
@@ -1386,7 +1977,12 @@ pub struct PlatformDataCache {
     pub drivers_slot: Arc<Mutex<Option<Vec<DriverEntry>>>>,
     pub drivers_loading: bool,
     pub drivers_filter: String,
+    pub drivers_filter_mode: DriversFilterMode,
     pub driver_refusal_status: String,
+    pub banner_dismissed_connections: bool,
+    pub banner_dismissed_wifi: bool,
+    pub banner_dismissed_disk_fda: bool,
+    pub banner_dismissed_drivers: bool,
     pub health_tracker: SystemHealthTracker,
     pub health_trend_window: usize,
     pub health_trend_points: Vec<(i64, f64, f64, f64)>,
@@ -1401,6 +1997,7 @@ pub struct PlatformDataCache {
     pub apps_sort_column: AppSortColumn,
     pub apps_sort_descending: bool,
     pub app_live_usage: HashMap<CompactString, AppLiveUsage>,
+    pub sysinfo_export_status: Option<(String, bool, Instant)>,
 }
 
 impl Default for PlatformDataCache {
@@ -1418,18 +2015,23 @@ impl PlatformDataCache {
             service_selection: crate::selection::SelectionSet::default(),
             startup_items: Vec::new(),
             startup_filter: String::new(),
+            startup_filter_mode: StartupFilterMode::All,
             connections: Vec::new(),
             connection_filter: String::new(),
+            connection_filter_mode: ConnectionsFilterMode::All,
             connection_projection: ConnectionProjection::AllSockets,
             connection_traffic: HashMap::new(),
             wifi_report: None,
             wifi_scanning: false,
             lan_report: None,
             lan_scanning: false,
+            wireless_radar_tab: WirelessRadarTab::WifiSpectrum,
             subnet_input: detect_local_subnet(),
+            primary_ip: detect_primary_ip(),
             volumes: Vec::new(),
             hardware: None,
             users: Vec::new(),
+            users_filter_mode: UsersFilterMode::All,
             installed_apps: Vec::new(),
             apps_slot: Arc::new(Mutex::new(None)),
             apps_size_slot: Arc::new(Mutex::new(Vec::new())),
@@ -1442,7 +2044,12 @@ impl PlatformDataCache {
             drivers_slot: Arc::new(Mutex::new(None)),
             drivers_loading: false,
             drivers_filter: String::new(),
+            drivers_filter_mode: DriversFilterMode::All,
             driver_refusal_status: String::new(),
+            banner_dismissed_connections: false,
+            banner_dismissed_wifi: false,
+            banner_dismissed_disk_fda: false,
+            banner_dismissed_drivers: false,
             health_tracker: SystemHealthTracker::new(180),
             health_trend_window: 0,
             health_trend_points: Vec::new(),
@@ -1457,6 +2064,7 @@ impl PlatformDataCache {
             apps_sort_column: AppSortColumn::Name,
             apps_sort_descending: false,
             app_live_usage: HashMap::new(),
+            sysinfo_export_status: None,
         }
     }
 
@@ -1794,33 +2402,6 @@ pub fn draw_services_view(
         .filter(|s| s.state == ServiceState::Running)
         .count();
     let stopped_count = total_services.saturating_sub(running_count);
-    draw_hig_kpi_strip(
-        ui,
-        &[
-            HigKpiItem {
-                label: "Total Services".to_string(),
-                value: total_services.to_string(),
-                detail: match plat {
-                    HostPlatform::MacOs => "Registered launchd units".to_string(),
-                    HostPlatform::Windows => "Registered Windows SCM services".to_string(),
-                    HostPlatform::Linux => "Registered systemd units".to_string(),
-                },
-                color: accent,
-            },
-            HigKpiItem {
-                label: "Running".to_string(),
-                value: running_count.to_string(),
-                detail: "Active with live PID".to_string(),
-                color: hig_green(ui),
-            },
-            HigKpiItem {
-                label: "Stopped / On-Demand".to_string(),
-                value: stopped_count.to_string(),
-                detail: "Loaded or idle until triggered".to_string(),
-                color: hig_blue(ui),
-            },
-        ],
-    );
 
     let query = cache.service_filter.trim().to_ascii_lowercase();
     let mut chosen: Option<ServiceRowAction> = None;
@@ -1851,9 +2432,12 @@ pub fn draw_services_view(
             );
             ui.separator();
             for (filter_opt, label) in [
-                (None, "All"),
-                (Some(ServiceState::Running), "Running"),
-                (Some(ServiceState::Stopped), "Stopped / On-Demand"),
+                (None, format!("All ({total_services})")),
+                (Some(ServiceState::Running), format!("Running ({running_count})")),
+                (
+                    Some(ServiceState::Stopped),
+                    format!("Stopped / On-Demand ({stopped_count})"),
+                ),
             ] {
                 if ui
                     .selectable_label(cache.service_state_filter == filter_opt, label)
@@ -1866,28 +2450,17 @@ pub fn draw_services_view(
             if ui.button("Refresh").clicked() {
                 cache.services = list_services();
             }
-        });
-        if plat.is_macos() {
-            ui.add_space(SPACE_XS);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(
-                        "Services are read-only here. Change launch behavior in Login Items & Extensions.",
-                    )
-                    .font(FontId::proportional(TEXT_CAPTION))
-                    .color(ui.visuals().weak_text_color()),
-                );
-                if ui
-                    .small_button("Open Login Items & Extensions")
+            if plat.is_macos()
+                && ui
+                    .small_button("Login Items...")
                     .on_hover_text("Open macOS System Settings › General › Login Items & Extensions")
                     .clicked()
-                {
-                    open_macos_privacy_pane(
-                        "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
-                    );
-                }
-            });
-        }
+            {
+                open_macos_privacy_pane(
+                    "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+                );
+            }
+        });
         ui.add_space(SPACE_SM);
 
         // Selection toolbar: read-only actions on the selected service.
@@ -1920,87 +2493,106 @@ pub fn draw_services_view(
                     chosen = Some(act);
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                hig_status_pill(
+                    ui,
+                    &format!("{} shown", visible.len()),
+                    if visible.is_empty() {
+                        hig_gray(ui)
+                    } else {
+                        accent
+                    },
+                );
+            });
         });
         ui.add_space(SPACE_SM);
 
-        egui::ScrollArea::both()
-            .id_salt("services_scroll")
-            .max_height((ui.available_height() - SPACE_LG).max(200.0))
-            .show(ui, |ui| {
-                egui::Grid::new("services_table")
-                    .num_columns(5)
-                    .striped(true)
-                    .spacing([SPACE_MD, SPACE_XS])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Service Label").strong());
-                        ui.label(RichText::new("Status").strong());
-                        ui.label(RichText::new("Startup").strong());
-                        ui.label(RichText::new("PID").strong());
-                        ui.label(RichText::new("Scope").strong());
-                        ui.end_row();
-
-                        let mods = ui.input(|i| crate::selection::ClickMods {
-                            range: i.modifiers.shift,
-                            toggle: i.modifiers.command,
-                        });
-                        for svc in &visible {
-                            let is_sel = cache.service_selection.contains(&svc.name.to_string());
-                            let lbl_resp = ui.add(
-                                egui::Button::selectable(is_sel, svc.name.as_str())
-                                    .frame_when_inactive(false),
-                            );
-                            let lbl_resp = if svc.binary_path.is_empty() {
-                                lbl_resp
-                            } else {
-                                lbl_resp.on_hover_text(format!("Binary: {}", svc.binary_path))
-                            };
-                            if lbl_resp.clicked() {
-                                cache
-                                    .service_selection
-                                    .click(&svc.name.to_string(), mods, &order);
-                            }
-                            if lbl_resp.secondary_clicked() {
-                                cache
-                                    .service_selection
-                                    .context_target(&svc.name.to_string(), &order);
-                            }
-                            lbl_resp.context_menu(|ui| {
-                                for act in ServiceRowAction::ALL {
-                                    let enabled = act == ServiceRowAction::CopyName
-                                        || !svc.binary_path.is_empty();
-                                    if ui
-                                        .add_enabled(enabled, egui::Button::new(act.label()))
-                                        .clicked()
-                                    {
-                                        chosen = Some(act);
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            let (badge_txt, badge_col) = match svc.state {
-                                ServiceState::Running => ("Running", hig_green(ui)),
-                                ServiceState::Stopped => match svc.start_type {
-                                    ServiceStartType::Automatic
-                                    | ServiceStartType::AutomaticDelayed
-                                    | ServiceStartType::Manual => ("Loaded", hig_blue(ui)),
-                                    _ => ("Stopped", hig_gray(ui)),
-                                },
-                                ServiceState::Paused
-                                | ServiceState::StartPending
-                                | ServiceState::StopPending => (svc.state.as_str(), hig_amber(ui)),
-                                ServiceState::Unknown => ("Unknown", hig_gray(ui)),
-                            };
-                            hig_status_pill(ui, badge_txt, badge_col);
-                            ui.label(svc.start_type.as_str());
-                            ui.label(svc.pid.map_or_else(|| "—".to_string(), |p| p.to_string()));
-                            ui.label(
-                                RichText::new(service_scope_label(svc))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
+        if visible.is_empty() {
+            ui.label(
+                RichText::new("No services match the current filter.")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            egui::ScrollArea::both()
+                .id_salt("services_scroll")
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - SPACE_LG).max(200.0))
+                .show(ui, |ui| {
+                    egui::Grid::new("services_table")
+                        .num_columns(5)
+                        .striped(true)
+                        .spacing([SPACE_MD, SPACE_XS])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Service Label").strong());
+                            ui.label(RichText::new("Status").strong());
+                            ui.label(RichText::new("Startup").strong());
+                            ui.label(RichText::new("PID").strong());
+                            ui.label(RichText::new("Scope").strong());
                             ui.end_row();
-                        }
-                    });
-            });
+
+                            let mods = ui.input(|i| crate::selection::ClickMods {
+                                range: i.modifiers.shift,
+                                toggle: i.modifiers.command,
+                            });
+                            for svc in &visible {
+                                let is_sel = cache.service_selection.contains(&svc.name.to_string());
+                                let lbl_resp = ui.add(
+                                    egui::Button::selectable(is_sel, svc.name.as_str())
+                                        .frame_when_inactive(false),
+                                );
+                                let lbl_resp = if svc.binary_path.is_empty() {
+                                    lbl_resp
+                                } else {
+                                    lbl_resp.on_hover_text(format!("Binary: {}", svc.binary_path))
+                                };
+                                if lbl_resp.clicked() {
+                                    cache
+                                        .service_selection
+                                        .click(&svc.name.to_string(), mods, &order);
+                                }
+                                if lbl_resp.secondary_clicked() {
+                                    cache
+                                        .service_selection
+                                        .context_target(&svc.name.to_string(), &order);
+                                }
+                                lbl_resp.context_menu(|ui| {
+                                    for act in ServiceRowAction::ALL {
+                                        let enabled = act == ServiceRowAction::CopyName
+                                            || !svc.binary_path.is_empty();
+                                        if ui
+                                            .add_enabled(enabled, egui::Button::new(act.label()))
+                                            .clicked()
+                                        {
+                                            chosen = Some(act);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                let (badge_txt, badge_col) = match svc.state {
+                                    ServiceState::Running => ("Running", hig_green(ui)),
+                                    ServiceState::Stopped => match svc.start_type {
+                                        ServiceStartType::Automatic
+                                        | ServiceStartType::AutomaticDelayed
+                                        | ServiceStartType::Manual => ("Loaded", hig_blue(ui)),
+                                        _ => ("Stopped", hig_gray(ui)),
+                                    },
+                                    ServiceState::Paused
+                                    | ServiceState::StartPending
+                                    | ServiceState::StopPending => (svc.state.as_str(), hig_amber(ui)),
+                                    ServiceState::Unknown => ("Unknown", hig_gray(ui)),
+                                };
+                                hig_status_pill(ui, badge_txt, badge_col);
+                                ui.label(svc.start_type.as_str());
+                                ui.label(svc.pid.map_or_else(|| "—".to_string(), |p| p.to_string()));
+                                ui.label(
+                                    RichText::new(service_scope_label(svc))
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
     });
 
     if let Some(act) = chosen
@@ -2117,42 +2709,28 @@ pub fn draw_startup_view(
         .iter()
         .filter(|i| i.user_writable)
         .count();
-    draw_hig_kpi_strip(
-        ui,
-        &[
-            HigKpiItem {
-                label: "Total Startup Items".to_string(),
-                value: total.to_string(),
-                detail: match plat {
-                    HostPlatform::MacOs => "Discovered launch plists".to_string(),
-                    HostPlatform::Windows => {
-                        "Discovered Registry Run & Startup entries".to_string()
-                    }
-                    HostPlatform::Linux => "Discovered XDG autostart entries".to_string(),
-                },
-                color: accent,
-            },
-            HigKpiItem {
-                label: "Enabled".to_string(),
-                value: enabled.to_string(),
-                detail: "Loaded at login or boot".to_string(),
-                color: hig_green(ui),
-            },
-            HigKpiItem {
-                label: "User-Manageable".to_string(),
-                value: user_writable.to_string(),
-                detail: match plat {
-                    HostPlatform::MacOs => "Writable in ~/Library/LaunchAgents".to_string(),
-                    HostPlatform::Windows => "Writable in HKCU\\...\\Run".to_string(),
-                    HostPlatform::Linux => "Writable in ~/.config/autostart".to_string(),
-                },
-                color: hig_blue(ui),
-            },
-        ],
-    );
 
     let query = cache.startup_filter.trim().to_ascii_lowercase();
     let mut toggle_req: Option<(StartupItem, bool)> = None;
+
+    let filtered_indices: Vec<usize> = cache
+        .startup_items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| {
+            let matches_query = query.is_empty()
+                || i.name.to_ascii_lowercase().contains(&query)
+                || i.command.to_ascii_lowercase().contains(&query);
+            let matches_mode = match cache.startup_filter_mode {
+                StartupFilterMode::All => true,
+                StartupFilterMode::Enabled => i.is_enabled,
+                StartupFilterMode::UserManageable => i.user_writable,
+            };
+            matches_query && matches_mode
+        })
+        .map(|(idx, _)| idx)
+        .take(80)
+        .collect();
 
     hig_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -2161,8 +2739,25 @@ pub fn draw_startup_view(
             ui.add(
                 egui::TextEdit::singleline(&mut cache.startup_filter)
                     .hint_text("Filter by label or executable command...")
-                    .desired_width(240.0),
+                    .desired_width(220.0),
             );
+            ui.separator();
+            for (mode, label) in [
+                (StartupFilterMode::All, format!("All ({total})")),
+                (StartupFilterMode::Enabled, format!("Enabled ({enabled})")),
+                (
+                    StartupFilterMode::UserManageable,
+                    format!("User-Manageable ({user_writable})"),
+                ),
+            ] {
+                if ui
+                    .selectable_label(cache.startup_filter_mode == mode, label)
+                    .clicked()
+                {
+                    cache.startup_filter_mode = mode;
+                }
+            }
+            ui.separator();
             if ui
                 .button(if plat.is_macos() {
                     "Rescan Plists"
@@ -2175,7 +2770,7 @@ pub fn draw_startup_view(
             }
             if plat.is_macos()
                 && ui
-                    .button("Open Login Items Settings")
+                    .small_button("Login Items...")
                     .on_hover_text(
                         "Open macOS System Settings › General › Login Items & Extensions to manage system-wide background items",
                     )
@@ -2185,96 +2780,109 @@ pub fn draw_startup_view(
                     "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
                 );
             }
-        });
-        ui.add_space(6.0);
-
-        egui::ScrollArea::vertical()
-            .id_salt("startup_scroll")
-            .max_height((ui.available_height() - 12.0).max(200.0))
-            .show(ui, |ui| {
-                egui::Grid::new("startup_grid")
-                    .num_columns(6)
-                    .striped(true)
-                    .spacing([14.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Label").strong());
-                        ui.label(RichText::new("Scope").strong());
-                        ui.label(RichText::new("Status").strong());
-                        ui.label(RichText::new("Executable / Command").strong());
-                        ui.label(
-                            RichText::new(if plat.is_macos() {
-                                "Plist Location"
-                            } else {
-                                "Config Location"
-                            })
-                            .strong(),
-                        );
-                        ui.label(RichText::new("Action").strong());
-                        ui.end_row();
-
-                        for item in cache
-                            .startup_items
-                            .iter()
-                            .filter(|i| {
-                                query.is_empty()
-                                    || i.name.to_ascii_lowercase().contains(&query)
-                                    || i.command.to_ascii_lowercase().contains(&query)
-                            })
-                            .take(80)
-                        {
-                            ui.add(egui::Label::new(item.name.as_str()).truncate());
-                            ui.label(
-                                RichText::new(startup_scope_label(item))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                            if item.is_enabled {
-                                hig_status_pill(ui, "Enabled", hig_green(ui));
-                            } else {
-                                hig_status_pill(ui, "Disabled", hig_gray(ui));
-                            }
-                            ui.add_sized(
-                                [210.0, 18.0],
-                                egui::Label::new(item.command.as_str()).truncate(),
-                            )
-                            .on_hover_text(item.command.as_str());
-                            ui.add_sized(
-                                [170.0, 18.0],
-                                egui::Label::new(
-                                    RichText::new(item.location.as_str())
-                                        .color(ui.visuals().weak_text_color()),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(item.location.as_str());
-                            if item.user_writable {
-                                let (label, tip) = if item.is_enabled {
-                                    (
-                                        "Disable (Dry)",
-                                        "Simulate disabling this user LaunchAgent without modifying your plist.",
-                                    )
-                                } else {
-                                    (
-                                        "Enable (Dry)",
-                                        "Simulate enabling this user LaunchAgent without modifying your plist.",
-                                    )
-                                };
-                                if ui.small_button(label).on_hover_text(tip).clicked() {
-                                    toggle_req = Some((item.clone(), !item.is_enabled));
-                                }
-                            } else {
-                                ui.label(
-                                    RichText::new("System Read-Only")
-                                        .font(FontId::proportional(11.5))
-                                        .color(ui.visuals().weak_text_color()),
-                                )
-                                .on_hover_text(
-                                    "Owned by macOS or root in /Library or /System/Library.",
-                                );
-                            }
-                            ui.end_row();
-                        }
-                    });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                hig_status_pill(
+                    ui,
+                    &format!("{} shown", filtered_indices.len()),
+                    if filtered_indices.is_empty() {
+                        hig_gray(ui)
+                    } else {
+                        accent
+                    },
+                );
             });
+        });
+        ui.add_space(SPACE_SM);
+
+        if filtered_indices.is_empty() {
+            ui.label(
+                RichText::new("No startup items match the current filter.")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            egui::ScrollArea::both()
+                .id_salt("startup_scroll")
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - SPACE_MD).max(200.0))
+                .show(ui, |ui| {
+                    egui::Grid::new("startup_grid")
+                        .num_columns(6)
+                        .striped(true)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Label").strong());
+                            ui.label(RichText::new("Scope").strong());
+                            ui.label(RichText::new("Status").strong());
+                            ui.label(RichText::new("Executable / Command").strong());
+                            ui.label(
+                                RichText::new(if plat.is_macos() {
+                                    "Plist Location"
+                                } else {
+                                    "Config Location"
+                                })
+                                .strong(),
+                            );
+                            ui.label(RichText::new("Action").strong());
+                            ui.end_row();
+
+                            for idx in filtered_indices {
+                                let Some(item) = cache.startup_items.get(idx) else {
+                                    continue;
+                                };
+                                ui.add(egui::Label::new(item.name.as_str()).truncate());
+                                ui.label(
+                                    RichText::new(startup_scope_label(item))
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                if item.is_enabled {
+                                    hig_status_pill(ui, "Enabled", hig_green(ui));
+                                } else {
+                                    hig_status_pill(ui, "Disabled", hig_gray(ui));
+                                }
+                                ui.add_sized(
+                                    [210.0, 18.0],
+                                    egui::Label::new(item.command.as_str()).truncate(),
+                                )
+                                .on_hover_text(item.command.as_str());
+                                ui.add_sized(
+                                    [170.0, 18.0],
+                                    egui::Label::new(
+                                        RichText::new(item.location.as_str())
+                                            .color(ui.visuals().weak_text_color()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(item.location.as_str());
+                                if item.user_writable {
+                                    let (label, tip) = if item.is_enabled {
+                                        (
+                                            "Disable (Dry)",
+                                            "Simulate disabling this user LaunchAgent without modifying your plist.",
+                                        )
+                                    } else {
+                                        (
+                                            "Enable (Dry)",
+                                            "Simulate enabling this user LaunchAgent without modifying your plist.",
+                                        )
+                                    };
+                                    if ui.small_button(label).on_hover_text(tip).clicked() {
+                                        toggle_req = Some((item.clone(), !item.is_enabled));
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new("System Read-Only")
+                                            .font(FontId::proportional(11.5))
+                                            .color(ui.visuals().weak_text_color()),
+                                    )
+                                    .on_hover_text(
+                                        "Owned by macOS or root in /Library or /System/Library.",
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
     });
 
     if let Some((item, en)) = toggle_req {
@@ -2296,12 +2904,14 @@ pub fn draw_connections_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, a
         accent,
     );
 
-    let active_apps: HashSet<&str> = cache
+    let total_sockets = cache.connections.len();
+    let active_app_count = cache
         .connections
         .iter()
         .map(|c| c.process_name.as_str())
         .filter(|name| !name.is_empty())
-        .collect();
+        .collect::<HashSet<_>>()
+        .len();
     let established_count = cache
         .connections
         .iter()
@@ -2312,32 +2922,32 @@ pub fn draw_connections_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, a
         .iter()
         .filter(|c| c.state == TcpState::Listen)
         .count();
-
-    draw_hig_kpi_strip(
-        ui,
-        &[
-            HigKpiItem {
-                label: "Active Networked Apps".to_string(),
-                value: active_apps.len().to_string(),
-                detail: format!("Across {} open sockets", cache.connections.len()),
-                color: accent,
-            },
-            HigKpiItem {
-                label: "Established TCP Sockets".to_string(),
-                value: established_count.to_string(),
-                detail: "Live peer-to-peer streams".to_string(),
-                color: hig_green(ui),
-            },
-            HigKpiItem {
-                label: "Listening Ports".to_string(),
-                value: listening_count.to_string(),
-                detail: "Local server bindings".to_string(),
-                color: hig_blue(ui),
-            },
-        ],
-    );
+    let missing_pid_attribution = cache.connections.iter().any(|c| c.pid.is_none());
 
     let query = cache.connection_filter.trim().to_ascii_lowercase();
+
+    if missing_pid_attribution {
+        let _ = draw_slim_permission_banner(
+            ui,
+            SlimBannerSpec {
+                id_salt: "connections_priv",
+                badge: "User-Session Scope",
+                badge_color: hig_blue(ui),
+                message: "Some root-daemon sockets lack PID attribution under standard privileges.",
+                action_label: None,
+                copy_cmd: if cfg!(any(target_os = "macos", target_os = "linux")) {
+                    Some("sudo nexus-monitor")
+                } else {
+                    None
+                },
+                accent,
+            },
+            &mut cache.banner_dismissed_connections,
+        );
+        if !cache.banner_dismissed_connections {
+            ui.add_space(SPACE_XS);
+        }
+    }
 
     hig_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -2346,12 +2956,31 @@ pub fn draw_connections_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, a
             ui.add(
                 egui::TextEdit::singleline(&mut cache.connection_filter)
                     .hint_text("Process, IP address, or socket state...")
-                    .desired_width(220.0),
+                    .desired_width(210.0),
             );
             if ui.button("Refresh Sockets").clicked() {
                 let conns = list_network_connections();
                 cache.record_traffic(&conns);
                 cache.connections = conns;
+            }
+            ui.separator();
+            for (mode, label) in [
+                (ConnectionsFilterMode::All, format!("All ({total_sockets})")),
+                (
+                    ConnectionsFilterMode::Established,
+                    format!("Established ({established_count})"),
+                ),
+                (
+                    ConnectionsFilterMode::Listening,
+                    format!("Listening ({listening_count})"),
+                ),
+            ] {
+                if ui
+                    .selectable_label(cache.connection_filter_mode == mode, label)
+                    .clicked()
+                {
+                    cache.connection_filter_mode = mode;
+                }
             }
             ui.separator();
             ui.selectable_value(
@@ -2369,150 +2998,167 @@ pub fn draw_connections_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, a
                 ConnectionProjection::ByRemoteHost,
                 "By Remote Host",
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                hig_status_pill(
+                    ui,
+                    &format!("{active_app_count} apps"),
+                    accent,
+                );
+            });
         });
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Standard privileges attribute PIDs for your user session's sockets. To resolve root-daemon socket PIDs, run:")
-                    .font(FontId::proportional(13.0))
-                    .color(ui.visuals().weak_text_color()),
-            );
-            draw_hig_command_box(ui, "sudo nexus-monitor", "connections_sudo");
-        });
-        ui.add_space(6.0);
+        ui.add_space(SPACE_SM);
 
         let filtered: Vec<&NetworkConnectionEntry> = cache
             .connections
             .iter()
             .filter(|c| {
-                query.is_empty()
+                let matches_mode = match cache.connection_filter_mode {
+                    ConnectionsFilterMode::All => true,
+                    ConnectionsFilterMode::Established => c.state == TcpState::Established,
+                    ConnectionsFilterMode::Listening => c.state == TcpState::Listen,
+                };
+                let matches_query = query.is_empty()
                     || c.process_name.to_ascii_lowercase().contains(&query)
                     || c.local_address.contains(&query)
                     || c.remote_address.contains(&query)
-                    || c.state.as_str().to_ascii_lowercase().contains(&query)
+                    || c.state.as_str().to_ascii_lowercase().contains(&query);
+                matches_mode && matches_query
             })
             .collect();
 
-        match cache.connection_projection {
-            ConnectionProjection::AllSockets => {
-                egui::ScrollArea::both()
-                    .id_salt("connections_all_scroll")
-                    .max_height((ui.available_height() - 12.0).max(200.0))
-                    .show(ui, |ui| {
-                        egui::Grid::new("connections_grid")
-                            .num_columns(8)
-                            .striped(true)
-                            .spacing([12.0, 5.0])
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("Proto").strong());
-                                ui.label(RichText::new("Local Address").strong());
-                                ui.label(RichText::new("Remote Address").strong());
-                                ui.label(RichText::new("State").strong());
-                                ui.label(RichText::new("PID").strong());
-                                ui.label(RichText::new("Process").strong());
-                                ui.label(RichText::new("RX / TX").strong());
-                                ui.label(RichText::new("Rate").strong());
-                                ui.end_row();
-
-                                for c in filtered.into_iter().take(120) {
-                                    ui.label(c.protocol.as_str());
-                                    ui.label(format!("{}:{}", c.local_address, c.local_port));
-                                    ui.label(format!("{}:{}", c.remote_address, c.remote_port));
-                                    let state_col = match c.state {
-                                        TcpState::Established => hig_green(ui),
-                                        TcpState::Listen => hig_blue(ui),
-                                        TcpState::SynSent
-                                        | TcpState::SynReceived
-                                        | TcpState::CloseWait
-                                        | TcpState::Closing
-                                        | TcpState::FinWait1
-                                        | TcpState::FinWait2
-                                        | TcpState::LastAck => hig_amber(ui),
-                                        TcpState::TimeWait
-                                        | TcpState::Closed
-                                        | TcpState::Unknown => hig_gray(ui),
-                                    };
-                                    hig_status_pill(ui, c.state.as_str(), state_col);
-                                    ui.label(
-                                        c.pid.map_or_else(|| "—".to_string(), |p| p.to_string()),
-                                    );
-                                    ui.label(c.process_name.as_str());
-                                    let rx_tx = match (c.rx_bytes, c.tx_bytes) {
-                                        (Some(r), Some(t)) => {
-                                            format!("{}/{}", format_bytes(r), format_bytes(t))
-                                        }
-                                        _ => "—".to_string(),
-                                    };
-                                    ui.label(rx_tx);
-                                    let key = format!(
-                                        "{}:{}:{}->{}:{}",
-                                        c.protocol.as_str(),
-                                        c.local_address,
-                                        c.local_port,
-                                        c.remote_address,
-                                        c.remote_port
-                                    );
-                                    let spark = cache
-                                        .connection_traffic
-                                        .get(&key)
-                                        .map(|r| sparkline_text(&r.history_bps))
-                                        .unwrap_or_else(|| "·".to_string());
-                                    ui.label(RichText::new(spark).monospace().color(accent));
+        if filtered.is_empty() {
+            ui.label(
+                RichText::new("No active network sockets match the current filter.")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            match cache.connection_projection {
+                ConnectionProjection::AllSockets => {
+                    egui::ScrollArea::both()
+                        .id_salt("connections_all_scroll")
+                        .auto_shrink([false, false])
+                        .max_height((ui.available_height() - SPACE_MD).max(200.0))
+                        .show(ui, |ui| {
+                            egui::Grid::new("connections_grid")
+                                .num_columns(8)
+                                .striped(true)
+                                .spacing([12.0, 5.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Proto").strong());
+                                    ui.label(RichText::new("Local Address").strong());
+                                    ui.label(RichText::new("Remote Address").strong());
+                                    ui.label(RichText::new("State").strong());
+                                    ui.label(RichText::new("PID").strong());
+                                    ui.label(RichText::new("Process").strong());
+                                    ui.label(RichText::new("RX / TX").strong());
+                                    ui.label(RichText::new("Rate").strong());
                                     ui.end_row();
-                                }
-                            });
-                    });
-            }
-            ConnectionProjection::ByProcess | ConnectionProjection::ByRemoteHost => {
-                let by_proc = cache.connection_projection == ConnectionProjection::ByProcess;
-                let mut grouped: HashMap<String, (usize, u64, u64)> = HashMap::new();
-                for c in filtered {
-                    let gkey = if by_proc {
-                        format!(
-                            "{} (PID {})",
-                            c.process_name,
-                            c.pid.map_or_else(|| "—".to_string(), |p| p.to_string())
-                        )
-                    } else {
-                        c.remote_address.to_string()
-                    };
-                    let e = grouped.entry(gkey).or_insert((0, 0, 0));
-                    e.0 += 1;
-                    e.1 = e.1.saturating_add(c.rx_bytes.unwrap_or(0));
-                    e.2 = e.2.saturating_add(c.tx_bytes.unwrap_or(0));
+
+                                    for c in filtered.into_iter().take(120) {
+                                        ui.label(c.protocol.as_str());
+                                        ui.label(format!("{}:{}", c.local_address, c.local_port));
+                                        ui.label(format!("{}:{}", c.remote_address, c.remote_port));
+                                        let state_col = match c.state {
+                                            TcpState::Established => hig_green(ui),
+                                            TcpState::Listen => hig_blue(ui),
+                                            TcpState::SynSent
+                                            | TcpState::SynReceived
+                                            | TcpState::CloseWait
+                                            | TcpState::Closing
+                                            | TcpState::FinWait1
+                                            | TcpState::FinWait2
+                                            | TcpState::LastAck => hig_amber(ui),
+                                            TcpState::TimeWait
+                                            | TcpState::Closed
+                                            | TcpState::Unknown => hig_gray(ui),
+                                        };
+                                        hig_status_pill(ui, c.state.as_str(), state_col);
+                                        ui.label(
+                                            c.pid.map_or_else(|| "-".to_string(), |p| p.to_string()),
+                                        );
+                                        ui.label(c.process_name.as_str());
+                                        let rx_tx = match (c.rx_bytes, c.tx_bytes) {
+                                            (Some(r), Some(t)) => {
+                                                format!("{}/{}", format_bytes(r), format_bytes(t))
+                                            }
+                                            _ => "-".to_string(),
+                                        };
+                                        ui.label(rx_tx);
+                                        let key = format!(
+                                            "{}:{}:{}->{}:{}",
+                                            c.protocol.as_str(),
+                                            c.local_address,
+                                            c.local_port,
+                                            c.remote_address,
+                                            c.remote_port
+                                        );
+                                        let spark = cache
+                                            .connection_traffic
+                                            .get(&key)
+                                            .map(|r| sparkline_text(&r.history_bps))
+                                            .unwrap_or_else(|| "·".to_string());
+                                        ui.label(RichText::new(spark).monospace().color(accent));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                 }
-                let mut rows: Vec<(String, usize, u64, u64)> = grouped
-                    .into_iter()
-                    .map(|(k, (cnt, rx, tx))| (k, cnt, rx, tx))
-                    .collect();
-                rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| (b.2 + b.3).cmp(&(a.2 + a.3))));
+                ConnectionProjection::ByProcess | ConnectionProjection::ByRemoteHost => {
+                    let by_proc = cache.connection_projection == ConnectionProjection::ByProcess;
+                    let mut grouped: HashMap<String, (usize, u64, u64)> = HashMap::new();
+                    for c in filtered {
+                        let gkey = if by_proc {
+                            format!(
+                                "{} (PID {})",
+                                c.process_name,
+                                c.pid.map_or_else(|| "-".to_string(), |p| p.to_string())
+                            )
+                        } else {
+                            c.remote_address.to_string()
+                        };
+                        let e = grouped.entry(gkey).or_insert((0, 0, 0));
+                        e.0 += 1;
+                        e.1 = e.1.saturating_add(c.rx_bytes.unwrap_or(0));
+                        e.2 = e.2.saturating_add(c.tx_bytes.unwrap_or(0));
+                    }
+                    let mut rows: Vec<(String, usize, u64, u64)> = grouped
+                        .into_iter()
+                        .map(|(k, (cnt, rx, tx))| (k, cnt, rx, tx))
+                        .collect();
+                    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| (b.2 + b.3).cmp(&(a.2 + a.3))));
 
-                egui::ScrollArea::vertical()
-                    .id_salt("connections_grouped_scroll")
-                    .max_height((ui.available_height() - 12.0).max(200.0))
-                    .show(ui, |ui| {
-                        egui::Grid::new("connections_grouped_grid")
-                            .num_columns(4)
-                            .striped(true)
-                            .spacing([14.0, 5.0])
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(if by_proc { "Process" } else { "Remote Host" })
+                    egui::ScrollArea::both()
+                        .id_salt("connections_grouped_scroll")
+                        .auto_shrink([false, false])
+                        .max_height((ui.available_height() - SPACE_MD).max(200.0))
+                        .show(ui, |ui| {
+                            egui::Grid::new("connections_grouped_grid")
+                                .num_columns(4)
+                                .striped(true)
+                                .spacing([14.0, 5.0])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(if by_proc {
+                                            "Process"
+                                        } else {
+                                            "Remote Host"
+                                        })
                                         .strong(),
-                                );
-                                ui.label(RichText::new("Sockets").strong());
-                                ui.label(RichText::new("Total RX").strong());
-                                ui.label(RichText::new("Total TX").strong());
-                                ui.end_row();
-                                for (label, cnt, rx, tx) in rows.into_iter().take(120) {
-                                    ui.label(label);
-                                    ui.label(cnt.to_string());
-                                    ui.label(format_bytes(rx));
-                                    ui.label(format_bytes(tx));
+                                    );
+                                    ui.label(RichText::new("Sockets").strong());
+                                    ui.label(RichText::new("Total RX").strong());
+                                    ui.label(RichText::new("Total TX").strong());
                                     ui.end_row();
-                                }
-                            });
-                    });
+                                    for (label, cnt, rx, tx) in rows.into_iter().take(120) {
+                                        ui.label(label);
+                                        ui.label(cnt.to_string());
+                                        ui.label(format_bytes(rx));
+                                        ui.label(format_bytes(tx));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
             }
         }
     });
@@ -2566,94 +3212,22 @@ pub fn draw_wireless_radar_view(
         accent,
     );
 
-    let (sig_noise_val, sig_noise_detail, sig_color) = if let Some(ref rep) = cache.wifi_report {
+    let wifi_count = cache.wifi_report.as_ref().map_or(0, |r| r.networks.len());
+    let lan_count = cache.lan_report.as_ref().map_or(0, |l| l.hosts.len());
+    let conn_summary = if let Some(ref rep) = cache.wifi_report {
         if let Some(conn) = rep.networks.iter().find(|n| n.is_connected) {
-            (
-                format!(
-                    "{} / {}",
-                    conn.rssi_dbm.format_with_unit(0, "dBm"),
-                    conn.noise_dbm.format_with_unit(0, "dBm")
-                ),
-                format!("{} · Ch {}", conn.band.as_str(), conn.channel),
-                hig_green(ui),
+            format!(
+                "{} · {} / {}",
+                rep.connected_ssid.as_deref().unwrap_or("Connected"),
+                conn.rssi_dbm.format_with_unit(0, "dBm"),
+                conn.noise_dbm.format_with_unit(0, "dBm")
             )
         } else {
-            (
-                "Not Associated".to_string(),
-                format!("{} nearby networks", rep.networks.len()),
-                hig_amber(ui),
-            )
+            "Wi-Fi: Not Associated".to_string()
         }
     } else {
-        (
-            "Scanning...".to_string(),
-            "Reading AirPort RF spectrum".to_string(),
-            accent,
-        )
+        "Wi-Fi: Scanning...".to_string()
     };
-
-    let (conn_ssid_val, conn_ssid_detail) = if let Some(ref rep) = cache.wifi_report {
-        (
-            rep.connected_ssid
-                .as_deref()
-                .unwrap_or("Redacted / None")
-                .to_string(),
-            format!("Interface: {}", rep.interface),
-        )
-    } else {
-        (
-            "Scanning...".to_string(),
-            "Detecting active Wi-Fi interface".to_string(),
-        )
-    };
-
-    let (lan_val, lan_detail) = if let Some(ref lan) = cache.lan_report {
-        (
-            lan.hosts.len().to_string(),
-            format!(
-                "{} via {} ({} ms)",
-                lan.subnet, lan.scanner_backend, lan.elapsed_ms
-            ),
-        )
-    } else {
-        (
-            "Scanning...".to_string(),
-            format!("Probing {}", cache.subnet_input),
-        )
-    };
-
-    draw_hig_kpi_strip(
-        ui,
-        &[
-            HigKpiItem {
-                label: "Wi-Fi Signal & Noise dBm".to_string(),
-                value: sig_noise_val,
-                detail: sig_noise_detail,
-                color: sig_color,
-            },
-            HigKpiItem {
-                label: "Connected Network".to_string(),
-                value: conn_ssid_val,
-                detail: conn_ssid_detail,
-                color: hig_blue(ui),
-            },
-            HigKpiItem {
-                label: "Discovered LAN Devices".to_string(),
-                value: lan_val,
-                detail: lan_detail,
-                color: accent,
-            },
-        ],
-    );
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Subnet CIDR:").strong());
-        ui.add(egui::TextEdit::singleline(&mut cache.subnet_input).desired_width(150.0));
-        if ui.button("Rescan Wi-Fi + LAN").clicked() {
-            trigger_wireless_scans(Arc::clone(wifi_slot), Arc::clone(lan_slot), cache);
-        }
-    });
-    ui.add_space(6.0);
 
     let wifi_redacted = HostPlatform::current().is_macos()
         && cache.wifi_report.as_ref().is_some_and(|rep| {
@@ -2666,174 +3240,249 @@ pub fn draw_wireless_radar_view(
                     .any(|n| n.ssid.contains("redacted") || n.ssid.contains("Redacted"))
         });
     if wifi_redacted {
-        let _ = draw_permission_guidance_card(
+        if draw_slim_permission_banner(
             ui,
-            "Location Services",
-            hig_amber(ui),
-            "Enable Location Services to show Wi-Fi network names",
-            "macOS hides Wi-Fi SSID names (<redacted>) until Location Services is enabled for Nexus.",
-            &[
-                "Click Open Location Services Settings.",
-                "Toggle Nexus System Monitor ON, then click Rescan Wi-Fi + LAN.",
-            ],
-            None,
-            Some((
-                "Open Location Services Settings",
+            SlimBannerSpec {
+                id_salt: "wifi_location",
+                badge: "Location Services",
+                badge_color: hig_amber(ui),
+                message: "macOS hides Wi-Fi SSID names until Location Services is enabled for Nexus.",
+                action_label: Some("Open Location Services"),
+                copy_cmd: None,
+                accent,
+            },
+            &mut cache.banner_dismissed_wifi,
+        ) {
+            open_macos_privacy_pane(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices",
-            )),
-            false,
-            None,
-        );
-        ui.add_space(6.0);
+            );
+        }
+        if !cache.banner_dismissed_wifi {
+            ui.add_space(SPACE_XS);
+        }
     }
 
-    ui.columns(2, |cols| {
-        hig_card(&mut cols[0], |ui| {
-            ui.set_min_width(ui.available_width());
-            hig_card_header(
-                ui,
-                "Wi-Fi RF Spectrum",
-                "Nearby access points with band classification, signal quality, and privacy redaction status.",
-                accent,
-            );
-            if let Some(ref rep) = cache.wifi_report {
-                if !rep.notes.is_empty() {
-                    ui.label(
-                        RichText::new(rep.notes.as_str())
-                            .font(FontId::proportional(11.5))
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.add_space(4.0);
-                }
-                egui::ScrollArea::both()
-                    .id_salt("wifi_scroll")
-                    .max_height((ui.available_height() - 12.0).max(160.0))
-                    .show(ui, |ui| {
-                        egui::Grid::new("wifi_net_grid")
-                            .num_columns(7)
-                            .striped(true)
-                            .spacing([8.0, 5.0])
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("SSID").strong());
-                                ui.label(RichText::new("Band").strong());
-                                ui.label(RichText::new("Ch").strong());
-                                ui.label(RichText::new("Quality").strong());
-                                ui.label(RichText::new("RSSI").strong());
-                                ui.label(RichText::new("Noise").strong());
-                                ui.label(RichText::new("Security").strong());
-                                ui.end_row();
-                                for n in &rep.networks {
-                                    ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            [110.0, 20.0],
-                                            egui::Label::new(n.ssid.as_str()).truncate(),
-                                        );
-                                        if n.is_connected {
-                                            hig_status_pill(ui, "Connected", hig_green(ui));
-                                        }
-                                    });
-                                    let band_col = match n.band {
-                                        WifiBand::Band6GHz => hig_green(ui),
-                                        WifiBand::Band5GHz => hig_blue(ui),
-                                        WifiBand::Band2_4GHz => hig_amber(ui),
-                                        WifiBand::Unknown => hig_gray(ui),
-                                    };
-                                    hig_status_pill(ui, n.band.as_str(), band_col);
-                                    ui.label(n.channel.to_string());
-                                    if let Some(frac) = wifi_signal_fraction(&n.rssi_dbm) {
-                                        let q_col = if frac > 0.65 {
-                                            hig_green(ui)
-                                        } else if frac > 0.35 {
-                                            hig_amber(ui)
-                                        } else {
-                                            hig_red(ui)
-                                        };
-                                        draw_hig_progress_bar(ui, 44.0, 7.0, frac, q_col);
-                                    } else {
-                                        ui.label("—");
-                                    }
-                                    ui.label(n.rssi_dbm.format_with_unit(0, "dBm"));
-                                    ui.label(n.noise_dbm.format_with_unit(0, "dBm"));
-                                    ui.add_sized(
-                                        [105.0, 20.0],
-                                        egui::Label::new(n.security.as_str()).truncate(),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
-            } else {
-                ui.label("Scanning Wi-Fi via system_profiler SPAirPortDataType in background...");
+    hig_card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(
+                    cache.wireless_radar_tab == WirelessRadarTab::WifiSpectrum,
+                    format!("Wi-Fi Spectrum ({wifi_count})"),
+                )
+                .clicked()
+            {
+                cache.wireless_radar_tab = WirelessRadarTab::WifiSpectrum;
             }
-        });
-
-        hig_card(&mut cols[1], |ui| {
-            ui.set_min_width(ui.available_width());
-            hig_card_header(
-                ui,
-                "LAN Subnet Discovery",
-                "Active hosts, MAC vendor hints, round-trip latency, and open TCP services.",
-                accent,
-            );
-            if let Some(ref lan) = cache.lan_report {
-                if !lan.notes.is_empty() {
-                    ui.label(
-                        RichText::new(lan.notes.as_str())
-                            .font(FontId::proportional(11.5))
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    ui.add_space(4.0);
-                }
-                egui::ScrollArea::both()
-                    .id_salt("lan_scroll")
-                    .max_height((ui.available_height() - 12.0).max(160.0))
-                    .show(ui, |ui| {
-                        egui::Grid::new("lan_hosts_grid")
-                            .num_columns(5)
-                            .striped(true)
-                            .spacing([10.0, 5.0])
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("IP Address").strong());
-                                ui.label(RichText::new("Hostname").strong());
-                                ui.label(RichText::new("MAC / Vendor").strong());
-                                ui.label(RichText::new("Latency").strong());
-                                ui.label(RichText::new("Open Ports").strong());
-                                ui.end_row();
-                                for h in &lan.hosts {
-                                    ui.label(h.ip.as_str());
-                                    ui.label(h.hostname.as_str());
-                                    ui.label(format!(
-                                        "{} {}",
-                                        h.mac.as_deref().unwrap_or("—"),
-                                        h.vendor.as_deref().unwrap_or("")
-                                    ));
-                                    ui.label(h.latency_ms.format_with_unit(1, "ms"));
-                                    let ports: Vec<String> = h
-                                        .open_ports
-                                        .iter()
-                                        .map(|p| format!("{}", p.port))
-                                        .collect();
-                                    ui.label(if ports.is_empty() {
-                                        "—".to_string()
-                                    } else {
-                                        ports.join(", ")
-                                    });
-                                    ui.end_row();
-                                }
-                            });
-                    });
-            } else {
-                ui.label("Probing local LAN subnet in background...");
+            if ui
+                .selectable_label(
+                    cache.wireless_radar_tab == WirelessRadarTab::LanRadar,
+                    format!("LAN Radar ({lan_count})"),
+                )
+                .clicked()
+            {
+                cache.wireless_radar_tab = WirelessRadarTab::LanRadar;
             }
+            ui.separator();
+            ui.label(RichText::new("Subnet:").strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut cache.subnet_input)
+                    .hint_text("192.168.1.0/24")
+                    .desired_width(150.0),
+            );
+            if ui.button("Rescan Wi-Fi + LAN").clicked() {
+                trigger_wireless_scans(Arc::clone(wifi_slot), Arc::clone(lan_slot), cache);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if cache.wifi_scanning || cache.lan_scanning {
+                    hig_status_pill(ui, "Scanning...", hig_blue(ui));
+                } else {
+                    hig_status_pill(ui, &conn_summary, accent);
+                }
+            });
         });
     });
+    ui.add_space(SPACE_SM);
+
+    let table_h = (ui.available_height() - 108.0).clamp(220.0, 520.0);
+    match cache.wireless_radar_tab {
+        WirelessRadarTab::WifiSpectrum => {
+            hig_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                hig_card_header(
+                    ui,
+                    "Wi-Fi RF Spectrum",
+                    "Nearby access points with band classification, signal quality, and privacy redaction status.",
+                    accent,
+                );
+                if let Some(ref rep) = cache.wifi_report {
+                    if !rep.notes.is_empty() {
+                        ui.label(
+                            RichText::new(rep.notes.as_str())
+                                .font(FontId::proportional(TEXT_CAPTION))
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        ui.add_space(SPACE_XS);
+                    }
+                    if rep.networks.is_empty() {
+                        ui.label(
+                            RichText::new("No Wi-Fi networks detected in the latest scan.")
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    } else {
+                        egui::ScrollArea::both()
+                            .id_salt("wifi_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(table_h)
+                            .show(ui, |ui| {
+                                egui::Grid::new("wifi_net_grid")
+                                    .num_columns(7)
+                                    .striped(true)
+                                    .spacing([12.0, 5.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("SSID").strong());
+                                        ui.label(RichText::new("Band").strong());
+                                        ui.label(RichText::new("Ch").strong());
+                                        ui.label(RichText::new("Quality").strong());
+                                        ui.label(RichText::new("RSSI").strong());
+                                        ui.label(RichText::new("Noise").strong());
+                                        ui.label(RichText::new("Security").strong());
+                                        ui.end_row();
+                                        for n in &rep.networks {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized(
+                                                    [180.0, 20.0],
+                                                    egui::Label::new(n.ssid.as_str()).truncate(),
+                                                );
+                                                if n.is_connected {
+                                                    hig_status_pill(
+                                                        ui,
+                                                        "Connected",
+                                                        hig_green(ui),
+                                                    );
+                                                }
+                                            });
+                                            let band_col = match n.band {
+                                                WifiBand::Band6GHz => hig_green(ui),
+                                                WifiBand::Band5GHz => hig_blue(ui),
+                                                WifiBand::Band2_4GHz => hig_amber(ui),
+                                                WifiBand::Unknown => hig_gray(ui),
+                                            };
+                                            hig_status_pill(ui, n.band.as_str(), band_col);
+                                            ui.label(n.channel.to_string());
+                                            if let Some(frac) = wifi_signal_fraction(&n.rssi_dbm) {
+                                                let q_col = if frac > 0.65 {
+                                                    hig_green(ui)
+                                                } else if frac > 0.35 {
+                                                    hig_amber(ui)
+                                                } else {
+                                                    hig_red(ui)
+                                                };
+                                                draw_hig_progress_bar(ui, 56.0, 7.0, frac, q_col);
+                                            } else {
+                                                ui.label("-");
+                                            }
+                                            ui.label(n.rssi_dbm.format_with_unit(0, "dBm"));
+                                            ui.label(n.noise_dbm.format_with_unit(0, "dBm"));
+                                            ui.add_sized(
+                                                [140.0, 20.0],
+                                                egui::Label::new(n.security.as_str()).truncate(),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Scanning Wi-Fi via system_profiler SPAirPortDataType in background...",
+                        )
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                }
+            });
+        }
+        WirelessRadarTab::LanRadar => {
+            hig_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                hig_card_header(
+                    ui,
+                    "LAN Subnet Discovery",
+                    "Active hosts, MAC vendor hints, round-trip latency, and open TCP services.",
+                    accent,
+                );
+                if let Some(ref lan) = cache.lan_report {
+                    if !lan.notes.is_empty() {
+                        ui.label(
+                            RichText::new(lan.notes.as_str())
+                                .font(FontId::proportional(TEXT_CAPTION))
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        ui.add_space(SPACE_XS);
+                    }
+                    if lan.hosts.is_empty() {
+                        ui.label(
+                            RichText::new("No active LAN hosts discovered on this subnet.")
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                    } else {
+                        egui::ScrollArea::both()
+                            .id_salt("lan_scroll")
+                            .auto_shrink([false, false])
+                            .max_height(table_h)
+                            .show(ui, |ui| {
+                                egui::Grid::new("lan_hosts_grid")
+                                    .num_columns(5)
+                                    .striped(true)
+                                    .spacing([14.0, 5.0])
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("IP Address").strong());
+                                        ui.label(RichText::new("Hostname").strong());
+                                        ui.label(RichText::new("MAC / Vendor").strong());
+                                        ui.label(RichText::new("Latency").strong());
+                                        ui.label(RichText::new("Open Ports").strong());
+                                        ui.end_row();
+                                        for h in &lan.hosts {
+                                            ui.label(h.ip.as_str());
+                                            ui.label(h.hostname.as_str());
+                                            ui.label(format!(
+                                                "{} {}",
+                                                h.mac.as_deref().unwrap_or("-"),
+                                                h.vendor.as_deref().unwrap_or("")
+                                            ));
+                                            ui.label(h.latency_ms.format_with_unit(1, "ms"));
+                                            let ports: Vec<String> = h
+                                                .open_ports
+                                                .iter()
+                                                .map(|p| format!("{}", p.port))
+                                                .collect();
+                                            ui.label(if ports.is_empty() {
+                                                "-".to_string()
+                                            } else {
+                                                ports.join(", ")
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Probing local LAN subnet in background...")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+            });
+        }
+    }
 }
 
-fn health_level_color(level: HealthLevel) -> Color32 {
+pub fn health_level_hig_color(ui: &egui::Ui, level: HealthLevel) -> Color32 {
     match level {
-        HealthLevel::Excellent | HealthLevel::Good => Color32::from_rgb(48, 209, 88),
-        HealthLevel::Fair => Color32::from_rgb(255, 214, 10),
-        HealthLevel::Poor | HealthLevel::Critical => Color32::from_rgb(255, 69, 58),
+        HealthLevel::Excellent | HealthLevel::Good => hig_green(ui),
+        HealthLevel::Fair => hig_amber(ui),
+        HealthLevel::Poor | HealthLevel::Critical => hig_red(ui),
     }
 }
 
@@ -2848,7 +3497,7 @@ fn draw_health_ring_gauge(
     let painter = ui.painter_at(rect);
     let center = rect.center();
     let radius = 52.0_f32;
-    let ring_col = health_level_color(level);
+    let ring_col = health_level_hig_color(ui, level);
 
     painter.circle_stroke(
         center,
@@ -3075,625 +3724,1443 @@ fn measured_val_f64(m: &Metric<f64>) -> f64 {
     }
 }
 
+fn append_sysinfo_hardware_section(
+    out: &mut String,
+    snap: &SystemSnapshot,
+    hw: &SystemHardwareSummary,
+) {
+    use std::fmt::Write;
+    let uptime_str = match snap.system.uptime_seconds.reading {
+        MetricReading::Measured { value, .. } => format_uptime_hms(value),
+        _ => snap.system.uptime_seconds.format_with_unit(0, "s"),
+    };
+    let tier_summary = if !hw.perf_levels.is_empty() {
+        format_perf_levels(&hw.perf_levels)
+    } else if !snap.system.perf_levels.is_empty() {
+        format_perf_levels(&snap.system.perf_levels)
+    } else if hw.p_cores > 0 || hw.e_cores > 0 {
+        format!("{}P + {}E", hw.p_cores, hw.e_cores)
+    } else {
+        format!("{} logical", hw.logical_cores)
+    };
+    let l3_text = if hw.l3_cache_kb == 0 && hw.architecture.eq_ignore_ascii_case("arm64") {
+        "System Level Cache (Unified)".to_string()
+    } else {
+        format!("{} KiB", hw.l3_cache_kb)
+    };
+
+    let _ = writeln!(out, "=== HOST & OS ===");
+    let _ = writeln!(out, "Hostname: {}", hw.hostname);
+    let _ = writeln!(out, "OS: {} {} ({})", hw.os_name, hw.os_version, hw.architecture);
+    let _ = writeln!(
+        out,
+        "Firmware / Model: {}",
+        if hw.firmware_version.is_empty() {
+            "Unavailable"
+        } else {
+            hw.firmware_version.as_str()
+        }
+    );
+    let _ = writeln!(out, "Uptime: {uptime_str}");
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "=== PROCESSOR & TOPOLOGY ===");
+    let _ = writeln!(out, "Chip: {}", hw.chip_model);
+    let _ = writeln!(
+        out,
+        "Cores: {} physical / {} logical ({tier_summary})",
+        hw.physical_cores, hw.logical_cores
+    );
+    let _ = writeln!(out, "L2 Cache: {} KiB", hw.l2_cache_kb);
+    let _ = writeln!(out, "L3 / SLC Cache: {l3_text}");
+    let _ = writeln!(
+        out,
+        "CPU Load (Total / User / System): {} / {} / {}",
+        snap.system.cpu_percent.format_with_unit(1, "%"),
+        snap.system.cpu_user_percent.format_with_unit(1, "%"),
+        snap.system.cpu_kernel_percent.format_with_unit(1, "%"),
+    );
+    let _ = writeln!(
+        out,
+        "Load Average (1m / 5m / 15m): {} / {} / {}",
+        snap.system.load_avg_1m.format_with_unit(2, ""),
+        snap.system.load_avg_5m.format_with_unit(2, ""),
+        snap.system.load_avg_15m.format_with_unit(2, ""),
+    );
+    let _ = writeln!(out);
+}
+
+fn append_sysinfo_memory_section(
+    out: &mut String,
+    snap: &SystemSnapshot,
+    hw: &SystemHardwareSummary,
+) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "=== MEMORY ===");
+    let _ = writeln!(out, "Installed RAM: {}", format_bytes(hw.total_ram_bytes));
+    let _ = writeln!(
+        out,
+        "Used / Pressure: {} ({} used, {} pressure)",
+        format_metric_bytes(&snap.system.mem_used_bytes),
+        snap.system.mem_used_percent.format_with_unit(1, "%"),
+        snap.system.system_pressure_percent.format_with_unit(1, "%"),
+    );
+    let _ = writeln!(
+        out,
+        "Active: {} | Wired: {} | Compressed: {} | Cached: {} | Free: {}",
+        format_metric_bytes(&snap.system.mem_active_bytes),
+        format_metric_bytes(&snap.system.mem_wired_bytes),
+        format_metric_bytes(&snap.system.mem_compressed_bytes),
+        format_metric_bytes(&snap.system.mem_cached_files_bytes),
+        format_metric_bytes(&snap.system.mem_free_bytes),
+    );
+    let _ = writeln!(
+        out,
+        "Swap Used: {} / {} ({})",
+        format_metric_bytes(&snap.system.swap_used_bytes),
+        format_metric_bytes(&snap.system.swap_total_bytes),
+        snap.system.swap_used_percent.format_with_unit(1, "%"),
+    );
+    let _ = writeln!(out);
+}
+
+fn append_sysinfo_graphics_section(
+    out: &mut String,
+    snap: &SystemSnapshot,
+    hw: &SystemHardwareSummary,
+) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "=== GRAPHICS & ANE ===");
+    let gpu_label = if !snap.system.gpu_model.is_empty()
+        && snap.system.gpu_model != "Windows Display Adapter"
+    {
+        snap.system.gpu_model.as_str()
+    } else {
+        hw.gpu_model.as_str()
+    };
+    let sp = &snap.hardware_telemetry.soc_power;
+    let _ = writeln!(
+        out,
+        "GPU: {} ({})",
+        gpu_label,
+        hw.gpu_cores
+            .map_or_else(|| "cores N/A".to_string(), |c| format!("{c} cores"))
+    );
+    let _ = writeln!(
+        out,
+        "GPU Utilization / Clock: {} @ {}",
+        snap.system.gpu_utilization_percent.format_with_unit(1, "%"),
+        sp.gpu_clock_mhz.format_with_unit(0, "MHz"),
+    );
+    let _ = writeln!(
+        out,
+        "GPU Memory (In-Use / Allocated): {} / {}",
+        format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
+        format_metric_bytes(&snap.system.gpu_alloc_memory_bytes),
+    );
+    let _ = writeln!(
+        out,
+        "ANE Residency / Power: {} / {}",
+        sp.ane_active_residency_percent.format_with_unit(1, "%"),
+        sp.ane_watts.format_with_unit(2, "W"),
+    );
+    let _ = writeln!(out);
+}
+
+fn append_sysinfo_storage_section(
+    out: &mut String,
+    storage_inspector: &[StorageInspectorEntry],
+    volumes: &[VolumeSpaceSummary],
+) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "=== STORAGE & SMART ===");
+    if storage_inspector.is_empty() && volumes.is_empty() {
+        let _ = writeln!(out, "No storage volumes reported.");
+    } else {
+        for dev in storage_inspector {
+            let _ = writeln!(
+                out,
+                "Device {} [{}] ({}) | SMART: {} | Mount: {} | {} free / {}",
+                dev.model_name,
+                dev.bsd_name,
+                dev.protocol,
+                dev.smart_status,
+                dev.mount_point.as_deref().unwrap_or("-"),
+                format_bytes(dev.available_bytes),
+                format_bytes(dev.total_bytes),
+            );
+        }
+        for v in volumes {
+            let _ = writeln!(
+                out,
+                "Volume {} ({}) | {} free / {}",
+                v.mount_point,
+                v.filesystem,
+                format_metric_bytes(&v.available_bytes),
+                format_metric_bytes(&v.total_bytes),
+            );
+        }
+    }
+    let _ = writeln!(out);
+}
+
+fn append_sysinfo_network_section(out: &mut String, snap: &SystemSnapshot) {
+    use std::fmt::Write;
+    let _ = writeln!(out, "=== NETWORK ===");
+    if snap.networks.is_empty() {
+        let _ = writeln!(out, "No active network interfaces reported.");
+    } else {
+        for net in &snap.networks {
+            let _ = writeln!(
+                out,
+                "{}: Rx {}/s | Tx {}/s | Total Rx {} / Tx {}",
+                net.interface,
+                format_metric_bytes(&net.rx_bytes_per_sec),
+                format_metric_bytes(&net.tx_bytes_per_sec),
+                format_metric_bytes(&net.rx_bytes_total),
+                format_metric_bytes(&net.tx_bytes_total),
+            );
+        }
+    }
+    let _ = writeln!(out);
+}
+
+fn append_sysinfo_provenance_section(out: &mut String, snap: &SystemSnapshot) {
+    use std::fmt::Write;
+    let sp = &snap.hardware_telemetry.soc_power;
+    let _ = writeln!(out, "=== SENSOR PROVENANCE ===");
+    let _ = writeln!(
+        out,
+        "CPU: {} ({})",
+        provenance_badge_label(snap, snap.system.cpu_percent.provenance.source, "Mach + IOReport"),
+        snap.source_name(snap.system.cpu_percent.provenance.source)
+    );
+    let _ = writeln!(
+        out,
+        "Memory: {} ({})",
+        provenance_badge_label(
+            snap,
+            snap.system.mem_used_percent.provenance.source,
+            "Mach vm_statistics64"
+        ),
+        snap.source_name(snap.system.mem_used_percent.provenance.source)
+    );
+    let _ = writeln!(
+        out,
+        "GPU: {} ({})",
+        provenance_badge_label(
+            snap,
+            snap.system.gpu_utilization_percent.provenance.source,
+            "IOReport GPU"
+        ),
+        snap.source_name(snap.system.gpu_utilization_percent.provenance.source)
+    );
+    let _ = writeln!(
+        out,
+        "Power / ANE: {} ({})",
+        provenance_badge_label(snap, sp.package_watts.provenance.source, "IOReport Energy"),
+        snap.source_name(sp.package_watts.provenance.source)
+    );
+    let _ = writeln!(
+        out,
+        "Thermals: {} ({})",
+        provenance_badge_label(
+            snap,
+            snap.hardware_telemetry.thermals.max_die_celsius.provenance.source,
+            "AppleSMC"
+        ),
+        snap.source_name(snap.hardware_telemetry.thermals.max_die_celsius.provenance.source)
+    );
+    if let Some(d) = snap.disks.first() {
+        let _ = writeln!(
+            out,
+            "Disks: {} ({})",
+            provenance_badge_label(snap, d.read_bytes_per_sec.provenance.source, "IOKit BlockStorage"),
+            snap.source_name(d.read_bytes_per_sec.provenance.source)
+        );
+    }
+    if let Some(n) = snap.networks.first() {
+        let _ = writeln!(
+            out,
+            "Network: {} ({})",
+            provenance_badge_label(snap, n.rx_bytes_per_sec.provenance.source, "sysctl / if_data"),
+            snap.source_name(n.rx_bytes_per_sec.provenance.source)
+        );
+    }
+}
+
+/// Formats a structured plain-text system hardware, telemetry, and provenance report.
+pub fn format_system_info_report(
+    snap: &SystemSnapshot,
+    hw: &SystemHardwareSummary,
+    storage_inspector: &[StorageInspectorEntry],
+    volumes: &[VolumeSpaceSummary],
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "Nexus System Information Report");
+    let _ = writeln!(out, "Snapshot Generation: {}", snap.generation);
+    let _ = writeln!(out);
+
+    append_sysinfo_hardware_section(&mut out, snap, hw);
+    append_sysinfo_memory_section(&mut out, snap, hw);
+    append_sysinfo_graphics_section(&mut out, snap, hw);
+    append_sysinfo_storage_section(&mut out, storage_inspector, volumes);
+    append_sysinfo_network_section(&mut out, snap);
+    append_sysinfo_provenance_section(&mut out, snap);
+    out
+}
+
+/// Formats a single System Info category into a plain-text report.
+pub fn format_system_info_category_report(
+    category: SysInfoCategory,
+    snap: &SystemSnapshot,
+    hw: &SystemHardwareSummary,
+    storage_inspector: &[StorageInspectorEntry],
+    cache: &PlatformDataCache,
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "Nexus System Information — {}", category.label());
+    let _ = writeln!(out, "Snapshot Generation: {}", snap.generation);
+    let _ = writeln!(out);
+
+    match category {
+        SysInfoCategory::HardwareOverview => append_sysinfo_hardware_section(&mut out, snap, hw),
+        SysInfoCategory::Memory => append_sysinfo_memory_section(&mut out, snap, hw),
+        SysInfoCategory::GraphicsDisplays => append_sysinfo_graphics_section(&mut out, snap, hw),
+        SysInfoCategory::Storage => {
+            append_sysinfo_storage_section(&mut out, storage_inspector, &cache.volumes);
+        }
+        SysInfoCategory::PowerThermals => {
+            let sp = &snap.hardware_telemetry.soc_power;
+            let th = &snap.hardware_telemetry.thermals;
+            let _ = writeln!(out, "=== POWER & THERMALS ===");
+            let _ = writeln!(
+                out,
+                "Package Power: {} | System Input: {}",
+                sp.package_watts.format_with_unit(2, "W"),
+                sp.system_power_in_watts.format_with_unit(2, "W")
+            );
+            let _ = writeln!(
+                out,
+                "Rails (CPU / GPU / ANE / DRAM): {} / {} / {} / {}",
+                sp.cpu_watts.format_with_unit(2, "W"),
+                sp.gpu_watts.format_with_unit(2, "W"),
+                sp.ane_watts.format_with_unit(2, "W"),
+                sp.dram_watts.format_with_unit(2, "W"),
+            );
+            let _ = writeln!(
+                out,
+                "Max Die Temp: {} | Warning Level: {}",
+                th.max_die_celsius.format_with_unit(1, "C"),
+                th.warning_level.format_with_unit(0, "")
+            );
+            for s in &th.sensors {
+                let _ = writeln!(out, "Sensor {}: {}", s.name, s.celsius.format_with_unit(1, "C"));
+            }
+        }
+        SysInfoCategory::Wifi => {
+            let _ = writeln!(out, "=== WI-FI ===");
+            if let Some(ref rep) = cache.wifi_report {
+                let _ = writeln!(
+                    out,
+                    "Interface: {} | Connected SSID: {}",
+                    rep.interface,
+                    rep.connected_ssid.as_deref().unwrap_or("None / Redacted")
+                );
+                for n in &rep.networks {
+                    let _ = writeln!(
+                        out,
+                        "SSID {} | {} Ch {} | RSSI {} | Noise {} | {}",
+                        n.ssid,
+                        n.band.as_str(),
+                        n.channel,
+                        n.rssi_dbm.format_with_unit(0, "dBm"),
+                        n.noise_dbm.format_with_unit(0, "dBm"),
+                        n.security
+                    );
+                }
+            } else {
+                let _ = writeln!(out, "No Wi-Fi scan report cached yet.");
+            }
+        }
+        SysInfoCategory::EthernetInterfaces => {
+            let _ = writeln!(
+                out,
+                "Primary IP: {} | Subnet: {}",
+                cache.primary_ip.as_deref().unwrap_or("Unavailable"),
+                cache.subnet_input
+            );
+            append_sysinfo_network_section(&mut out, snap);
+        }
+        SysInfoCategory::OsHealthDiagnosis => {
+            let health = HealthScoring::evaluate_snapshot(snap);
+            let _ = writeln!(out, "=== OS & HEALTH DIAGNOSIS ===");
+            let _ = writeln!(
+                out,
+                "Host: {} | OS: {} {} ({})",
+                hw.hostname, hw.os_name, hw.os_version, hw.architecture
+            );
+            let _ = writeln!(
+                out,
+                "System Health: {:.0}/100 ({})",
+                health.overall_score,
+                health.overall_level.as_str()
+            );
+            let _ = writeln!(
+                out,
+                "Diagnosis: {} — {}",
+                health.bottleneck.headline, health.bottleneck.explanation
+            );
+            for sub in [
+                &health.cpu,
+                &health.memory,
+                &health.disk,
+                &health.gpu,
+                &health.thermal,
+            ] {
+                let _ = writeln!(
+                    out,
+                    "Subsystem {}: {} — {}",
+                    sub.name,
+                    sub.score
+                        .map_or_else(|| "N/A".to_string(), |v| format!("{v:.0}/100")),
+                    sub.summary
+                );
+            }
+        }
+        SysInfoCategory::StartupServices => {
+            let _ = writeln!(out, "=== STARTUP & SERVICES ===");
+            let _ = writeln!(
+                out,
+                "Startup Items: {} ({} enabled) | Services: {} ({} running)",
+                cache.startup_items.len(),
+                cache.startup_items.iter().filter(|i| i.is_enabled).count(),
+                cache.services.len(),
+                cache
+                    .services
+                    .iter()
+                    .filter(|s| s.state == ServiceState::Running)
+                    .count()
+            );
+            for i in cache.startup_items.iter().take(40) {
+                let _ = writeln!(
+                    out,
+                    "[Startup] {} ({}) -> {}",
+                    i.name,
+                    if i.is_enabled { "Enabled" } else { "Disabled" },
+                    i.command
+                );
+            }
+            for s in cache.services.iter().take(40) {
+                let _ = writeln!(
+                    out,
+                    "[Service] {} ({}) PID={}",
+                    s.name,
+                    s.state.as_str(),
+                    s.pid.map_or_else(|| "-".to_string(), |p| p.to_string())
+                );
+            }
+        }
+        SysInfoCategory::Applications => {
+            let _ = writeln!(out, "=== APPLICATIONS ===");
+            let _ = writeln!(out, "Installed Applications: {}", cache.installed_apps.len());
+            for a in cache.installed_apps.iter().take(80) {
+                let _ = writeln!(
+                    out,
+                    "{} (v{}) | {} | {}",
+                    a.name,
+                    a.version,
+                    a.size_bytes.map_or_else(|| "Unknown".to_string(), format_bytes),
+                    a.bundle_id
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Formats a full Nexus diagnostics bundle combining System Info, Health Diagnosis, and Provider Provenance.
+pub fn format_nexus_diagnostics_report(
+    snap: &SystemSnapshot,
+    hw: &SystemHardwareSummary,
+    storage_inspector: &[StorageInspectorEntry],
+    cache: &PlatformDataCache,
+) -> String {
+    use std::fmt::Write;
+    let mut out = format_system_info_report(snap, hw, storage_inspector, &cache.volumes);
+    let health = HealthScoring::evaluate_snapshot(snap);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "=== HEALTH & BOTTLENECK DIAGNOSTICS ===");
+    let _ = writeln!(
+        out,
+        "Score: {:.0}/100 ({}) | Trend: {}",
+        health.overall_score,
+        health.overall_level.as_str(),
+        cache.health_tracker.trend().as_str()
+    );
+    let _ = writeln!(
+        out,
+        "Bottleneck: {} — {}",
+        health.bottleneck.headline, health.bottleneck.explanation
+    );
+    let _ = writeln!(
+        out,
+        "Coherence Contract: {} (clamped={}, unavailable={}, dedup={})",
+        snap.first_coherence_fault().unwrap_or("Passed"),
+        snap.coherence_repairs.percentages_clamped,
+        snap.coherence_repairs.marked_unavailable,
+        snap.coherence_repairs.duplicate_rows_dropped
+    );
+    let _ = writeln!(out, "=== PROVIDER HEALTH ===");
+    for ph in &snap.provider_health {
+        let _ = writeln!(
+            out,
+            "{}: {:?} (failures={}, err={})",
+            ph.id,
+            ph.state,
+            ph.consecutive_failures,
+            ph.last_error.as_deref().unwrap_or("none")
+        );
+    }
+    out
+}
+
+/// Builds `(content, suggested_filename)` for the requested `SysInfoExportMode`.
+pub fn format_system_info_export(
+    mode: SysInfoExportMode,
+    category: SysInfoCategory,
+    snap: &SystemSnapshot,
+    hw: &SystemHardwareSummary,
+    storage_inspector: &[StorageInspectorEntry],
+    cache: &PlatformDataCache,
+) -> (String, String) {
+    match mode {
+        SysInfoExportMode::SelectedCategory => (
+            format_system_info_category_report(category, snap, hw, storage_inspector, cache),
+            format!("nexus-sysinfo-{}.txt", category.slug()),
+        ),
+        SysInfoExportMode::AllCategories => (
+            format_system_info_report(snap, hw, storage_inspector, &cache.volumes),
+            "nexus-system-info.txt".to_string(),
+        ),
+        SysInfoExportMode::NexusDiagnostics => (
+            format_nexus_diagnostics_report(snap, hw, storage_inspector, cache),
+            "nexus-diagnostics.txt".to_string(),
+        ),
+    }
+}
+
+/// Renders the System Information & Health view as a master-detail layout with a ~210px left
+/// category rail (`Hardware`, `Network`, `Software`) and a clean right detail canvas.
+/// Returns `Some((content, filename))` when the user triggers a `.txt` export.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_system_info_and_health_view(
     ui: &mut egui::Ui,
     snap: &SystemSnapshot,
     cache: &mut PlatformDataCache,
     storage_inspector: &[StorageInspectorEntry],
-    theme: &ThemeEngine,
+    active_category: &mut SysInfoCategory,
+    wifi_slot: &Arc<Mutex<Option<WirelessScanReport>>>,
     accent: Color32,
-) {
+) -> Option<(String, String)> {
+    cache.poll_async_workers();
     if cache.volumes.is_empty() {
         cache.volumes = collect_mounted_volumes();
     }
     cache.refresh_health_trends();
     let hw = *cache.hardware.get_or_insert_with(collect_system_hardware);
-    let health = HealthScoring::evaluate_snapshot(snap);
-    let trend = cache.health_tracker.trend();
+    let plat = HostPlatform::current();
+    let mut export_request: Option<(String, String)> = None;
 
-    hig_view_header(
-        ui,
-        "System Information & Health",
-        "Hardware profile, live subsystem health diagnostics, unified memory composition, and telemetry trends.",
-        accent,
-    );
-
-    let startup_disk_summary = if let Some(dev) = storage_inspector
-        .iter()
-        .find(|s| s.mount_point.as_deref() == Some("/") || s.is_internal)
-        .or_else(|| storage_inspector.first())
+    if let Some((_, _, at)) = &cache.sysinfo_export_status
+        && at.elapsed() > Duration::from_secs(6)
     {
-        format!(
-            "{} ({} free)",
-            format_bytes(dev.total_bytes),
-            format_bytes(dev.available_bytes)
-        )
-    } else if let Some(vol) = cache
-        .volumes
-        .iter()
-        .find(|v| v.mount_point == "/")
-        .or_else(|| cache.volumes.first())
-    {
-        format!(
-            "{} ({} free)",
-            format_metric_bytes(&vol.total_bytes),
-            format_metric_bytes(&vol.available_bytes)
-        )
-    } else {
-        "Measuring...".to_string()
-    };
+        cache.sysinfo_export_status = None;
+    }
 
-    let uptime_str = match snap.system.uptime_seconds.reading {
-        MetricReading::Measured { value, .. } => format_uptime_hms(value),
-        _ => snap.system.uptime_seconds.format_with_unit(0, "s"),
-    };
-
-    egui::ScrollArea::vertical()
-        .id_salt("system_info_health_scroll")
-        .show(ui, |ui| {
-                    // Hero "About This System" Hardware & Health Card
-            hig_card(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.columns(2, |cols| {
-                    cols[0].vertical(|ui| {
-                        let about_title = if cfg!(target_os = "macos") {
-                            "About This Mac"
-                        } else if cfg!(target_os = "linux") {
-                            "About This Linux Host"
-                        } else {
-                            "About This Windows System"
-                        };
-                        let os_row_label = if cfg!(target_os = "macos") {
-                            "macOS / Arch"
-                        } else if cfg!(target_os = "linux") {
-                            "Linux / Arch"
-                        } else {
-                            "Windows / Arch"
-                        };
-                        hig_card_header(
-                            ui,
-                            about_title,
-                            &format!("{} · {} {}", hw.hostname, hw.os_name, hw.os_version),
-                            accent,
-                        );
-                        egui::Grid::new("about_this_mac_grid")
-                            .num_columns(2)
-                            .spacing([16.0, 5.0])
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Processor").color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(
-                                    RichText::new(if HostPlatform::current().is_macos() {
-                                        format!(
-                                            "{} ({} cores: {}P + {}E)",
-                                            hw.chip_model, hw.physical_cores, hw.p_cores, hw.e_cores
-                                        )
-                                    } else {
-                                        format!(
-                                            "{} ({} physical / {} logical threads)",
-                                            hw.chip_model, hw.physical_cores, hw.logical_cores
-                                        )
-                                    })
-                                    .strong(),
-                                );
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Memory").color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {}",
-                                        format_bytes(hw.total_ram_bytes),
-                                        if cfg!(target_os = "macos") { "Unified" } else { "Physical RAM" }
-                                    ))
-                                    .strong(),
-                                );
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Graphics").color(ui.visuals().weak_text_color()),
-                                );
-                                let gpu_label = if !snap.system.gpu_model.is_empty()
-                                    && snap.system.gpu_model != "Windows Display Adapter"
-                                {
-                                    snap.system.gpu_model.as_str()
-                                } else {
-                                    hw.gpu_model.as_str()
-                                };
-                                ui.label(if let Some(cores) = hw.gpu_cores {
-                                    format!("{gpu_label} ({cores} cores)")
-                                } else {
-                                    gpu_label.to_string()
-                                });
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new(HostPlatform::current().system_drive_title())
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(&startup_disk_summary);
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new(os_row_label)
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(format!(
-                                    "{} {} ({})",
-                                    hw.os_name, hw.os_version, hw.architecture
-                                ));
-                                ui.end_row();
-
-                                ui.label(
-                                    RichText::new("Uptime").color(ui.visuals().weak_text_color()),
-                                );
-                                ui.label(&uptime_str);
-                                ui.end_row();
-                            });
-                    });
-
-                    cols[1].horizontal(|ui| {
-                        draw_health_ring_gauge(ui, health.overall_score, health.overall_level, trend);
-                        ui.add_space(SPACE_MD);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "System Health: {:.0}/100 ({})",
-                                    health.overall_score,
-                                    health.overall_level.as_str()
-                                ))
-                                .font(FontId::proportional(TEXT_SECTION))
-                                .strong()
-                                .color(health_level_color(health.overall_level)),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "Trend: {} · {} session samples",
-                                    trend.as_str(),
-                                    cache.health_tracker.points().len()
-                                ))
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(ui.visuals().weak_text_color()),
-                            );
-                            ui.add_space(SPACE_SM);
-                            let (sev_label, sev_col) = match health.bottleneck.severity {
-                                BottleneckSeverity::None => ("Healthy", hig_green(ui)),
-                                BottleneckSeverity::Mild => ("Mild Load", hig_blue(ui)),
-                                BottleneckSeverity::Moderate => ("Moderate Bottleneck", hig_amber(ui)),
-                                BottleneckSeverity::Severe => ("Severe Bottleneck", hig_red(ui)),
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Diagnosis:").strong());
-                                hig_status_pill(ui, sev_label, sev_col);
-                            });
-                            ui.label(RichText::new(health.bottleneck.headline.as_str()).strong());
-                            ui.label(
-                                RichText::new(health.bottleneck.explanation.as_str())
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                            if !health.bottleneck.upgrade_advice.is_empty() {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Tip: {}",
-                                        health.bottleneck.upgrade_advice
-                                    ))
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(accent),
-                                );
-                            }
-                        });
-                    });
-                });
-            });
-
-            ui.add_space(SPACE_MD);
-            // 5 Subsystem Health Cards
-            ui.columns(5, |cols| {
-                let subs = [
-                    &health.cpu,
-                    &health.memory,
-                    &health.disk,
-                    &health.gpu,
-                    &health.thermal,
-                ];
-                for (i, sub) in subs.iter().enumerate() {
-                    hig_card(&mut cols[i], |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let badge = sub
-                            .score
-                            .map_or_else(|| "N/A".to_string(), |v| format!("{v:.0}/100"));
-                        let lvl = (sub.score.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
-                        draw_single_vfd_bar(
-                            ui,
-                            sub.name.as_str(),
-                            &badge,
-                            lvl,
-                            sub.score.is_some(),
-                            accent,
-                            theme,
-                        );
-                        ui.add_space(SPACE_XS);
-                        ui.label(
-                            RichText::new(sub.summary.as_str())
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    });
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            hig_view_header(
+                ui,
+                "System Information",
+                "Hardware profile, network interfaces, OS health diagnostics, and installed software inventory.",
+                accent,
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            ui.menu_button("Export...", |ui| {
+                for mode in [
+                    SysInfoExportMode::SelectedCategory,
+                    SysInfoExportMode::AllCategories,
+                    SysInfoExportMode::NexusDiagnostics,
+                ] {
+                    if ui.button(mode.label()).clicked() {
+                        export_request = Some(format_system_info_export(
+                            mode,
+                            *active_category,
+                            snap,
+                            hw,
+                            storage_inspector,
+                            cache,
+                        ));
+                        ui.close();
+                    }
                 }
             });
+            if ui.button("Copy Report").clicked() {
+                let report = format_system_info_report(snap, hw, storage_inspector, &cache.volumes);
+                ui.ctx().copy_text(report);
+                cache.sysinfo_export_status = Some((
+                    "Copied report to clipboard.".to_string(),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            if let Some((msg, is_err, _)) = &cache.sysinfo_export_status {
+                let col = if *is_err { hig_red(ui) } else { hig_green(ui) };
+                hig_status_pill(ui, msg, col);
+            }
+        });
+    });
 
-            ui.add_space(SPACE_MD);
-            ui.columns(2, |cols| {
-                hig_card(&mut cols[0], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    hig_card_header(
-                        ui,
-                        "Top Resource Consumers",
-                        "Active processes ranked by combined CPU and memory impact.",
-                        accent,
-                    );
-                    if health.top_consumers.is_empty() {
-                        ui.label("No active process consumers in snapshot.");
-                    } else {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("health_top_consumers_scroll")
-                            .show(ui, |ui| {
-                                egui::Grid::new("health_top_consumers")
-                                    .num_columns(5)
-                                    .striped(true)
-                                    .spacing([10.0, 5.0])
-                                    .show(ui, |ui| {
-                                        ui.label(RichText::new("Process").strong());
-                                        ui.label(RichText::new("PID").strong());
-                                        ui.label(RichText::new("CPU %").strong());
-                                        ui.label(RichText::new("Memory").strong());
-                                        ui.label(RichText::new("Impact").strong());
-                                        ui.end_row();
-                                        for c in health.top_consumers.iter().take(6) {
-                                            let name: String = c.name.chars().take(20).collect();
-                                            ui.label(name);
-                                            ui.label(c.key.pid.to_string());
-                                            ui.label(
-                                                c.cpu_percent
-                                                    .map_or_else(|| "n/a".into(), |v| format!("{v:.1}%")),
-                                            );
-                                            ui.label(
-                                                c.memory_bytes
-                                                    .map_or_else(|| "n/a".into(), |b| format_bytes(b as u64)),
-                                            );
+    let host_prov = match plat {
+        HostPlatform::MacOs => "sysctl + IOKit",
+        HostPlatform::Windows => "Win32 / WMI",
+        HostPlatform::Linux => "procfs / sysfs",
+    };
+    let cpu_prov =
+        provenance_badge_label(snap, snap.system.cpu_percent.provenance.source, "Mach + IOReport");
+    let mem_prov = provenance_badge_label(
+        snap,
+        snap.system.mem_used_percent.provenance.source,
+        "Mach vm_statistics64",
+    );
+    let gpu_prov = provenance_badge_label(
+        snap,
+        snap.system.gpu_utilization_percent.provenance.source,
+        "IOReport GPU",
+    );
+    let disk_prov = snap.disks.first().map_or("IOKit BlockStorage", |d| {
+        provenance_badge_label(snap, d.read_bytes_per_sec.provenance.source, "IOKit BlockStorage")
+    });
+    let net_prov = snap.networks.first().map_or("sysctl / if_data", |n| {
+        provenance_badge_label(snap, n.rx_bytes_per_sec.provenance.source, "sysctl / if_data")
+    });
+    let power_prov = provenance_badge_label(
+        snap,
+        snap.hardware_telemetry.soc_power.package_watts.provenance.source,
+        "IOReport Energy",
+    );
+
+    let content_h = (ui.available_height() - 4.0).max(240.0);
+    let avail_w = ui.available_width().max(440.0);
+    let rail_w = 210.0_f32.min((avail_w * 0.34).max(175.0));
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail_w, content_h),
+        egui::Layout::left_to_right(egui::Align::TOP),
+        |ui| {
+            // Left ~210px Category Rail (matching Performance master-detail style)
+            ui.allocate_ui_with_layout(
+                Vec2::new(rail_w, content_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sysinfo_category_rail_scroll")
+                        .max_height(content_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(rail_w);
+                            for group in SysInfoGroup::ALL {
+                                ui.add_space(SPACE_XS);
+                                ui.label(
+                                    RichText::new(group.label().to_ascii_uppercase())
+                                        .font(FontId::proportional(11.0))
+                                        .strong()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.add_space(3.0);
+                                for &cat in group.categories() {
+                                    let selected = *active_category == cat;
+                                    let fill = if selected {
+                                        Color32::from_rgba_unmultiplied(
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            if ui.visuals().dark_mode { 38 } else { 26 },
+                                        )
+                                    } else {
+                                        ui.visuals().extreme_bg_color
+                                    };
+                                    let stroke = if selected {
+                                        Stroke::new(
+                                            1.25,
+                                            Color32::from_rgba_unmultiplied(
+                                                accent.r(),
+                                                accent.g(),
+                                                accent.b(),
+                                                160,
+                                            ),
+                                        )
+                                    } else {
+                                        ui.visuals().widgets.noninteractive.bg_stroke
+                                    };
+                                    let resp = egui::Frame::new()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width((rail_w - 22.0).max(140.0));
                                             ui.horizontal(|ui| {
-                                                let frac = (c.impact_score / 100.0).clamp(0.0, 1.0) as f32;
-                                                draw_hig_progress_bar(ui, 44.0, 7.0, frac, accent);
-                                                ui.label(format!("{:.0}", c.impact_score));
+                                                let (dot_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(6.0, 14.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                if selected {
+                                                    ui.painter().rect_filled(
+                                                        dot_rect,
+                                                        CornerRadius::same(3),
+                                                        accent,
+                                                    );
+                                                } else {
+                                                    ui.painter().circle_filled(
+                                                        dot_rect.center(),
+                                                        3.0,
+                                                        ui.visuals().weak_text_color(),
+                                                    );
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(cat.label())
+                                                            .font(FontId::proportional(TEXT_BODY))
+                                                            .strong()
+                                                            .color(if selected {
+                                                                ui.visuals().strong_text_color()
+                                                            } else {
+                                                                ui.visuals().text_color()
+                                                            }),
+                                                    )
+                                                    .truncate(),
+                                                );
                                             });
-                                            ui.end_row();
-                                        }
-                                    });
-                            });
-                    }
-                });
-
-                hig_card(&mut cols[1], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            hig_card_header(
-                                ui,
-                                "Health Trends",
-                                "Composite health, CPU, and memory trajectory over time.",
-                                accent,
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            for (idx, lbl) in [(2usize, "30d"), (1, "7d"), (0, "24h")] {
-                                if ui
-                                    .selectable_label(cache.health_trend_window == idx, lbl)
-                                    .clicked()
-                                {
-                                    cache.health_trend_window = idx;
-                                    cache.refresh_health_trends();
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if resp.clicked() {
+                                        *active_category = cat;
+                                    }
+                                    ui.add_space(SPACE_XS);
                                 }
                             }
                         });
-                    });
-                    draw_health_trend_sparkline(
-                        ui,
-                        &cache.health_trend_points,
-                        &cache.health_tracker,
-                        accent,
-                    );
-                });
-            });
+                },
+            );
 
-            ui.add_space(SPACE_MD);
-            ui.columns(2, |cols| {
-                hig_card(&mut cols[0], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let sp = &snap.hardware_telemetry.soc_power;
-                    hig_card_header(
-                        ui,
-                        "Processor & Cache",
-                        &format!(
-                            "{} · {} physical ({}P + {}E) / {} logical",
-                            hw.chip_model, hw.physical_cores, hw.p_cores, hw.e_cores, hw.logical_cores
-                        ),
-                        accent,
-                    );
-                    let l3_text =
-                        if hw.l3_cache_kb == 0 && hw.architecture.eq_ignore_ascii_case("arm64") {
-                            "System Level Cache (Unified)".to_string()
-                        } else {
-                            format!("{} KiB", hw.l3_cache_kb)
-                        };
-                    ui.label(format!(
-                        "L2 Cache: {} KiB · L3 / SLC: {} · Firmware: {}",
-                        hw.l2_cache_kb, l3_text, hw.firmware_version
-                    ));
-                    ui.label(format!(
-                        "Load Average (1m / 5m / 15m): {} / {} / {}",
-                        snap.system.load_avg_1m.format_with_unit(2, ""),
-                        snap.system.load_avg_5m.format_with_unit(2, ""),
-                        snap.system.load_avg_15m.format_with_unit(2, ""),
-                    ));
-                    ui.add_space(SPACE_SM);
-                    draw_single_vfd_bar(
-                        ui,
-                        &format!(
-                            "{} ({})",
-                            if HostPlatform::current().is_macos() {
-                                "P-Cluster"
-                            } else {
-                                "CPU Package"
-                            },
-                            sp.p_cluster_mhz.format_with_unit(0, "MHz")
-                        ),
-                        &sp.p_cluster_active_residency_percent.format_with_unit(1, "%"),
-                        measured_val_f64(&sp.p_cluster_active_residency_percent) / 100.0,
-                        true,
-                        accent,
-                        theme,
-                    );
-                    if HostPlatform::current().is_macos() || hw.e_cores > 0 {
-                        ui.add_space(SPACE_XS);
-                        draw_single_vfd_bar(
-                            ui,
-                            &format!("E-Cluster ({})", sp.e_cluster_mhz.format_with_unit(0, "MHz")),
-                            &sp.e_cluster_active_residency_percent.format_with_unit(1, "%"),
-                            measured_val_f64(&sp.e_cluster_active_residency_percent) / 100.0,
-                            true,
-                            accent,
-                            theme,
-                        );
-                    }
-                });
+            ui.add_space(SPACE_SM);
 
-                hig_card(&mut cols[1], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let total_b = measured_val_f64(&snap.system.mem_total_bytes)
-                        .max(hw.total_ram_bytes as f64)
-                        .max(1.0);
-                    let active_b = measured_val_f64(&snap.system.mem_active_bytes);
-                    let wired_b = measured_val_f64(&snap.system.mem_wired_bytes);
-                    let comp_b = measured_val_f64(&snap.system.mem_compressed_bytes);
-                    let cached_b = measured_val_f64(&snap.system.mem_cached_files_bytes);
-                    let free_b = measured_val_f64(&snap.system.mem_free_bytes);
-                    let subtitle = if HostPlatform::current().is_macos() {
-                        "Unified LPDDR memory pool shared across CPU, GPU, and Neural Engine."
-                    } else {
-                        "Physical RAM composition across active, wired, compressed, and cached pages."
-                    };
-                    hig_card_header(
-                        ui,
-                        if HostPlatform::current().is_macos() {
-                            "Unified Memory Composition"
-                        } else {
-                            "Physical Memory Composition"
-                        },
-                        subtitle,
-                        accent,
-                    );
-                    ui.label(format!(
-                        "Total: {} ({} used) · Memory Pressure: {}",
-                        format_bytes(total_b as u64),
-                        snap.system.mem_used_percent.format_with_unit(1, "%"),
-                        snap.system.system_pressure_percent.format_with_unit(1, "%"),
-                    ));
-                    ui.add_space(SPACE_XS);
-                    let segs = [
-                        ("Active", active_b, Color32::from_rgb(10, 132, 255)),
-                        ("Wired", wired_b, Color32::from_rgb(255, 159, 10)),
-                        ("Compressed", comp_b, Color32::from_rgb(191, 90, 242)),
-                        ("Cached", cached_b, Color32::from_rgb(48, 209, 88)),
-                        ("Free", free_b, Color32::from_rgb(72, 82, 96)),
-                    ];
-                    let sum_b: f64 = segs.iter().map(|s| s.1).sum::<f64>().max(total_b);
-                    let (bar_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width().max(120.0), 16.0),
-                        egui::Sense::hover(),
-                    );
-                    let painter = ui.painter_at(bar_rect);
-                    let bar_bg = if ui.visuals().dark_mode {
-                        Color32::from_rgb(14, 18, 26)
-                    } else {
-                        Color32::from_rgb(230, 234, 240)
-                    };
-                    painter.rect_filled(bar_rect, CornerRadius::same(4), bar_bg);
-                    let mut x = bar_rect.min.x;
-                    for (_name, bytes, col) in segs {
-                        let w = ((bytes / sum_b) as f32) * bar_rect.width();
-                        if w > 0.5 {
-                            painter.rect_filled(
-                                Rect::from_min_size(
-                                    Pos2::new(x, bar_rect.min.y),
-                                    Vec2::new(w, bar_rect.height()),
-                                ),
-                                CornerRadius::ZERO,
-                                col,
-                            );
-                            x += w;
-                        }
-                    }
-                    ui.add_space(SPACE_XS);
-                    ui.horizontal_wrapped(|ui| {
-                        for (name, bytes, col) in segs {
-                            ui.colored_label(
-                                col,
-                                format!("* {name}: {}", format_bytes(bytes as u64)),
-                            );
-                        }
-                    });
-                    ui.label(format!(
-                        "Swap Used: {} / {} ({})",
-                        format_metric_bytes(&snap.system.swap_used_bytes),
-                        format_metric_bytes(&snap.system.swap_total_bytes),
-                        snap.system.swap_used_percent.format_with_unit(1, "%"),
-                    ));
-                });
-            });
-
-            ui.add_space(SPACE_MD);
-            ui.columns(2, |cols| {
-                hig_card(&mut cols[0], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let sp = &snap.hardware_telemetry.soc_power;
-                    let gpu_label = if !snap.system.gpu_model.is_empty()
-                        && snap.system.gpu_model != "Windows Display Adapter"
-                    {
-                        snap.system.gpu_model.as_str()
-                    } else {
-                        hw.gpu_model.as_str()
-                    };
-                    hig_card_header(
-                        ui,
-                        if HostPlatform::current().is_macos() {
-                            "Graphics & Neural Engine"
-                        } else {
-                            "Graphics & Compute Accelerators"
-                        },
-                        &if let Some(cores) = hw.gpu_cores {
-                            format!("{gpu_label} ({cores} GPU cores)")
-                        } else {
-                            gpu_label.to_string()
-                        },
-                        accent,
-                    );
-                    draw_single_vfd_bar(
-                        ui,
-                        &format!(
-                            "GPU Utilization ({})",
-                            sp.gpu_clock_mhz.format_with_unit(0, "MHz")
-                        ),
-                        &snap.system.gpu_utilization_percent.format_with_unit(1, "%"),
-                        measured_val_f64(&snap.system.gpu_utilization_percent) / 100.0,
-                        true,
-                        accent,
-                        theme,
-                    );
-                    ui.add_space(SPACE_XS);
-                    ui.label(format!(
-                        "GPU Memory In-Use: {} · Total / Allocated: {}",
-                        format_metric_bytes(&snap.system.gpu_in_use_memory_bytes),
-                        format_metric_bytes(&snap.system.gpu_alloc_memory_bytes),
-                    ));
-                    if HostPlatform::current().is_macos() {
-                        ui.label(format!(
-                            "ANE Active Residency: {} · ANE Power: {}",
-                            sp.ane_active_residency_percent.format_with_unit(1, "%"),
-                            sp.ane_watts.format_with_unit(2, "W"),
-                        ));
-                    } else {
-                        ui.label(format!(
-                            "GPU Board Power: {} · Thermal Max: {}",
-                            sp.gpu_watts.format_with_unit(1, "W"),
-                            snap.hardware_telemetry
-                                .thermals
-                                .max_die_celsius
-                                .format_with_unit(1, "C"),
-                        ));
-                    }
-                });
-
-                hig_card(&mut cols[1], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    hig_card_header(
-                        ui,
-                        "Storage Devices & SMART",
-                        "Internal NVMe and external volumes with SMART health status.",
-                        accent,
-                    );
-                    for dev in storage_inspector.iter().take(4) {
-                        let total = dev.total_bytes.max(1) as f64;
-                        let used = dev.total_bytes.saturating_sub(dev.available_bytes) as f64;
-                        draw_single_vfd_bar(
-                            ui,
-                            &format!(
-                                "{} [{}] ({}, SMART: {})",
-                                dev.model_name, dev.bsd_name, dev.protocol, dev.smart_status
-                            ),
-                            &format!(
-                                "{} free / {}",
-                                format_bytes(dev.available_bytes),
-                                format_bytes(dev.total_bytes)
-                            ),
-                            (used / total).clamp(0.0, 1.0),
-                            true,
-                            accent,
-                            theme,
-                        );
-                        ui.add_space(SPACE_XS);
-                    }
-                    for v in cache.volumes.iter().take(4) {
-                        ui.label(format!(
-                            "Mount {} ({}): {} free / {}",
-                            v.mount_point,
-                            v.filesystem,
-                            format_metric_bytes(&v.available_bytes),
-                            format_metric_bytes(&v.total_bytes),
-                        ));
-                    }
-                });
-            });
-
-            ui.add_space(SPACE_MD);
-            hig_card(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                hig_card_header(
-                    ui,
-                    "Network Interfaces",
-                    "Live throughput and cumulative byte counters across active network adapters.",
-                    accent,
-                );
-                if snap.networks.is_empty() {
-                    ui.label("No active network interface metrics available.");
-                } else {
-                    egui::Grid::new("sysinfo_net_grid")
-                        .num_columns(4)
-                        .striped(true)
-                        .spacing([14.0, 5.0])
+            // Right Detail Canvas
+            let detail_w = ui.available_width().max(260.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(detail_w, content_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("sysinfo_detail_canvas_scroll")
+                        .max_height(content_h)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Interface").strong());
-                            ui.label(RichText::new("Rx / sec").strong());
-                            ui.label(RichText::new("Tx / sec").strong());
-                            ui.label(RichText::new("Total Rx / Tx").strong());
-                            ui.end_row();
-                            for net in snap.networks.iter().take(8) {
-                                ui.label(net.interface.as_str());
-                                ui.label(format!("{}/s", format_metric_bytes(&net.rx_bytes_per_sec)));
-                                ui.label(format!("{}/s", format_metric_bytes(&net.tx_bytes_per_sec)));
-                                ui.label(format!(
-                                    "{} / {}",
-                                    format_metric_bytes(&net.rx_bytes_total),
-                                    format_metric_bytes(&net.tx_bytes_total)
-                                ));
-                                ui.end_row();
+                            ui.set_min_width((detail_w - 6.0).max(240.0));
+                            match *active_category {
+                                SysInfoCategory::HardwareOverview => {
+                                    let uptime_str = match snap.system.uptime_seconds.reading {
+                                        MetricReading::Measured { value, .. } => {
+                                            format_uptime_hms(value)
+                                        }
+                                        _ => snap.system.uptime_seconds.format_with_unit(0, "s"),
+                                    };
+                                    let tier_summary = if !hw.perf_levels.is_empty() {
+                                        format_perf_levels(&hw.perf_levels)
+                                    } else {
+                                        format!("{}P + {}E", hw.p_cores, hw.e_cores)
+                                    };
+                                    let l3_text = if hw.l3_cache_kb == 0
+                                        && hw.architecture.eq_ignore_ascii_case("arm64")
+                                    {
+                                        "System Level Cache (Unified)".to_string()
+                                    } else {
+                                        format!("{} KiB", hw.l3_cache_kb)
+                                    };
+                                    let startup_disk_summary = if let Some(dev) = storage_inspector
+                                        .iter()
+                                        .find(|s| s.mount_point.as_deref() == Some("/") || s.is_internal)
+                                        .or_else(|| storage_inspector.first())
+                                    {
+                                        format!(
+                                            "{} ({} free)",
+                                            format_bytes(dev.total_bytes),
+                                            format_bytes(dev.available_bytes)
+                                        )
+                                    } else if let Some(vol) = cache
+                                        .volumes
+                                        .iter()
+                                        .find(|v| v.mount_point == "/")
+                                        .or_else(|| cache.volumes.first())
+                                    {
+                                        format!(
+                                            "{} ({} free)",
+                                            format_metric_bytes(&vol.total_bytes),
+                                            format_metric_bytes(&vol.available_bytes)
+                                        )
+                                    } else {
+                                        "Measuring...".to_string()
+                                    };
+                                    let sp = &snap.hardware_telemetry.soc_power;
+
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Hardware Overview",
+                                            &format!("{} · {} {}", hw.hostname, hw.os_name, hw.os_version),
+                                            host_prov,
+                                            hig_gray(ui),
+                                        );
+                                        let proc_str = if plat.is_macos() {
+                                            format!("{} ({} cores: {})", hw.chip_model, hw.physical_cores, tier_summary)
+                                        } else {
+                                            format!("{} ({} physical / {} logical threads)", hw.chip_model, hw.physical_cores, hw.logical_cores)
+                                        };
+                                        draw_striped_kv_grid(
+                                            ui,
+                                            "sysinfo_hw_overview_grid",
+                                            &[
+                                                ("Model / Firmware", if hw.firmware_version.is_empty() { "Unavailable".into() } else { hw.firmware_version.to_string() }),
+                                                ("Processor", proc_str),
+                                                ("Memory", format!("{} {}", format_bytes(hw.total_ram_bytes), if plat.is_macos() { "Unified" } else { "Physical RAM" })),
+                                                ("Startup Disk", startup_disk_summary),
+                                                ("Architecture", hw.architecture.to_string()),
+                                                ("L2 / L3 Cache", format!("{} KiB / {}", hw.l2_cache_kb, l3_text)),
+                                                ("Uptime", uptime_str),
+                                            ],
+                                        );
+                                    });
+                                    ui.add_space(SPACE_SM);
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Processor Activity & Clusters",
+                                            "Live CPU load distribution and cluster operating clocks.",
+                                            cpu_prov,
+                                            hig_blue(ui),
+                                        );
+                                        draw_striped_kv_grid(
+                                            ui,
+                                            "sysinfo_hw_cpu_grid",
+                                            &[
+                                                ("Total / User / System", format!("{} / {} / {}", snap.system.cpu_percent.format_with_unit(1, "%"), snap.system.cpu_user_percent.format_with_unit(1, "%"), snap.system.cpu_kernel_percent.format_with_unit(1, "%"))),
+                                                ("Load Average (1m / 5m / 15m)", format!("{} / {} / {}", snap.system.load_avg_1m.format_with_unit(2, ""), snap.system.load_avg_5m.format_with_unit(2, ""), snap.system.load_avg_15m.format_with_unit(2, ""))),
+                                                ("P-Cluster Clock / Residency", format!("{} · {}", sp.p_cluster_mhz.format_with_unit(0, "MHz"), sp.p_cluster_active_residency_percent.format_with_unit(1, "%"))),
+                                                ("E-Cluster Clock / Residency", format!("{} · {}", sp.e_cluster_mhz.format_with_unit(0, "MHz"), sp.e_cluster_active_residency_percent.format_with_unit(1, "%"))),
+                                            ],
+                                        );
+                                    });
+                                }
+                                SysInfoCategory::Memory => {
+                                    let total_b = measured_val_f64(&snap.system.mem_total_bytes)
+                                        .max(hw.total_ram_bytes as f64)
+                                        .max(1.0);
+                                    let active_b = measured_val_f64(&snap.system.mem_active_bytes);
+                                    let wired_b = measured_val_f64(&snap.system.mem_wired_bytes);
+                                    let comp_b = measured_val_f64(&snap.system.mem_compressed_bytes);
+                                    let cached_b = measured_val_f64(&snap.system.mem_cached_files_bytes);
+                                    let free_b = measured_val_f64(&snap.system.mem_free_bytes);
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            if plat.is_macos() { "Unified Memory" } else { "Physical Memory" },
+                                            if plat.is_macos() {
+                                                "Unified LPDDR pool shared across CPU, GPU, and Neural Engine."
+                                            } else {
+                                                "Physical RAM composition across active, wired, compressed, and cached pages."
+                                            },
+                                            mem_prov,
+                                            hig_purple(ui),
+                                        );
+                                        let segs = [
+                                            ("Active", active_b, Color32::from_rgb(10, 132, 255)),
+                                            ("Wired", wired_b, Color32::from_rgb(255, 159, 10)),
+                                            ("Compressed", comp_b, Color32::from_rgb(191, 90, 242)),
+                                            ("Cached", cached_b, Color32::from_rgb(48, 209, 88)),
+                                            ("Free", free_b, Color32::from_rgb(72, 82, 96)),
+                                        ];
+                                        let sum_b: f64 = segs.iter().map(|s| s.1).sum::<f64>().max(total_b);
+                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width().max(120.0), 16.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let painter = ui.painter_at(bar_rect);
+                                        let bar_bg = if ui.visuals().dark_mode {
+                                            Color32::from_rgb(14, 18, 26)
+                                        } else {
+                                            Color32::from_rgb(230, 234, 240)
+                                        };
+                                        painter.rect_filled(bar_rect, CornerRadius::same(4), bar_bg);
+                                        let mut x = bar_rect.min.x;
+                                        for (_name, bytes, col) in segs {
+                                            let w = ((bytes / sum_b) as f32) * bar_rect.width();
+                                            if w > 0.5 {
+                                                painter.rect_filled(
+                                                    Rect::from_min_size(Pos2::new(x, bar_rect.min.y), Vec2::new(w, bar_rect.height())),
+                                                    CornerRadius::ZERO,
+                                                    col,
+                                                );
+                                                x += w;
+                                            }
+                                        }
+                                        ui.add_space(SPACE_SM);
+                                        draw_striped_kv_grid(
+                                            ui,
+                                            "sysinfo_memory_grid",
+                                            &[
+                                                ("Installed RAM", format_bytes(total_b as u64)),
+                                                ("Used / Pressure", format!("{} ({} used, {} pressure)", format_metric_bytes(&snap.system.mem_used_bytes), snap.system.mem_used_percent.format_with_unit(1, "%"), snap.system.system_pressure_percent.format_with_unit(1, "%"))),
+                                                ("Active", format_bytes(active_b as u64)),
+                                                ("Wired", format_bytes(wired_b as u64)),
+                                                ("Compressed", format_bytes(comp_b as u64)),
+                                                ("Cached Files", format_bytes(cached_b as u64)),
+                                                ("Free", format_bytes(free_b as u64)),
+                                                ("Swap Used / Total", format!("{} / {} ({})", format_metric_bytes(&snap.system.swap_used_bytes), format_metric_bytes(&snap.system.swap_total_bytes), snap.system.swap_used_percent.format_with_unit(1, "%"))),
+                                            ],
+                                        );
+                                    });
+                                }
+                                SysInfoCategory::GraphicsDisplays => {
+                                    let sp = &snap.hardware_telemetry.soc_power;
+                                    let gpu_label = if !snap.system.gpu_model.is_empty()
+                                        && snap.system.gpu_model != "Windows Display Adapter"
+                                    {
+                                        snap.system.gpu_model.as_str()
+                                    } else {
+                                        hw.gpu_model.as_str()
+                                    };
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Graphics / Displays & Neural Engine",
+                                            "GPU accelerator hardware, clock, memory allocation, and media/ANE engines.",
+                                            gpu_prov,
+                                            hig_green(ui),
+                                        );
+                                        draw_striped_kv_grid(
+                                            ui,
+                                            "sysinfo_gpu_grid",
+                                            &[
+                                                ("Graphics Adapter", gpu_label.to_string()),
+                                                ("GPU Cores", hw.gpu_cores.map_or_else(|| "Unavailable".to_string(), |c| format!("{c} cores"))),
+                                                ("GPU Utilization", snap.system.gpu_utilization_percent.format_with_unit(1, "%")),
+                                                ("GPU Clock", sp.gpu_clock_mhz.format_with_unit(0, "MHz")),
+                                                ("GPU Memory In-Use", format_metric_bytes(&snap.system.gpu_in_use_memory_bytes)),
+                                                ("GPU Memory Allocated", format_metric_bytes(&snap.system.gpu_alloc_memory_bytes)),
+                                                ("GPU Power", sp.gpu_watts.format_with_unit(2, "W")),
+                                                ("ANE Active Residency", sp.ane_active_residency_percent.format_with_unit(1, "%")),
+                                                ("ANE Power", sp.ane_watts.format_with_unit(2, "W")),
+                                            ],
+                                        );
+                                        if !sp.media_blocks.is_empty() {
+                                            ui.add_space(SPACE_SM);
+                                            egui::CollapsingHeader::new("Media Engine Blocks")
+                                                .default_open(false)
+                                                .show(ui, |ui| {
+                                                    let rows: Vec<(&str, String)> = sp
+                                                        .media_blocks
+                                                        .iter()
+                                                        .map(|m| (m.label.as_str(), m.active_residency_percent.format_with_unit(1, "%")))
+                                                        .collect();
+                                                    draw_striped_kv_grid(ui, "sysinfo_media_blocks_grid", &rows);
+                                                });
+                                        }
+                                    });
+                                }
+                                SysInfoCategory::Storage => {
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Storage Devices & SMART",
+                                            "Physical block devices, bus protocols, SMART health, and mounted filesystems.",
+                                            disk_prov,
+                                            hig_amber(ui),
+                                        );
+                                        if storage_inspector.is_empty() {
+                                            ui.label("Inspecting physical storage devices...");
+                                        } else {
+                                            for (idx, dev) in storage_inspector.iter().enumerate() {
+                                                let title = format!(
+                                                    "{} [{}] · {} · SMART: {}",
+                                                    dev.model_name, dev.bsd_name, dev.protocol, dev.smart_status
+                                                );
+                                                egui::CollapsingHeader::new(RichText::new(title).strong())
+                                                    .id_salt(("sysinfo_storage_dev", idx))
+                                                    .default_open(idx == 0)
+                                                    .show(ui, |ui| {
+                                                        draw_striped_kv_grid(
+                                                            ui,
+                                                            &format!("sysinfo_storage_dev_grid_{idx}"),
+                                                            &[
+                                                                ("BSD Device", dev.bsd_name.to_string()),
+                                                                ("Protocol / Bus", dev.protocol.to_string()),
+                                                                ("SMART Status", dev.smart_status.to_string()),
+                                                                ("File System", dev.file_system.as_deref().unwrap_or("Unknown").to_string()),
+                                                                ("Mount Point", dev.mount_point.as_deref().unwrap_or("-").to_string()),
+                                                                ("Capacity", format!("{} free / {}", format_bytes(dev.available_bytes), format_bytes(dev.total_bytes))),
+                                                                ("Location", if dev.is_internal { "Internal" } else { "External" }.to_string()),
+                                                            ],
+                                                        );
+                                                    });
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(SPACE_SM);
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Mounted Volumes",
+                                            "Logical filesystems and free capacity across active mount points.",
+                                            disk_prov,
+                                            hig_blue(ui),
+                                        );
+                                        egui::Grid::new("sysinfo_volumes_grid")
+                                            .num_columns(5)
+                                            .striped(true)
+                                            .spacing([14.0, 5.0])
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new("Mount").strong());
+                                                ui.label(RichText::new("FS").strong());
+                                                ui.label(RichText::new("Total").strong());
+                                                ui.label(RichText::new("Available").strong());
+                                                ui.label(RichText::new("Used %").strong());
+                                                ui.end_row();
+                                                for v in &cache.volumes {
+                                                    ui.label(v.mount_point.as_str());
+                                                    ui.label(v.filesystem.as_str());
+                                                    ui.label(format_metric_bytes(&v.total_bytes));
+                                                    ui.label(format_metric_bytes(&v.available_bytes));
+                                                    ui.label(v.used_percent.format_with_unit(1, "%"));
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                                }
+                                SysInfoCategory::PowerThermals => {
+                                    let sp = &snap.hardware_telemetry.soc_power;
+                                    let th = &snap.hardware_telemetry.thermals;
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Power & Thermals",
+                                            "SoC package rails, system input power, cluster clocks, and SMC thermal sensors.",
+                                            power_prov,
+                                            hig_amber(ui),
+                                        );
+                                        draw_striped_kv_grid(
+                                            ui,
+                                            "sysinfo_power_grid",
+                                            &[
+                                                ("Package Power", sp.package_watts.format_with_unit(2, "W")),
+                                                ("System Power Input", sp.system_power_in_watts.format_with_unit(2, "W")),
+                                                ("CPU / GPU / ANE / DRAM", format!("{} / {} / {} / {}", sp.cpu_watts.format_with_unit(2, "W"), sp.gpu_watts.format_with_unit(2, "W"), sp.ane_watts.format_with_unit(2, "W"), sp.dram_watts.format_with_unit(2, "W"))),
+                                                ("Max Die Temperature", th.max_die_celsius.format_with_unit(1, "°C")),
+                                                ("Thermal Warning Level", th.warning_level.format_with_unit(0, "")),
+                                                ("SoC Floor Residency", sp.soc_floor_residency_percent.format_with_unit(1, "%")),
+                                            ],
+                                        );
+                                        if !th.sensors.is_empty() {
+                                            ui.add_space(SPACE_SM);
+                                            egui::CollapsingHeader::new(format!("Thermal Sensors ({})", th.sensors.len()))
+                                                .default_open(true)
+                                                .show(ui, |ui| {
+                                                    let rows: Vec<(&str, String)> = th
+                                                        .sensors
+                                                        .iter()
+                                                        .take(24)
+                                                        .map(|s| (s.name.as_str(), s.celsius.format_with_unit(1, "°C")))
+                                                        .collect();
+                                                    draw_striped_kv_grid(ui, "sysinfo_thermal_sensors_grid", &rows);
+                                                });
+                                        }
+                                    });
+                                }
+                                SysInfoCategory::Wifi => {
+                                    if cache.wifi_report.is_none() && !cache.wifi_scanning {
+                                        cache.wifi_scanning = true;
+                                        let slot = Arc::clone(wifi_slot);
+                                        std::thread::spawn(move || {
+                                            let rep = scan_wifi();
+                                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rep);
+                                        });
+                                    }
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                hig_card_header_with_pill(
+                                                    ui,
+                                                    "Wi-Fi Interface & Spectrum",
+                                                    "Current wireless association, RF signal-to-noise metrics, and nearby APs.",
+                                                    net_prov,
+                                                    hig_green(ui),
+                                                );
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                                if ui.add_enabled(!cache.wifi_scanning, egui::Button::new("Rescan Wi-Fi")).clicked() {
+                                                    cache.wifi_scanning = true;
+                                                    let slot = Arc::clone(wifi_slot);
+                                                    std::thread::spawn(move || {
+                                                        let rep = scan_wifi();
+                                                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rep);
+                                                    });
+                                                }
+                                            });
+                                        });
+                                        if let Some(ref rep) = cache.wifi_report {
+                                            let conn = rep.networks.iter().find(|n| n.is_connected);
+                                            draw_striped_kv_grid(
+                                                ui,
+                                                "sysinfo_wifi_kv",
+                                                &[
+                                                    ("Interface", rep.interface.to_string()),
+                                                    ("Connected SSID", rep.connected_ssid.as_deref().unwrap_or("Redacted / None").to_string()),
+                                                    ("Band / Channel", conn.map_or_else(|| "-".into(), |c| format!("{} · Ch {}", c.band.as_str(), c.channel))),
+                                                    ("Signal / Noise", conn.map_or_else(|| "-".into(), |c| format!("{} / {}", c.rssi_dbm.format_with_unit(0, "dBm"), c.noise_dbm.format_with_unit(0, "dBm")))),
+                                                    ("Nearby Access Points", rep.networks.len().to_string()),
+                                                ],
+                                            );
+                                            if !rep.networks.is_empty() {
+                                                ui.add_space(SPACE_SM);
+                                                egui::CollapsingHeader::new(format!("Nearby Networks ({})", rep.networks.len()))
+                                                    .default_open(true)
+                                                    .show(ui, |ui| {
+                                                        egui::Grid::new("sysinfo_wifi_ap_grid")
+                                                            .num_columns(5)
+                                                            .striped(true)
+                                                            .spacing([12.0, 5.0])
+                                                            .show(ui, |ui| {
+                                                                ui.label(RichText::new("SSID").strong());
+                                                                ui.label(RichText::new("Band").strong());
+                                                                ui.label(RichText::new("Ch").strong());
+                                                                ui.label(RichText::new("RSSI").strong());
+                                                                ui.label(RichText::new("Security").strong());
+                                                                ui.end_row();
+                                                                for n in rep.networks.iter().take(20) {
+                                                                    ui.label(n.ssid.as_str());
+                                                                    ui.label(n.band.as_str());
+                                                                    ui.label(n.channel.to_string());
+                                                                    ui.label(n.rssi_dbm.format_with_unit(0, "dBm"));
+                                                                    ui.label(n.security.as_str());
+                                                                    ui.end_row();
+                                                                }
+                                                            });
+                                                    });
+                                            }
+                                        } else {
+                                            ui.label("Scanning Wi-Fi interface in background...");
+                                        }
+                                    });
+                                }
+                                SysInfoCategory::EthernetInterfaces => {
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Ethernet / Network Interfaces",
+                                            "Primary IP assignment, subnet, live Rx/Tx rates, and cumulative byte counters.",
+                                            net_prov,
+                                            hig_green(ui),
+                                        );
+                                        draw_striped_kv_grid(
+                                            ui,
+                                            "sysinfo_eth_summary_kv",
+                                            &[
+                                                ("Primary IP", cache.primary_ip.clone().unwrap_or_else(|| "Unavailable".into())),
+                                                ("Detected Subnet", cache.subnet_input.clone()),
+                                                ("Active Interfaces", snap.networks.len().to_string()),
+                                            ],
+                                        );
+                                        ui.add_space(SPACE_SM);
+                                        if snap.networks.is_empty() {
+                                            ui.label("No active network interface metrics available.");
+                                        } else {
+                                            egui::Grid::new("sysinfo_net_grid")
+                                                .num_columns(4)
+                                                .striped(true)
+                                                .spacing([14.0, 5.0])
+                                                .show(ui, |ui| {
+                                                    ui.label(RichText::new("Interface").strong());
+                                                    ui.label(RichText::new("Rx / sec").strong());
+                                                    ui.label(RichText::new("Tx / sec").strong());
+                                                    ui.label(RichText::new("Total Rx / Tx").strong());
+                                                    ui.end_row();
+                                                    for net in &snap.networks {
+                                                        ui.label(net.interface.as_str());
+                                                        ui.label(format!("{}/s", format_metric_bytes(&net.rx_bytes_per_sec)));
+                                                        ui.label(format!("{}/s", format_metric_bytes(&net.tx_bytes_per_sec)));
+                                                        ui.label(format!(
+                                                            "{} / {}",
+                                                            format_metric_bytes(&net.rx_bytes_total),
+                                                            format_metric_bytes(&net.tx_bytes_total)
+                                                        ));
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        }
+                                    });
+                                }
+                                SysInfoCategory::OsHealthDiagnosis => {
+                                    let health = HealthScoring::evaluate_snapshot(snap);
+                                    let trend = cache.health_tracker.trend();
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "OS & Health Diagnosis",
+                                            "Operating system build, composite health score, bottleneck diagnosis, and subsystem grades.",
+                                            host_prov,
+                                            health_level_hig_color(ui, health.overall_level),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            draw_health_ring_gauge(ui, health.overall_score, health.overall_level, trend);
+                                            ui.add_space(SPACE_MD);
+                                            ui.vertical(|ui| {
+                                                let (sev_label, sev_col) = match health.bottleneck.severity {
+                                                    BottleneckSeverity::None => ("Healthy", hig_green(ui)),
+                                                    BottleneckSeverity::Mild => ("Mild Load", hig_blue(ui)),
+                                                    BottleneckSeverity::Moderate => ("Moderate Bottleneck", hig_amber(ui)),
+                                                    BottleneckSeverity::Severe => ("Severe Bottleneck", hig_red(ui)),
+                                                };
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(format!("Score: {:.0}/100 ({})", health.overall_score, health.overall_level.as_str())).strong());
+                                                    hig_status_pill(ui, sev_label, sev_col);
+                                                });
+                                                ui.label(RichText::new(health.bottleneck.headline.as_str()).strong());
+                                                ui.label(RichText::new(health.bottleneck.explanation.as_str()).font(FontId::proportional(TEXT_CAPTION)).color(ui.visuals().weak_text_color()));
+                                                if !health.bottleneck.upgrade_advice.is_empty() {
+                                                    ui.label(RichText::new(format!("Tip: {}", health.bottleneck.upgrade_advice)).font(FontId::proportional(TEXT_CAPTION)).color(accent));
+                                                }
+                                            });
+                                        });
+                                        ui.add_space(SPACE_SM);
+                                        egui::Grid::new("sysinfo_subhealth_grid")
+                                            .num_columns(3)
+                                            .striped(true)
+                                            .spacing([14.0, 5.0])
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new("Subsystem").strong());
+                                                ui.label(RichText::new("Grade").strong());
+                                                ui.label(RichText::new("Assessment").strong());
+                                                ui.end_row();
+                                                for sub in [&health.cpu, &health.memory, &health.disk, &health.gpu, &health.thermal] {
+                                                    ui.label(RichText::new(sub.name.as_str()).strong());
+                                                    let badge = sub.score.map_or_else(|| "N/A".to_string(), |v| format!("{v:.0}/100"));
+                                                    let col = match sub.score {
+                                                        Some(v) if v >= 80.0 => hig_green(ui),
+                                                        Some(v) if v >= 60.0 => hig_amber(ui),
+                                                        Some(_) => hig_red(ui),
+                                                        None => hig_gray(ui),
+                                                    };
+                                                    hig_status_pill(ui, &badge, col);
+                                                    ui.label(sub.summary.as_str());
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                                    ui.add_space(SPACE_SM);
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                hig_card_header(ui, "Health Trends", "Composite health, CPU, and memory trajectory over time.", accent);
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                                for (idx, lbl) in [(2usize, "30d"), (1, "7d"), (0, "24h")] {
+                                                    if ui.selectable_label(cache.health_trend_window == idx, lbl).clicked() {
+                                                        cache.health_trend_window = idx;
+                                                        cache.refresh_health_trends();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        draw_health_trend_sparkline(ui, &cache.health_trend_points, &cache.health_tracker, accent);
+                                    });
+                                    if !health.top_consumers.is_empty() {
+                                        ui.add_space(SPACE_SM);
+                                        hig_card(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            hig_card_header_with_pill(ui, "Top Resource Consumers", "Active processes ranked by combined CPU and memory impact.", "Live Snapshot", hig_blue(ui));
+                                            egui::Grid::new("health_top_consumers")
+                                                .num_columns(5)
+                                                .striped(true)
+                                                .spacing([12.0, 5.0])
+                                                .show(ui, |ui| {
+                                                    ui.label(RichText::new("Process").strong());
+                                                    ui.label(RichText::new("PID").strong());
+                                                    ui.label(RichText::new("CPU %").strong());
+                                                    ui.label(RichText::new("Memory").strong());
+                                                    ui.label(RichText::new("Impact").strong());
+                                                    ui.end_row();
+                                                    for c in health.top_consumers.iter().take(6) {
+                                                        ui.label(c.name.as_str());
+                                                        ui.label(c.key.pid.to_string());
+                                                        ui.label(c.cpu_percent.map_or_else(|| "n/a".into(), |v| format!("{v:.1}%")));
+                                                        ui.label(c.memory_bytes.map_or_else(|| "n/a".into(), |b| format_bytes(b as u64)));
+                                                        ui.label(format!("{:.0}", c.impact_score));
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        });
+                                    }
+                                }
+                                SysInfoCategory::StartupServices => {
+                                    if cache.startup_items.is_empty() {
+                                        cache.startup_items = list_startup_items();
+                                    }
+                                    if cache.services.is_empty() {
+                                        cache.services = list_services();
+                                    }
+                                    let running_svcs = cache.services.iter().filter(|s| s.state == ServiceState::Running).count();
+                                    let enabled_startup = cache.startup_items.iter().filter(|i| i.is_enabled).count();
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Startup & Services",
+                                            "Registered login items, LaunchAgents/Daemons, and active background services.",
+                                            host_prov,
+                                            hig_blue(ui),
+                                        );
+                                        draw_striped_kv_grid(
+                                            ui,
+                                            "sysinfo_startup_svc_summary",
+                                            &[
+                                                ("Startup Items", format!("{} total ({} enabled)", cache.startup_items.len(), enabled_startup)),
+                                                ("Background Services", format!("{} total ({} running)", cache.services.len(), running_svcs)),
+                                            ],
+                                        );
+                                        ui.add_space(SPACE_SM);
+                                        egui::CollapsingHeader::new(format!("Startup Items ({})", cache.startup_items.len()))
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                egui::Grid::new("sysinfo_startup_grid")
+                                                    .num_columns(3)
+                                                    .striped(true)
+                                                    .spacing([14.0, 5.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label(RichText::new("Name").strong());
+                                                        ui.label(RichText::new("Scope").strong());
+                                                        ui.label(RichText::new("Status").strong());
+                                                        ui.end_row();
+                                                        for item in cache.startup_items.iter().take(25) {
+                                                            ui.label(item.name.as_str());
+                                                            ui.label(startup_scope_label(item));
+                                                            hig_status_pill(
+                                                                ui,
+                                                                if item.is_enabled { "Enabled" } else { "Disabled" },
+                                                                if item.is_enabled { hig_green(ui) } else { hig_gray(ui) },
+                                                            );
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                            });
+                                        ui.add_space(SPACE_XS);
+                                        egui::CollapsingHeader::new(format!("Background Services ({})", cache.services.len()))
+                                            .default_open(false)
+                                            .show(ui, |ui| {
+                                                egui::Grid::new("sysinfo_services_grid")
+                                                    .num_columns(3)
+                                                    .striped(true)
+                                                    .spacing([14.0, 5.0])
+                                                    .show(ui, |ui| {
+                                                        ui.label(RichText::new("Service").strong());
+                                                        ui.label(RichText::new("State").strong());
+                                                        ui.label(RichText::new("PID").strong());
+                                                        ui.end_row();
+                                                        for svc in cache.services.iter().take(30) {
+                                                            ui.label(svc.name.as_str());
+                                                            hig_status_pill(
+                                                                ui,
+                                                                svc.state.as_str(),
+                                                                if svc.state == ServiceState::Running { hig_green(ui) } else { hig_gray(ui) },
+                                                            );
+                                                            ui.label(svc.pid.map_or_else(|| "—".into(), |p| p.to_string()));
+                                                            ui.end_row();
+                                                        }
+                                                    });
+                                            });
+                                    });
+                                }
+                                SysInfoCategory::Applications => {
+                                    if cache.installed_apps.is_empty() && !cache.apps_loading {
+                                        cache.trigger_apps_refresh();
+                                    }
+                                    let combined_bytes: u64 = cache.installed_apps.iter().filter_map(|a| a.size_bytes).sum();
+                                    hig_card(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        hig_card_header_with_pill(
+                                            ui,
+                                            "Installed Applications",
+                                            "Discovered desktop applications, bundle identifiers, versions, and disk footprints.",
+                                            if plat.is_macos() { "/Applications" } else { "OS Inventory" },
+                                            accent,
+                                        );
+                                        draw_striped_kv_grid(
+                                            ui,
+                                            "sysinfo_apps_summary",
+                                            &[
+                                                ("Installed Apps", cache.installed_apps.len().to_string()),
+                                                ("Measured Footprint", format_bytes(combined_bytes)),
+                                            ],
+                                        );
+                                        ui.add_space(SPACE_SM);
+                                        if cache.installed_apps.is_empty() && cache.apps_loading {
+                                            ui.label("Scanning installed applications...");
+                                        } else {
+                                            egui::Grid::new("sysinfo_apps_grid")
+                                                .num_columns(4)
+                                                .striped(true)
+                                                .spacing([14.0, 5.0])
+                                                .show(ui, |ui| {
+                                                    ui.label(RichText::new("Application").strong());
+                                                    ui.label(RichText::new("Version").strong());
+                                                    ui.label(RichText::new("Size").strong());
+                                                    ui.label(RichText::new("Identifier").strong());
+                                                    ui.end_row();
+                                                    for app in cache.installed_apps.iter().take(60) {
+                                                        ui.label(app.name.as_str());
+                                                        ui.label(app.version.as_str());
+                                                        ui.label(app.size_bytes.map_or_else(|| "Measuring...".into(), format_bytes));
+                                                        ui.label(RichText::new(app.bundle_id.as_str()).color(ui.visuals().weak_text_color()));
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        }
+                                    });
+                                }
                             }
                         });
-                }
-            });
-        });
+                },
+            );
+        },
+    );
+
+    export_request
 }
 
 pub fn draw_users_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, accent: Color32) {
@@ -3721,86 +5188,108 @@ pub fn draw_users_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, accent:
     let total_sessions = cache.users.len();
     let console_count = cache.users.iter().filter(|u| u.tty == "console").count();
     let terminal_ssh_count = total_sessions.saturating_sub(console_count);
-    draw_hig_kpi_strip(
-        ui,
-        &[
-            HigKpiItem {
-                label: "Logged-In Sessions".to_string(),
-                value: total_sessions.to_string(),
-                detail: "Total active login seats".to_string(),
-                color: accent,
-            },
-            HigKpiItem {
-                label: "Console Seat".to_string(),
-                value: console_count.to_string(),
-                detail: match plat {
-                    HostPlatform::MacOs => "Local macOS WindowServer display".to_string(),
-                    HostPlatform::Windows => "Local Windows desktop session".to_string(),
-                    HostPlatform::Linux => "Local graphical / console display".to_string(),
-                },
-                color: hig_blue(ui),
-            },
-            HigKpiItem {
-                label: "Terminal / SSH Sessions".to_string(),
-                value: terminal_ssh_count.to_string(),
-                detail: "Interactive PTY & remote shells".to_string(),
-                color: hig_green(ui),
-            },
-        ],
-    );
+    let shown_count = cache
+        .users
+        .iter()
+        .filter(|u| match cache.users_filter_mode {
+            UsersFilterMode::All => true,
+            UsersFilterMode::Console => u.tty == "console",
+            UsersFilterMode::TerminalSsh => u.tty != "console",
+        })
+        .count();
 
     hig_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                hig_card_header(
-                    ui,
-                    "Active Sessions",
-                    "Interactive login records reported by the system utmpx database.",
-                    accent,
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [
+                (UsersFilterMode::All, format!("All ({total_sessions})")),
+                (UsersFilterMode::Console, format!("Console ({console_count})")),
+                (
+                    UsersFilterMode::TerminalSsh,
+                    format!("Terminal / SSH ({terminal_ssh_count})"),
+                ),
+            ] {
+                if ui
+                    .selectable_label(cache.users_filter_mode == mode, label)
+                    .clicked()
+                {
+                    cache.users_filter_mode = mode;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Refresh").clicked() {
                     cache.users = collect_users();
                 }
+                hig_status_pill(
+                    ui,
+                    &format!("{shown_count} shown"),
+                    if shown_count == 0 {
+                        hig_gray(ui)
+                    } else {
+                        accent
+                    },
+                );
             });
         });
-        egui::Grid::new("users_grid")
-            .num_columns(5)
-            .striped(true)
-            .spacing([18.0, 6.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new("User").strong());
-                ui.label(RichText::new("TTY / Seat").strong());
-                ui.label(RichText::new("Host").strong());
-                ui.label(RichText::new("Login Time").strong());
-                ui.label(RichText::new("Status").strong());
-                ui.end_row();
-                for u in &cache.users {
-                    ui.label(RichText::new(u.username.as_str()).strong());
-                    ui.label(u.tty.as_str());
-                    ui.label(if u.host.is_empty() {
-                        "local"
-                    } else {
-                        u.host.as_str()
-                    });
-                    ui.label(u.login_time.as_str());
-                    let (badge_txt, badge_col) = if u.tty == "console" {
-                        ("Console", hig_blue(ui))
-                    } else if !u.host.is_empty() && u.host != "local" && u.host != "-" {
-                        ("Remote / SSH", hig_amber(ui))
-                    } else {
-                        (u.state.as_str(), hig_green(ui))
-                    };
-                    hig_status_pill(ui, badge_txt, badge_col);
-                    ui.end_row();
-                }
-            });
+        ui.add_space(SPACE_SM);
+        let filtered_users: Vec<&UserSessionEntry> = cache
+            .users
+            .iter()
+            .filter(|u| match cache.users_filter_mode {
+                UsersFilterMode::All => true,
+                UsersFilterMode::Console => u.tty == "console",
+                UsersFilterMode::TerminalSsh => u.tty != "console",
+            })
+            .collect();
+        if filtered_users.is_empty() {
+            ui.label(
+                RichText::new("No active login sessions match the current filter.")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            egui::ScrollArea::both()
+                .id_salt("users_scroll")
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - SPACE_MD).max(200.0))
+                .show(ui, |ui| {
+                    egui::Grid::new("users_grid")
+                        .num_columns(5)
+                        .striped(true)
+                        .spacing([18.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("User").strong());
+                            ui.label(RichText::new("TTY / Seat").strong());
+                            ui.label(RichText::new("Host").strong());
+                            ui.label(RichText::new("Login Time").strong());
+                            ui.label(RichText::new("Status").strong());
+                            ui.end_row();
+                            for u in filtered_users {
+                                ui.label(RichText::new(u.username.as_str()).strong());
+                                ui.label(u.tty.as_str());
+                                ui.label(if u.host.is_empty() {
+                                    "local"
+                                } else {
+                                    u.host.as_str()
+                                });
+                                ui.label(u.login_time.as_str());
+                                let (badge_txt, badge_col) = if u.tty == "console" {
+                                    ("Console", hig_blue(ui))
+                                } else if !u.host.is_empty() && u.host != "local" && u.host != "-"
+                                {
+                                    ("Remote / SSH", hig_amber(ui))
+                                } else {
+                                    (u.state.as_str(), hig_green(ui))
+                                };
+                                hig_status_pill(ui, badge_txt, badge_col);
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
     });
 }
 
-fn draw_power_rail_row(
+pub fn draw_power_rail_row(
     ui: &mut egui::Ui,
     label: &str,
     metric: &Metric<f64>,
@@ -3874,106 +5363,112 @@ pub fn draw_installed_apps_view(
     } else {
         format_bytes(combined_bytes)
     };
-    let footprint_detail = if measured_count < total_apps {
-        format!("Measured {measured_count} of {total_apps} applications")
-    } else {
-        match plat {
-            HostPlatform::MacOs => "Across /Applications & ~/Applications".to_string(),
-            HostPlatform::Windows => "Across Windows Uninstall Registry".to_string(),
-            HostPlatform::Linux => "Across /usr/share/applications".to_string(),
-        }
-    };
-
-    draw_hig_kpi_strip(
-        ui,
-        &[
-            HigKpiItem {
-                label: "Installed Apps".to_string(),
-                value: total_apps.to_string(),
-                detail: match plat {
-                    HostPlatform::MacOs => "Discovered .app bundles".to_string(),
-                    HostPlatform::Windows => "Registered Windows applications".to_string(),
-                    HostPlatform::Linux => "Discovered desktop applications".to_string(),
-                },
-                color: accent,
-            },
-            HigKpiItem {
-                label: "Running Now".to_string(),
-                value: running_apps.to_string(),
-                detail: "Matched against live processes".to_string(),
-                color: hig_green(ui),
-            },
-            HigKpiItem {
-                label: "Combined Footprint".to_string(),
-                value: footprint_val,
-                detail: footprint_detail,
-                color: hig_blue(ui),
-            },
-        ],
-    );
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Search:").strong());
-        ui.add(
-            egui::TextEdit::singleline(&mut cache.apps_filter)
-                .hint_text("App name or identifier...")
-                .desired_width(220.0),
-        );
-        if ui.button("Rescan").clicked() {
-            cache.trigger_apps_refresh();
-        }
-        if ui
-            .selectable_label(cache.app_columns_open, "Configure Columns...")
-            .clicked()
-        {
-            cache.app_columns_open = !cache.app_columns_open;
-        }
-        if plat.is_macos() {
-            if ui
-                .button("Open Full Disk Access")
-                .on_hover_text(
-                    "Grant Full Disk Access in System Settings › Privacy & Security so Nexus can inspect protected ~/Library/Containers sizes",
-                )
-                .clicked()
-            {
-                open_macos_privacy_pane(
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                );
-            }
-            if ui
-                .button("Open App Management")
-                .on_hover_text(
-                    "Grant App Management in System Settings › Privacy & Security so Nexus can move protected app bundles to Trash",
-                )
-                .clicked()
-            {
-                open_macos_privacy_pane(
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
-                );
-            }
-        }
-        if cache.apps_loading {
-            hig_status_pill(ui, "Scanning...", hig_blue(ui));
-        }
-    });
-    if cache.app_columns_open
-        && draw_configure_columns_panel(
-            ui,
-            "apps_cols",
-            &mut cache.app_columns,
-            default_app_columns,
-            accent,
-        )
-    {
-        cols_dirty = true;
-    }
-    if !cache.app_uninstall_status.is_empty() {
-        ui.add_space(4.0);
-        ui.label(RichText::new(&cache.app_uninstall_status).color(accent));
-    }
-    ui.add_space(6.0);
 
     let q = cache.apps_filter.trim().to_ascii_lowercase();
+    let mut sorted_apps: Vec<usize> = cache
+        .installed_apps
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            q.is_empty()
+                || a.name.to_ascii_lowercase().contains(&q)
+                || a.bundle_id.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    let sort_col = cache.apps_sort_column;
+    let sort_desc = cache.apps_sort_descending;
+    sorted_apps.sort_by(|&ia, &ib| {
+        let a = &cache.installed_apps[ia];
+        let b = &cache.installed_apps[ib];
+        let ua = cache.app_live_usage.get(&a.path);
+        let ub = cache.app_live_usage.get(&b.path);
+        let ord = match sort_col {
+            AppSortColumn::Name => a
+                .name
+                .as_str()
+                .to_ascii_lowercase()
+                .cmp(&b.name.as_str().to_ascii_lowercase()),
+            AppSortColumn::Version => a
+                .version
+                .as_str()
+                .to_ascii_lowercase()
+                .cmp(&b.version.as_str().to_ascii_lowercase()),
+            AppSortColumn::Size => a.size_bytes.unwrap_or(0).cmp(&b.size_bytes.unwrap_or(0)),
+            AppSortColumn::Cpu => ua
+                .map_or(0.0, |u| u.cpu_percent)
+                .partial_cmp(&ub.map_or(0.0, |u| u.cpu_percent))
+                .unwrap_or(std::cmp::Ordering::Equal),
+            AppSortColumn::Memory => ua
+                .map_or(0, |u| u.memory_bytes)
+                .cmp(&ub.map_or(0, |u| u.memory_bytes)),
+            AppSortColumn::BundleId => a
+                .bundle_id
+                .as_str()
+                .to_ascii_lowercase()
+                .cmp(&b.bundle_id.as_str().to_ascii_lowercase()),
+        };
+        let directed = if sort_desc { ord.reverse() } else { ord };
+        directed.then_with(|| ia.cmp(&ib))
+    });
+    let filtered_count = sorted_apps.len();
+
+    hig_card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Search:").strong());
+            ui.add(
+                egui::TextEdit::singleline(&mut cache.apps_filter)
+                    .hint_text("App name or identifier...")
+                    .desired_width(220.0),
+            );
+            if ui.button("Rescan").clicked() {
+                cache.trigger_apps_refresh();
+            }
+            if ui
+                .selectable_label(cache.app_columns_open, "Configure Columns...")
+                .clicked()
+            {
+                cache.app_columns_open = !cache.app_columns_open;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if cache.apps_loading {
+                    hig_status_pill(ui, "Scanning...", hig_blue(ui));
+                } else {
+                    hig_status_pill(
+                        ui,
+                        &format!("{filtered_count} of {total_apps} apps · {running_apps} running · {footprint_val}"),
+                        if filtered_count == 0 {
+                            hig_gray(ui)
+                        } else {
+                            accent
+                        },
+                    );
+                }
+            });
+        });
+        if cache.app_columns_open {
+            ui.add_space(SPACE_XS);
+            if draw_configure_columns_panel(
+                ui,
+                "apps_cols",
+                &mut cache.app_columns,
+                default_app_columns,
+                accent,
+            ) {
+                cols_dirty = true;
+            }
+        }
+    });
+    if !cache.app_uninstall_status.is_empty() {
+        ui.add_space(SPACE_XS);
+        hig_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(&cache.app_uninstall_status).color(accent));
+        });
+    }
+    ui.add_space(SPACE_SM);
+
     let mut inspect_idx: Option<usize> = None;
     let max_app_bytes = cache
         .installed_apps
@@ -3988,444 +5483,589 @@ pub fn draw_installed_apps_view(
         .filter(|c| c.style != ColumnDisplayStyle::Hidden)
         .cloned()
         .collect();
+    let table_h = (ui.available_height() - 96.0).clamp(240.0, 480.0);
 
-    ui.columns(2, |cols| {
-        hig_card(&mut cols[0], |ui| {
-            ui.set_min_width(ui.available_width());
-            let apps_card_sub = match plat {
-                HostPlatform::MacOs => {
-                    "Click any app to inspect its bundle footprint and ~/Library support files."
-                }
-                HostPlatform::Windows => {
-                    "Click any application to inspect its installation path, registry size, and AppData support files."
-                }
-                HostPlatform::Linux => {
-                    "Click any application to inspect its package path, footprint, and XDG config/cache files."
-                }
-            };
-            hig_card_header(
-                ui,
-                "Applications",
-                apps_card_sub,
-                accent,
-            );
-            egui::ScrollArea::both()
-                .id_salt("apps_list_scroll")
-                .auto_shrink([false, false])
-                .max_height((ui.available_height() - 16.0).max(240.0))
-                .show(ui, |ui| {
-                    egui::Grid::new("apps_grid")
-                        .num_columns(visible_cols.len().max(1))
-                        .striped(true)
-                        .spacing([10.0, 5.0])
+    hig_columns_2_equal_idx(ui, "installed_apps_split", |col_ui, col_idx| {
+        if col_idx == 0 {
+            hig_card(col_ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let apps_card_sub = match plat {
+                    HostPlatform::MacOs => {
+                        "Click any app to inspect its bundle footprint and ~/Library support files."
+                    }
+                    HostPlatform::Windows => {
+                        "Click any application to inspect its installation path, registry size, and AppData support files."
+                    }
+                    HostPlatform::Linux => {
+                        "Click any application to inspect its package path, footprint, and XDG config/cache files."
+                    }
+                };
+                hig_card_header(ui, "Applications", apps_card_sub, accent);
+                if cache.installed_apps.is_empty() && cache.apps_loading {
+                    ui.label(
+                        RichText::new("Scanning installed applications...")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                } else if sorted_apps.is_empty() {
+                    ui.label(
+                        RichText::new("No applications match the current filter.")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                } else {
+                    let slim_app_list = visible_cols.len() <= 2;
+                    let name_col_w = if slim_app_list {
+                        (ui.available_width() - 160.0).clamp(180.0, 320.0)
+                    } else {
+                        166.0
+                    };
+                    let size_bar_w = if slim_app_list { 64.0 } else { 32.0 };
+                    egui::ScrollArea::both()
+                        .id_salt("apps_list_scroll")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .max_height(table_h)
                         .show(ui, |ui| {
-                            let cur_sort_col = cache.apps_sort_column;
-                            let cur_sort_desc = cache.apps_sort_descending;
-                            for c in &visible_cols {
-                                if let Some(sc) = AppSortColumn::from_column_id(c.id.as_str()) {
-                                    let is_active = cur_sort_col == sc;
-                                    let arrow = if is_active {
-                                        if cur_sort_desc { " ▼" } else { " ▲" }
-                                    } else {
-                                        ""
-                                    };
-                                    let hdr_txt = format!("{}{arrow}", c.label);
-                                    let hdr_color = if is_active {
-                                        accent
-                                    } else {
-                                        ui.visuals().strong_text_color()
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(hdr_txt).strong().color(hdr_color),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text(
-                                            "Click to sort column (toggles high-to-low / low-to-high)",
-                                        )
-                                        .clicked()
-                                    {
-                                        if cache.apps_sort_column == sc {
-                                            cache.apps_sort_descending =
-                                                !cache.apps_sort_descending;
-                                        } else {
-                                            cache.apps_sort_column = sc;
-                                            cache.apps_sort_descending = sc.default_descending();
-                                        }
-                                    }
-                                } else {
-                                    ui.label(RichText::new(c.label.as_str()).strong());
-                                }
-                            }
-                            ui.end_row();
-                            let mut sorted_apps: Vec<usize> = cache
-                                .installed_apps
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, a)| {
-                                    q.is_empty()
-                                        || a.name.to_ascii_lowercase().contains(&q)
-                                        || a.bundle_id.to_ascii_lowercase().contains(&q)
-                                })
-                                .map(|(idx, _)| idx)
-                                .collect();
-                            let sort_col = cache.apps_sort_column;
-                            let sort_desc = cache.apps_sort_descending;
-                            sorted_apps.sort_by(|&ia, &ib| {
-                                let a = &cache.installed_apps[ia];
-                                let b = &cache.installed_apps[ib];
-                                let ua = cache.app_live_usage.get(&a.path);
-                                let ub = cache.app_live_usage.get(&b.path);
-                                let ord = match sort_col {
-                                    AppSortColumn::Name => a
-                                        .name
-                                        .as_str()
-                                        .to_ascii_lowercase()
-                                        .cmp(&b.name.as_str().to_ascii_lowercase()),
-                                    AppSortColumn::Version => a
-                                        .version
-                                        .as_str()
-                                        .to_ascii_lowercase()
-                                        .cmp(&b.version.as_str().to_ascii_lowercase()),
-                                    AppSortColumn::Size => {
-                                        a.size_bytes.unwrap_or(0).cmp(&b.size_bytes.unwrap_or(0))
-                                    }
-                                    AppSortColumn::Cpu => ua
-                                        .map_or(0.0, |u| u.cpu_percent)
-                                        .partial_cmp(&ub.map_or(0.0, |u| u.cpu_percent))
-                                        .unwrap_or(std::cmp::Ordering::Equal),
-                                    AppSortColumn::Memory => ua
-                                        .map_or(0, |u| u.memory_bytes)
-                                        .cmp(&ub.map_or(0, |u| u.memory_bytes)),
-                                    AppSortColumn::BundleId => a
-                                        .bundle_id
-                                        .as_str()
-                                        .to_ascii_lowercase()
-                                        .cmp(&b.bundle_id.as_str().to_ascii_lowercase()),
-                                };
-                                let directed = if sort_desc { ord.reverse() } else { ord };
-                                directed.then_with(|| ia.cmp(&ib))
-                            });
-                            for idx in sorted_apps.into_iter().take(180) {
-                                let app = &cache.installed_apps[idx];
-                                let selected = cache.selected_app_idx == Some(idx);
-                                let usage = cache.app_live_usage.get(&app.path);
-                                let is_running = usage
-                                    .is_some_and(|u| u.cpu_percent > 0.0 || u.memory_bytes > 0);
-                                for c in &visible_cols {
-                                    match c.id.as_str() {
-                                        "name" => {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .selectable_label(selected, app.name.as_str())
-                                                    .clicked()
-                                                {
-                                                    inspect_idx = Some(idx);
-                                                }
-                                                if is_running {
-                                                    hig_status_pill(ui, "Running", hig_green(ui));
-                                                }
-                                            });
-                                        }
-                                        "version" => {
-                                            ui.label(app.version.as_str());
-                                        }
-                                        "size" => {
-                                            let sz_str = app.size_bytes.map(format_bytes).unwrap_or_else(|| {
-                                                if plat.is_macos() {
-                                                    "Measuring...".to_string()
-                                                } else {
-                                                    "Unknown".to_string()
-                                                }
-                                            });
-                                            if c.style == ColumnDisplayStyle::HorizontalBar {
-                                                let frac = (app.size_bytes.unwrap_or(0) as f64
-                                                    / max_app_bytes)
-                                                    as f32;
-                                                draw_inline_hbar(ui, frac, &sz_str, accent);
+                            egui::Grid::new("apps_grid")
+                                .num_columns(visible_cols.len().max(1))
+                                .striped(true)
+                                .spacing([7.0, 5.0])
+                                .show(ui, |ui| {
+                                    let cur_sort_col = cache.apps_sort_column;
+                                    let cur_sort_desc = cache.apps_sort_descending;
+                                    for c in &visible_cols {
+                                        if let Some(sc) = AppSortColumn::from_column_id(c.id.as_str())
+                                        {
+                                            let is_active = cur_sort_col == sc;
+                                            let hdr_color = if is_active {
+                                                accent
                                             } else {
-                                                ui.label(sz_str);
+                                                ui.visuals().strong_text_color()
+                                            };
+                                            let inner = ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = SPACE_XS;
+                                                if is_active {
+                                                    let (r, _) = ui.allocate_exact_size(
+                                                        Vec2::new(SPACE_SM, SPACE_XS + 2.0),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    let pts = if cur_sort_desc {
+                                                        vec![
+                                                            r.left_top(),
+                                                            r.right_top(),
+                                                            r.center_bottom(),
+                                                        ]
+                                                    } else {
+                                                        vec![
+                                                            r.left_bottom(),
+                                                            r.right_bottom(),
+                                                            r.center_top(),
+                                                        ]
+                                                    };
+                                                    ui.painter().add(egui::Shape::convex_polygon(
+                                                        pts,
+                                                        hdr_color,
+                                                        Stroke::NONE,
+                                                    ));
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(c.label.as_str())
+                                                            .strong()
+                                                            .color(hdr_color),
+                                                    )
+                                                    .selectable(false),
+                                                );
+                                            });
+                                            let resp = ui
+                                                .interact(
+                                                    inner.response.rect,
+                                                    ui.scope_id().with(("app_hdr", c.id.as_str())),
+                                                    egui::Sense::click(),
+                                                )
+                                                .on_hover_text(
+                                                    "Click to sort column (toggles high-to-low / low-to-high)",
+                                                );
+                                            if resp.clicked() {
+                                                if cache.apps_sort_column == sc {
+                                                    cache.apps_sort_descending =
+                                                        !cache.apps_sort_descending;
+                                                } else {
+                                                    cache.apps_sort_column = sc;
+                                                    cache.apps_sort_descending =
+                                                        sc.default_descending();
+                                                }
                                             }
+                                        } else {
+                                            ui.label(RichText::new(c.label.as_str()).strong());
                                         }
-                                        "cpu" => {
-                                            let cpu_pct = usage.map_or(0.0, |u| u.cpu_percent);
-                                            let lbl = format!("{cpu_pct:.1}%");
-                                            match c.style {
-                                                ColumnDisplayStyle::LineChart => {
-                                                    if let Some(u) = usage {
-                                                        draw_inline_sparkline(
-                                                            ui,
-                                                            &u.cpu_history,
-                                                            false,
-                                                            &lbl,
-                                                            accent,
-                                                        );
-                                                    } else {
-                                                        ui.label(lbl);
-                                                    }
-                                                }
-                                                ColumnDisplayStyle::LineChartScaled100 => {
-                                                    if let Some(u) = usage {
-                                                        draw_inline_sparkline(
-                                                            ui,
-                                                            &u.cpu_history,
-                                                            true,
-                                                            &lbl,
-                                                            accent,
-                                                        );
-                                                    } else {
-                                                        ui.label(lbl);
-                                                    }
-                                                }
-                                                ColumnDisplayStyle::HorizontalBar => {
-                                                    draw_inline_hbar(
-                                                        ui,
-                                                        (cpu_pct / 100.0) as f32,
-                                                        &lbl,
-                                                        accent,
+                                    }
+                                    ui.end_row();
+                                    for idx in sorted_apps.iter().copied().take(180) {
+                                        let app = &cache.installed_apps[idx];
+                                        let selected = cache.selected_app_idx == Some(idx);
+                                        let usage = cache.app_live_usage.get(&app.path);
+                                        let is_running = usage
+                                            .is_some_and(|u| u.cpu_percent > 0.0 || u.memory_bytes > 0);
+                                        for c in &visible_cols {
+                                            match c.id.as_str() {
+                                                "name" => {
+                                                    ui.allocate_ui(
+                                                        Vec2::new(name_col_w, 20.0),
+                                                        |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                let name_max_w = if is_running {
+                                                                    (name_col_w - 64.0).max(102.0)
+                                                                } else {
+                                                                    (name_col_w - 4.0).max(162.0)
+                                                                };
+                                                                ui.allocate_ui(
+                                                                    Vec2::new(name_max_w, 20.0),
+                                                                    |ui| {
+                                                                        let mut lbl = egui::Label::new(
+                                                                            RichText::new(
+                                                                                app.name.as_str(),
+                                                                            )
+                                                                            .color(if selected {
+                                                                                accent
+                                                                            } else {
+                                                                                ui.visuals()
+                                                                                    .text_color()
+                                                                            }),
+                                                                        )
+                                                                        .truncate()
+                                                                        .sense(egui::Sense::click());
+                                                                        if selected {
+                                                                            lbl = lbl.selectable(false);
+                                                                        }
+                                                                        let resp = ui
+                                                                            .add(lbl)
+                                                                            .on_hover_text(
+                                                                                app.name.as_str(),
+                                                                            );
+                                                                        if resp.clicked() {
+                                                                            inspect_idx = Some(idx);
+                                                                        }
+                                                                    },
+                                                                );
+                                                                if is_running {
+                                                                    hig_status_pill(
+                                                                        ui,
+                                                                        "Running",
+                                                                        hig_green(ui),
+                                                                    );
+                                                                }
+                                                            });
+                                                        },
                                                     );
                                                 }
+                                                "version" => {
+                                                    ui.allocate_ui(
+                                                        Vec2::new(50.0, 20.0),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    app.version.as_str(),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(app.version.as_str());
+                                                        },
+                                                    );
+                                                }
+                                                "size" => {
+                                                    let sz_str = app
+                                                        .size_bytes
+                                                        .map(format_bytes)
+                                                        .unwrap_or_else(|| {
+                                                            if plat.is_macos() {
+                                                                "Measuring...".to_string()
+                                                            } else {
+                                                                "Unknown".to_string()
+                                                            }
+                                                        });
+                                                    if c.style == ColumnDisplayStyle::HorizontalBar {
+                                                        let frac = (app.size_bytes.unwrap_or(0)
+                                                            as f64
+                                                            / max_app_bytes)
+                                                            as f32;
+                                                        draw_inline_hbar_w(
+                                                            ui, size_bar_w, frac, &sz_str, accent,
+                                                        );
+                                                    } else {
+                                                        ui.label(sz_str);
+                                                    }
+                                                }
+                                                "cpu" => {
+                                                    let cpu_pct =
+                                                        usage.map_or(0.0, |u| u.cpu_percent);
+                                                    let lbl = format!("{cpu_pct:.1}%");
+                                                    match c.style {
+                                                        ColumnDisplayStyle::LineChart => {
+                                                            if let Some(u) = usage {
+                                                                draw_inline_sparkline_w(
+                                                                    ui,
+                                                                    36.0,
+                                                                    &u.cpu_history,
+                                                                    false,
+                                                                    &lbl,
+                                                                    accent,
+                                                                );
+                                                            } else {
+                                                                ui.label(lbl);
+                                                            }
+                                                        }
+                                                        ColumnDisplayStyle::LineChartScaled100 => {
+                                                            if let Some(u) = usage {
+                                                                draw_inline_sparkline_w(
+                                                                    ui,
+                                                                    36.0,
+                                                                    &u.cpu_history,
+                                                                    true,
+                                                                    &lbl,
+                                                                    accent,
+                                                                );
+                                                            } else {
+                                                                ui.label(lbl);
+                                                            }
+                                                        }
+                                                        ColumnDisplayStyle::HorizontalBar => {
+                                                            draw_inline_hbar_w(
+                                                                ui,
+                                                                32.0,
+                                                                (cpu_pct / 100.0) as f32,
+                                                                &lbl,
+                                                                accent,
+                                                            );
+                                                        }
+                                                        _ => {
+                                                            ui.label(lbl);
+                                                        }
+                                                    }
+                                                }
+                                                "mem" => {
+                                                    let mem_b =
+                                                        usage.map_or(0, |u| u.memory_bytes);
+                                                    let total_ram = cache.hardware.map_or(
+                                                        16_u64 * 1024 * 1024 * 1024,
+                                                        |h| h.total_ram_bytes.max(1),
+                                                    );
+                                                    let lbl = format_bytes(mem_b);
+                                                    if c.style == ColumnDisplayStyle::HorizontalBar {
+                                                        let frac = (mem_b as f64
+                                                            / total_ram as f64)
+                                                            as f32;
+                                                        draw_inline_hbar_w(
+                                                            ui, 30.0, frac, &lbl, accent,
+                                                        );
+                                                    } else {
+                                                        ui.label(lbl);
+                                                    }
+                                                }
+                                                "bundle_id" => {
+                                                    ui.allocate_ui(
+                                                        Vec2::new(150.0, 20.0),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(
+                                                                        app.bundle_id.as_str(),
+                                                                    )
+                                                                    .color(
+                                                                        ui.visuals()
+                                                                            .weak_text_color(),
+                                                                    ),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(app.bundle_id.as_str());
+                                                        },
+                                                    );
+                                                }
+                                                "inspect" => {
+                                                    if ui.small_button("Inspect").clicked() {
+                                                        inspect_idx = Some(idx);
+                                                    }
+                                                }
                                                 _ => {
-                                                    ui.label(lbl);
+                                                    ui.label("-");
                                                 }
                                             }
                                         }
-                                        "mem" => {
-                                            let mem_b = usage.map_or(0, |u| u.memory_bytes);
-                                            let total_ram = cache.hardware.map_or(
-                                                16_u64 * 1024 * 1024 * 1024,
-                                                |h| h.total_ram_bytes.max(1),
-                                            );
-                                            let lbl = format_bytes(mem_b);
-                                            if c.style == ColumnDisplayStyle::HorizontalBar {
-                                                let frac =
-                                                    (mem_b as f64 / total_ram as f64) as f32;
-                                                draw_inline_hbar(ui, frac, &lbl, accent);
-                                            } else {
-                                                ui.label(lbl);
-                                            }
-                                        }
-                                        "bundle_id" => {
-                                            ui.label(
-                                                RichText::new(app.bundle_id.as_str())
-                                                    .color(ui.visuals().weak_text_color()),
-                                            );
-                                        }
-                                        "inspect" => {
-                                            if ui.small_button("Inspect").clicked() {
-                                                inspect_idx = Some(idx);
-                                            }
-                                        }
-                                        _ => {
-                                            ui.label("—");
-                                        }
+                                        ui.end_row();
                                     }
-                                }
-                                ui.end_row();
-                            }
+                                });
                         });
-                });
-        });
-
-        hig_card(&mut cols[1], |ui| {
-            ui.set_min_width(ui.available_width());
-            let (uninst_title, uninst_sub) = match plat {
-                HostPlatform::MacOs => (
-                    "App Footprint & Safe Trash Uninstaller",
-                    "Compare the .app bundle size against ~/Library caches and containers before moving items to Trash.",
-                ),
-                HostPlatform::Windows => (
-                    "App Footprint & Uninstaller",
-                    "Inspect the application install footprint and AppData support files before moving items to Recycle Bin.",
-                ),
-                HostPlatform::Linux => (
-                    "App Footprint & Uninstaller",
-                    "Inspect the application footprint and XDG config/cache files before moving items to Trash.",
-                ),
-            };
-            hig_card_header(
-                ui,
-                uninst_title,
-                uninst_sub,
-                accent,
-            );
-            if let Some(idx) = cache.selected_app_idx
-                && let Some(app) = cache.installed_apps.get(idx).cloned()
-            {
-                let bundle_bytes = app.size_bytes.unwrap_or(0);
-                let selected_related_bytes: u64 = cache
-                    .selected_app_related
-                    .iter()
-                    .filter(|(_, checked)| *checked)
-                    .map(|(r, _)| r.size_bytes)
-                    .sum();
-                let total_footprint = bundle_bytes.saturating_add(selected_related_bytes);
-
-                ui.label(
-                    RichText::new(format!("{} (v{})", app.name, app.version))
-                        .font(FontId::proportional(14.0))
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(format!("{} · {}", app.bundle_id, app.path))
-                        .font(FontId::proportional(11.5))
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(6.0);
-
-                // Visual stacked App vs Support bar
-                let (bar_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width().max(120.0), 14.0),
-                    egui::Sense::hover(),
-                );
-                let painter = ui.painter_at(bar_rect);
-                let track = if ui.visuals().dark_mode {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-                } else {
-                    Color32::from_rgba_unmultiplied(15, 23, 42, 18)
-                };
-                painter.rect_filled(bar_rect, CornerRadius::same(4), track);
-                let denom = (total_footprint.max(1)) as f64;
-                let bundle_w = ((bundle_bytes as f64 / denom) as f32) * bar_rect.width();
-                let lib_w = ((selected_related_bytes as f64 / denom) as f32) * bar_rect.width();
-                let bundle_col = hig_blue(ui);
-                let lib_col = hig_amber(ui);
-                if bundle_w > 0.5 {
-                    painter.rect_filled(
-                        Rect::from_min_size(bar_rect.min, Vec2::new(bundle_w, bar_rect.height())),
-                        CornerRadius::same(3),
-                        bundle_col,
-                    );
                 }
-                if lib_w > 0.5 {
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(bar_rect.min.x + bundle_w, bar_rect.min.y),
-                            Vec2::new(lib_w, bar_rect.height()),
-                        ),
-                        CornerRadius::same(3),
-                        lib_col,
-                    );
-                }
-                ui.add_space(4.0);
-                let (bundle_lbl, support_lbl) = match plat {
-                    HostPlatform::MacOs => ("* .app Bundle", "* ~/Library Support"),
-                    HostPlatform::Windows => ("* Application Size", "* AppData Support"),
-                    HostPlatform::Linux => ("* Package Size", "* XDG Config/Cache"),
+            });
+        } else {
+            hig_card(col_ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let (uninst_title, uninst_sub) = match plat {
+                    HostPlatform::MacOs => (
+                        "App Footprint & Safe Trash Uninstaller",
+                        "Compare the .app bundle size against ~/Library caches and containers before moving items to Trash.",
+                    ),
+                    HostPlatform::Windows => (
+                        "App Footprint & Uninstaller",
+                        "Inspect the application install footprint and AppData support files before moving items to Recycle Bin.",
+                    ),
+                    HostPlatform::Linux => (
+                        "App Footprint & Uninstaller",
+                        "Inspect the application footprint and XDG config/cache files before moving items to Trash.",
+                    ),
                 };
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(
-                        bundle_col,
-                        format!("{bundle_lbl}: {}", format_bytes(bundle_bytes)),
-                    );
-                    ui.colored_label(
-                        lib_col,
-                        format!(
-                            "{support_lbl}: {}",
-                            format_bytes(selected_related_bytes)
-                        ),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Total Reclaimable: {}",
-                            format_bytes(total_footprint)
-                        ))
-                        .strong(),
-                    );
-                });
-                ui.separator();
-
-                egui::ScrollArea::vertical()
-                    .id_salt("app_related_scroll")
-                    .max_height((ui.available_height() - 56.0).max(120.0))
-                    .show(ui, |ui| {
-                        if cache.selected_app_related.is_empty() {
-                            if plat.is_macos() {
-                                ui.label("No matching ~/Library support, cache, or container items found.");
-                                ui.label(
-                                    RichText::new("Tip: If this app uses a sandboxed container under ~/Library/Containers, click 'Open Full Disk Access' above and add Nexus System Monitor so macOS allows reading container sizes.")
-                                        .font(FontId::proportional(12.0))
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            } else {
-                                ui.label("No matching user support or cache directories found.");
-                            }
-                        }
-                        for (rel, checked) in &mut cache.selected_app_related {
-                            ui.checkbox(
-                                checked,
-                                format!(
-                                    "[{}] {} ({})",
-                                    rel.category,
-                                    rel.path,
-                                    format_bytes(rel.size_bytes)
-                                ),
-                            );
-                        }
-                    });
-                ui.separator();
-                let move_btn_label = format!(
-                    "Move App + {} Selected Related to {}",
-                    cache.selected_app_related.iter().filter(|(_, c)| *c).count(),
-                    plat.trash_noun()
-                );
-                let move_btn_tip = match plat {
-                    HostPlatform::MacOs => {
-                        "Moves the .app bundle and checked ~/Library support items to ~/.Trash (recoverable via Finder)."
-                    }
-                    HostPlatform::Windows => {
-                        "Moves the selected application files to the Recycle Bin (recoverable via File Explorer)."
-                    }
-                    HostPlatform::Linux => {
-                        "Moves the selected application files to the user Trash folder."
-                    }
-                };
-                if ui
-                    .button(move_btn_label)
-                    .on_hover_text(move_btn_tip)
-                    .clicked()
+                hig_card_header(ui, uninst_title, uninst_sub, accent);
+                if let Some(idx) = cache.selected_app_idx
+                    && let Some(app) = cache.installed_apps.get(idx).cloned()
                 {
-                    let paths: Vec<PathBuf> = cache
+                    let bundle_bytes = app.size_bytes.unwrap_or(0);
+                    let selected_related_bytes: u64 = cache
                         .selected_app_related
                         .iter()
-                        .filter(|(_, c)| *c)
-                        .map(|(r, _)| PathBuf::from(r.path.as_str()))
-                        .collect();
-                    match uninstall_app_to_trash(&app, &paths) {
-                        Ok(receipt) => {
-                            cache.app_uninstall_status = format!(
-                                "Moved {} item(s) for '{}' to {} ({} failed)",
-                                receipt.trashed_paths.len(),
-                                receipt.app_name,
-                                plat.trash_noun(),
-                                receipt.failed_paths.len()
+                        .filter(|(_, checked)| *checked)
+                        .map(|(r, _)| r.size_bytes)
+                        .sum();
+                    let total_footprint = bundle_bytes.saturating_add(selected_related_bytes);
+
+                    ui.label(
+                        RichText::new(format!("{} (v{})", app.name, app.version))
+                            .font(FontId::proportional(14.0))
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} · {}", app.bundle_id, app.path))
+                            .font(FontId::proportional(TEXT_CAPTION))
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                    ui.add_space(SPACE_XS);
+
+                    // Visual stacked App vs Support bar
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width().max(120.0), 14.0),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(bar_rect);
+                    let track = if ui.visuals().dark_mode {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                    } else {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+                    };
+                    painter.rect_filled(bar_rect, CornerRadius::same(4), track);
+                    let denom = (total_footprint.max(1)) as f64;
+                    let bundle_w = ((bundle_bytes as f64 / denom) as f32) * bar_rect.width();
+                    let lib_w =
+                        ((selected_related_bytes as f64 / denom) as f32) * bar_rect.width();
+                    let bundle_col = hig_blue(ui);
+                    let lib_col = hig_amber(ui);
+                    if bundle_w > 0.5 {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                bar_rect.min,
+                                Vec2::new(bundle_w, bar_rect.height()),
+                            ),
+                            CornerRadius::same(3),
+                            bundle_col,
+                        );
+                    }
+                    if lib_w > 0.5 {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(bar_rect.min.x + bundle_w, bar_rect.min.y),
+                                Vec2::new(lib_w, bar_rect.height()),
+                            ),
+                            CornerRadius::same(3),
+                            lib_col,
+                        );
+                    }
+                    ui.add_space(SPACE_XS);
+                    let (bundle_lbl, support_lbl) = match plat {
+                        HostPlatform::MacOs => ("* .app Bundle", "* ~/Library Support"),
+                        HostPlatform::Windows => ("* Application Size", "* AppData Support"),
+                        HostPlatform::Linux => ("* Package Size", "* XDG Config/Cache"),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            bundle_col,
+                            format!("{bundle_lbl}: {}", format_bytes(bundle_bytes)),
+                        );
+                        ui.colored_label(
+                            lib_col,
+                            format!(
+                                "{support_lbl}: {}",
+                                format_bytes(selected_related_bytes)
+                            ),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Total Reclaimable: {}",
+                                format_bytes(total_footprint)
+                            ))
+                            .strong(),
+                        );
+                    });
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("app_related_scroll")
+                        .auto_shrink([false, true])
+                        .max_height((table_h - 170.0).clamp(120.0, 260.0))
+                        .show(ui, |ui| {
+                            if cache.selected_app_related.is_empty() {
+                                if plat.is_macos() {
+                                    ui.label("No matching ~/Library support, cache, or container items found.");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("Sandboxed container sizes require Full Disk Access:")
+                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                        if ui.small_button("Open Full Disk Access").clicked() {
+                                            open_macos_privacy_pane(
+                                                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    ui.label("No matching user support or cache directories found.");
+                                }
+                            }
+                            for (rel, checked) in &mut cache.selected_app_related {
+                                ui.checkbox(
+                                    checked,
+                                    format!(
+                                        "[{}] {} ({})",
+                                        rel.category,
+                                        rel.path,
+                                        format_bytes(rel.size_bytes)
+                                    ),
+                                );
+                            }
+                        });
+                    ui.separator();
+                    let move_btn_label = format!(
+                        "Move App + {} Selected Related to {}",
+                        cache.selected_app_related.iter().filter(|(_, c)| *c).count(),
+                        plat.trash_noun()
+                    );
+                    let move_btn_tip = match plat {
+                        HostPlatform::MacOs => {
+                            "Moves the .app bundle and checked ~/Library support items to ~/.Trash (recoverable via Finder)."
+                        }
+                        HostPlatform::Windows => {
+                            "Moves the selected application files to the Recycle Bin (recoverable via File Explorer)."
+                        }
+                        HostPlatform::Linux => {
+                            "Moves the selected application files to the user Trash folder."
+                        }
+                    };
+                    if ui
+                        .button(move_btn_label)
+                        .on_hover_text(move_btn_tip)
+                        .clicked()
+                    {
+                        let paths: Vec<PathBuf> = cache
+                            .selected_app_related
+                            .iter()
+                            .filter(|(_, c)| *c)
+                            .map(|(r, _)| PathBuf::from(r.path.as_str()))
+                            .collect();
+                        match uninstall_app_to_trash(&app, &paths) {
+                            Ok(receipt) => {
+                                cache.app_uninstall_status = format!(
+                                    "Moved {} item(s) for '{}' to {} ({} failed)",
+                                    receipt.trashed_paths.len(),
+                                    receipt.app_name,
+                                    plat.trash_noun(),
+                                    receipt.failed_paths.len()
+                                );
+                                cache.selected_app_idx = None;
+                                cache.selected_app_related.clear();
+                                cache.trigger_apps_refresh();
+                            }
+                            Err(err) => {
+                                cache.app_uninstall_status = err;
+                            }
+                        }
+                    }
+                    if plat.is_macos()
+                        && (cache.app_uninstall_status.contains("Operation not permitted")
+                            || cache.app_uninstall_status.contains("permission")
+                            || cache.app_uninstall_status.contains("failed"))
+                    {
+                        ui.add_space(SPACE_XS);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("macOS blocked moving this app:")
+                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .color(hig_amber(ui)),
                             );
-                            cache.selected_app_idx = None;
-                            cache.selected_app_related.clear();
-                            cache.trigger_apps_refresh();
-                        }
-                        Err(err) => {
-                            cache.app_uninstall_status = err;
-                        }
+                            if ui.small_button("Open App Management").clicked() {
+                                open_macos_privacy_pane(
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
+                                );
+                            }
+                        });
                     }
+                } else {
+                    hig_status_pill(ui, "No App Selected", hig_gray(ui));
+                    ui.add_space(SPACE_XS);
+                    let empty_hint = match plat {
+                        HostPlatform::MacOs => {
+                            "Select an application from the list on the left to inspect its bundle size, ~/Library footprint, and Trash uninstall options."
+                        }
+                        HostPlatform::Windows => {
+                            "Select an application from the list on the left to inspect its installation size, AppData footprint, and Recycle Bin options."
+                        }
+                        HostPlatform::Linux => {
+                            "Select an application from the list on the left to inspect its package footprint and Trash options."
+                        }
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(empty_hint).color(ui.visuals().weak_text_color()),
+                        )
+                        .wrap(),
+                    );
                 }
-            } else {
-                let empty_hint = match plat {
-                    HostPlatform::MacOs => {
-                        "Select an application from the list on the left to inspect its bundle size, ~/Library footprint, and Trash uninstall options."
-                    }
-                    HostPlatform::Windows => {
-                        "Select an application from the list on the left to inspect its installation size, AppData footprint, and Recycle Bin options."
-                    }
-                    HostPlatform::Linux => {
-                        "Select an application from the list on the left to inspect its package footprint and Trash options."
-                    }
-                };
-                ui.label(empty_hint);
-            }
-        });
+                if plat.is_macos() {
+                    ui.add_space(SPACE_SM);
+                    egui::CollapsingHeader::new(
+                        RichText::new("macOS Privacy Permissions")
+                            .font(FontId::proportional(TEXT_CAPTION))
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("Full Disk Access")
+                                .on_hover_text(
+                                    "Grant Full Disk Access so Nexus can inspect ~/Library/Containers sizes",
+                                )
+                                .clicked()
+                            {
+                                open_macos_privacy_pane(
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                                );
+                            }
+                            if ui
+                                .small_button("App Management")
+                                .on_hover_text(
+                                    "Grant App Management so Nexus can move protected app bundles to Trash",
+                                )
+                                .clicked()
+                            {
+                                open_macos_privacy_pane(
+                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles",
+                                );
+                            }
+                        });
+                    });
+                }
+            });
+        }
     });
 
     if let Some(idx) = inspect_idx
@@ -4467,107 +6107,70 @@ pub fn draw_drivers_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, accen
     );
 
     let total_ext = cache.drivers.len();
-    let apple_kexts = cache
+    let system_count = cache
         .drivers
         .iter()
-        .filter(|d| d.scope == DriverScope::AppleSystem && d.kind == DriverKind::KernelExtension)
+        .filter(|d| d.scope == DriverScope::AppleSystem)
         .count();
     let third_party_or_dext = cache
         .drivers
         .iter()
         .filter(|d| d.scope == DriverScope::ThirdParty || d.kind == DriverKind::SystemExtension)
         .count();
-    let sip_protected = cache
-        .drivers
-        .iter()
-        .filter(|d| d.scope == DriverScope::AppleSystem)
-        .count();
 
-    draw_hig_kpi_strip(
-        ui,
-        &[
-            HigKpiItem {
-                label: if plat.is_macos() {
-                    "Total Extensions".to_string()
-                } else {
-                    "Total Drivers".to_string()
-                },
-                value: total_ext.to_string(),
-                detail: match plat {
-                    HostPlatform::MacOs => "kextstat + DriverKit inventory".to_string(),
-                    HostPlatform::Windows => "System32\\drivers inventory".to_string(),
-                    HostPlatform::Linux => "/proc/modules inventory".to_string(),
-                },
-                color: accent,
-            },
-            HigKpiItem {
-                label: match plat {
-                    HostPlatform::MacOs => "Apple System Kexts".to_string(),
-                    HostPlatform::Windows => "Windows System Drivers".to_string(),
-                    HostPlatform::Linux => "Built-In Kernel Modules".to_string(),
-                },
-                value: apple_kexts.to_string(),
-                detail: "Built-in OS kernel modules".to_string(),
-                color: hig_blue(ui),
-            },
-            HigKpiItem {
-                label: if plat.is_macos() {
-                    "Third-Party / DriverKit".to_string()
-                } else {
-                    "Loaded / Third-Party".to_string()
-                },
-                value: third_party_or_dext.to_string(),
-                detail: "Active kernel & vendor modules".to_string(),
-                color: hig_amber(ui),
-            },
-            HigKpiItem {
-                label: if plat.is_macos() {
-                    "SIP Protected".to_string()
-                } else {
-                    "System Protected".to_string()
-                },
-                value: sip_protected.to_string(),
-                detail: "Protected OS kernel components".to_string(),
-                color: hig_green(ui),
-            },
-        ],
-    );
-
-    if plat.is_macos() {
-        let _ = draw_permission_guidance_card(
-            ui,
-            "SIP & DriverKit Policy",
-            hig_blue(ui),
-            "Most macOS drivers cannot be unloaded while running",
-            "Apple locks built-in kernel extensions with System Integrity Protection (SIP) and manages DriverKit extensions through System Settings.",
-            &[
-                "Click Open Login Items & Extensions to toggle user-space DriverKit extensions.",
-                "To unload an eligible third-party kext with 0 active dependencies, run:",
-            ],
-            Some("sudo kextunload -b <BundleID>"),
-            Some((
-                "Open Login Items & Extensions",
-                "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
-            )),
-            false,
-            None,
-        );
-    }
     if !cache.driver_refusal_status.is_empty() {
-        ui.add_space(4.0);
-        hig_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(&cache.driver_refusal_status)
-                    .strong()
-                    .color(hig_amber(ui)),
+        if draw_slim_permission_banner(
+            ui,
+            SlimBannerSpec {
+                id_salt: "drivers_refusal",
+                badge: if plat.is_macos() {
+                    "SIP / DriverKit"
+                } else {
+                    "Driver Policy"
+                },
+                badge_color: hig_amber(ui),
+                message: &cache.driver_refusal_status,
+                action_label: if plat.is_macos() {
+                    Some("Open Login Items")
+                } else {
+                    None
+                },
+                copy_cmd: None,
+                accent,
+            },
+            &mut cache.banner_dismissed_drivers,
+        ) {
+            open_macos_privacy_pane(
+                "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
             );
-        });
+        }
+        if !cache.banner_dismissed_drivers {
+            ui.add_space(SPACE_XS);
+        }
     }
-    ui.add_space(8.0);
 
     let q = cache.drivers_filter.trim().to_ascii_lowercase();
     let mut check_refusal_idx: Option<usize> = None;
+    let filtered_indices: Vec<usize> = cache
+        .drivers
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            let matches_q = q.is_empty()
+                || d.name.to_ascii_lowercase().contains(&q)
+                || d.state.as_str().to_ascii_lowercase().contains(&q);
+            let matches_mode = match cache.drivers_filter_mode {
+                DriversFilterMode::All => true,
+                DriversFilterMode::System => d.scope == DriverScope::AppleSystem,
+                DriversFilterMode::ThirdParty => {
+                    d.scope == DriverScope::ThirdParty || d.kind == DriverKind::SystemExtension
+                }
+            };
+            matches_q && matches_mode
+        })
+        .map(|(idx, _)| idx)
+        .take(200)
+        .collect();
 
     hig_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -4576,127 +6179,176 @@ pub fn draw_drivers_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, accen
             ui.add(
                 egui::TextEdit::singleline(&mut cache.drivers_filter)
                     .hint_text("Bundle ID or driver state...")
-                    .desired_width(220.0),
+                    .desired_width(210.0),
             );
+            ui.separator();
+            for (mode, label) in [
+                (DriversFilterMode::All, format!("All ({total_ext})")),
+                (
+                    DriversFilterMode::System,
+                    if plat.is_macos() {
+                        format!("SIP / Apple ({system_count})")
+                    } else {
+                        format!("System ({system_count})")
+                    },
+                ),
+                (
+                    DriversFilterMode::ThirdParty,
+                    if plat.is_macos() {
+                        format!("Third-Party / DriverKit ({third_party_or_dext})")
+                    } else {
+                        format!("Third-Party ({third_party_or_dext})")
+                    },
+                ),
+            ] {
+                if ui
+                    .selectable_label(cache.drivers_filter_mode == mode, label)
+                    .clicked()
+                {
+                    cache.drivers_filter_mode = mode;
+                }
+            }
+            ui.separator();
             if ui.button("Refresh").clicked() {
                 cache.trigger_drivers_refresh();
             }
-            if cache.drivers_loading {
-                hig_status_pill(ui, "Scanning...", hig_blue(ui));
-            }
-        });
-        ui.add_space(6.0);
-
-        egui::ScrollArea::both()
-            .id_salt("drivers_scroll")
-            .max_height((ui.available_height() - 12.0).max(200.0))
-            .show(ui, |ui| {
-                egui::Grid::new("drivers_grid")
-                    .num_columns(7)
-                    .striped(true)
-                    .spacing([12.0, 5.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Classification").strong());
-                        ui.label(RichText::new("Protection / State").strong());
-                        ui.label(RichText::new("Bundle / Driver ID").strong());
-                        ui.label(RichText::new("Version").strong());
-                        ui.label(RichText::new("Deps").strong());
-                        ui.label(RichText::new("Size / Location").strong());
-                        ui.label(RichText::new("Unload Check").strong());
-                        ui.end_row();
-                        for (idx, d) in cache
-                            .drivers
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, d)| {
-                                q.is_empty()
-                                    || d.name.to_ascii_lowercase().contains(&q)
-                                    || d.state.as_str().to_ascii_lowercase().contains(&q)
-                            })
-                            .take(200)
-                        {
-                            let (origin_label, origin_col) = match (d.scope, d.kind, plat) {
-                                (
-                                    DriverScope::AppleSystem,
-                                    DriverKind::KernelExtension,
-                                    HostPlatform::MacOs,
-                                ) => ("Apple System Kext", hig_blue(ui)),
-                                (
-                                    DriverScope::AppleSystem,
-                                    DriverKind::SystemExtension,
-                                    HostPlatform::MacOs,
-                                ) => ("Apple DriverKit", hig_blue(ui)),
-                                (
-                                    DriverScope::ThirdParty,
-                                    DriverKind::SystemExtension,
-                                    HostPlatform::MacOs,
-                                ) => ("Third-Party DriverKit", hig_amber(ui)),
-                                (
-                                    DriverScope::ThirdParty,
-                                    DriverKind::KernelExtension,
-                                    HostPlatform::MacOs,
-                                ) => ("Third-Party Kext", hig_amber(ui)),
-                                (_, _, HostPlatform::Windows) => {
-                                    ("Windows Kernel Driver (.sys)", hig_blue(ui))
-                                }
-                                (_, _, HostPlatform::Linux) => {
-                                    ("Linux Kernel Module", hig_blue(ui))
-                                }
-                            };
-                            hig_status_pill(ui, origin_label, origin_col);
-
-                            let (state_label, state_col) = if d.scope == DriverScope::AppleSystem {
-                                (
-                                    if plat.is_macos() {
-                                        "SIP Protected"
-                                    } else {
-                                        "OS Protected"
-                                    },
-                                    hig_blue(ui),
-                                )
-                            } else if d.state == DriverState::Loaded
-                                || d.state == DriverState::ActivatedEnabled
-                            {
-                                (d.state.as_str(), hig_green(ui))
-                            } else {
-                                (d.state.as_str(), hig_gray(ui))
-                            };
-                            hig_status_pill(ui, state_label, state_col);
-
-                            ui.add_sized([220.0, 20.0], egui::Label::new(d.name.as_str()).truncate())
-                                .on_hover_text(d.name.as_str());
-                            ui.label(d.version.as_str());
-                            ui.label(if d.dependencies.is_empty() {
-                                "—".to_string()
-                            } else {
-                                format!("{}", d.dependencies.len())
-                            });
-                            let loc_str = if d.kind == DriverKind::KernelExtension && d.loaded {
-                                format!("{} ({})", format_bytes(d.size_bytes), d.address)
-                            } else {
-                                d.bundle_path
-                                    .as_deref()
-                                    .unwrap_or(d.address.as_str())
-                                    .to_string()
-                            };
-                            ui.add_sized([180.0, 20.0], egui::Label::new(&loc_str).truncate())
-                                .on_hover_text(loc_str);
-                            if ui
-                                .small_button("Inspect Unload")
-                                .on_hover_text("Explain whether SIP, DriverKit ownership, or dependency links block unloading.")
-                                .clicked()
-                            {
-                                check_refusal_idx = Some(idx);
-                            }
-                            ui.end_row();
-                        }
-                    });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if cache.drivers_loading {
+                    hig_status_pill(ui, "Scanning...", hig_blue(ui));
+                } else {
+                    hig_status_pill(
+                        ui,
+                        &format!("{} of {} drivers", filtered_indices.len(), total_ext),
+                        if filtered_indices.is_empty() {
+                            hig_gray(ui)
+                        } else {
+                            accent
+                        },
+                    );
+                }
             });
+        });
+        ui.add_space(SPACE_SM);
+
+        if cache.drivers.is_empty() && cache.drivers_loading {
+            ui.label(
+                RichText::new("Scanning loaded kernel extensions and drivers...")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else if filtered_indices.is_empty() {
+            ui.label(
+                RichText::new("No drivers match the current filter.")
+                    .color(ui.visuals().weak_text_color()),
+            );
+        } else {
+            egui::ScrollArea::both()
+                .id_salt("drivers_scroll")
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - SPACE_MD).max(200.0))
+                .show(ui, |ui| {
+                    egui::Grid::new("drivers_grid")
+                        .num_columns(7)
+                        .striped(true)
+                        .spacing([12.0, 5.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Classification").strong());
+                            ui.label(RichText::new("Protection / State").strong());
+                            ui.label(RichText::new("Bundle / Driver ID").strong());
+                            ui.label(RichText::new("Version").strong());
+                            ui.label(RichText::new("Deps").strong());
+                            ui.label(RichText::new("Size / Location").strong());
+                            ui.label(RichText::new("Unload Check").strong());
+                            ui.end_row();
+                            for idx in filtered_indices {
+                                let d = &cache.drivers[idx];
+                                let (origin_label, origin_col) = match (d.scope, d.kind, plat) {
+                                    (
+                                        DriverScope::AppleSystem,
+                                        DriverKind::KernelExtension,
+                                        HostPlatform::MacOs,
+                                    ) => ("Apple System Kext", hig_blue(ui)),
+                                    (
+                                        DriverScope::AppleSystem,
+                                        DriverKind::SystemExtension,
+                                        HostPlatform::MacOs,
+                                    ) => ("Apple DriverKit", hig_blue(ui)),
+                                    (
+                                        DriverScope::ThirdParty,
+                                        DriverKind::SystemExtension,
+                                        HostPlatform::MacOs,
+                                    ) => ("Third-Party DriverKit", hig_amber(ui)),
+                                    (
+                                        DriverScope::ThirdParty,
+                                        DriverKind::KernelExtension,
+                                        HostPlatform::MacOs,
+                                    ) => ("Third-Party Kext", hig_amber(ui)),
+                                    (_, _, HostPlatform::Windows) => {
+                                        ("Windows Kernel Driver (.sys)", hig_blue(ui))
+                                    }
+                                    (_, _, HostPlatform::Linux) => {
+                                        ("Linux Kernel Module", hig_blue(ui))
+                                    }
+                                };
+                                hig_status_pill(ui, origin_label, origin_col);
+
+                                let (state_label, state_col) = if d.scope == DriverScope::AppleSystem
+                                {
+                                    (
+                                        if plat.is_macos() {
+                                            "SIP Protected"
+                                        } else {
+                                            "OS Protected"
+                                        },
+                                        hig_blue(ui),
+                                    )
+                                } else if d.state == DriverState::Loaded
+                                    || d.state == DriverState::ActivatedEnabled
+                                {
+                                    (d.state.as_str(), hig_green(ui))
+                                } else {
+                                    (d.state.as_str(), hig_gray(ui))
+                                };
+                                hig_status_pill(ui, state_label, state_col);
+
+                                ui.add_sized(
+                                    [220.0, 20.0],
+                                    egui::Label::new(d.name.as_str()).truncate(),
+                                )
+                                .on_hover_text(d.name.as_str());
+                                ui.label(d.version.as_str());
+                                ui.label(if d.dependencies.is_empty() {
+                                    "-".to_string()
+                                } else {
+                                    format!("{}", d.dependencies.len())
+                                });
+                                let loc_str = if d.kind == DriverKind::KernelExtension && d.loaded {
+                                    format!("{} ({})", format_bytes(d.size_bytes), d.address)
+                                } else {
+                                    d.bundle_path
+                                        .as_deref()
+                                        .unwrap_or(d.address.as_str())
+                                        .to_string()
+                                };
+                                ui.add_sized([180.0, 20.0], egui::Label::new(&loc_str).truncate())
+                                    .on_hover_text(loc_str);
+                                if ui
+                                    .small_button("Inspect Unload")
+                                    .on_hover_text("Explain whether SIP, DriverKit ownership, or dependency links block unloading.")
+                                    .clicked()
+                                {
+                                    check_refusal_idx = Some(idx);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
     });
 
     if let Some(idx) = check_refusal_idx
         && let Some(d) = cache.drivers.get(idx)
     {
+        cache.banner_dismissed_drivers = false;
         cache.driver_refusal_status = driver_unload_refusal(d).unwrap_or_else(|| {
             format!(
                 "Eligible for privileged kextunload -b {} (third-party loaded kext with 0 dependencies).",
@@ -4704,6 +6356,14 @@ pub fn draw_drivers_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, accen
             )
         });
     }
+}
+
+fn is_raw_dvfs_channel(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    up.ends_with("_TRIG")
+        || up.ends_with("_SRAM")
+        || up.contains("DTL")
+        || up.ends_with("CPM")
 }
 
 pub fn draw_power_and_freq_view(
@@ -4743,150 +6403,315 @@ pub fn draw_power_and_freq_view(
         .max(measured_val_f64(&sp.system_power_in_watts))
         .max(20.0);
 
-    ui.columns(2, |cols| {
-        cols[0].vertical(|ui| {
-            hig_card(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                hig_card_header(
-                    ui,
-                    match plat {
-                        HostPlatform::MacOs => "Apple Silicon Power Rails & Clocks",
-                        HostPlatform::Windows => "Processor & GPU Power Rails & Clocks",
-                        HostPlatform::Linux => "System Power Rails & Clocks",
-                    },
-                    match plat {
-                        HostPlatform::MacOs => {
-                            "Live IOReport rail telemetry scaled against total package power draw."
-                        }
-                        HostPlatform::Windows => {
-                            "Live NVML / Win32 power and clock telemetry scaled against active board power draw."
-                        }
-                        HostPlatform::Linux => {
-                            "Live Linux hwmon and sysfs cpufreq telemetry scaled against system power draw."
-                        }
-                    },
-                    accent,
-                );
-                draw_power_rail_row(ui, "CPU Rail", &sp.cpu_watts, max_rail_w, hig_blue(ui));
-                draw_power_rail_row(ui, "GPU Rail", &sp.gpu_watts, max_rail_w, hig_green(ui));
-                if plat.is_macos() {
-                    draw_power_rail_row(
-                        ui,
-                        "Neural Engine (ANE)",
-                        &sp.ane_watts,
-                        max_rail_w,
-                        hig_amber(ui),
-                    );
-                }
-                draw_power_rail_row(ui, "DRAM Rail", &sp.dram_watts, max_rail_w, accent);
-                if plat.is_macos() {
-                    draw_power_rail_row(
-                        ui,
-                        "PMP / SoC Aux",
-                        &sp.pmp_power_watts,
-                        max_rail_w,
-                        hig_gray(ui),
-                    );
-                }
-                draw_power_rail_row(
-                    ui,
-                    "Package / Board Total",
-                    &sp.package_watts,
-                    max_rail_w,
-                    hig_red(ui),
-                );
-                draw_power_rail_row(
-                    ui,
-                    "System Power In",
-                    &sp.system_power_in_watts,
-                    max_rail_w,
-                    accent,
-                );
-
-                ui.add_space(SPACE_SM);
-                ui.label(
-                    RichText::new(if plat.is_macos() {
-                        "DVFS Clocks & SoC Residency"
-                    } else {
-                        "Clock Frequencies & Active Provenance"
-                    })
-                    .strong(),
-                );
-                ui.add_space(SPACE_XS);
-                ui.horizontal_wrapped(|ui| {
-                    if plat.is_macos() {
-                        hig_status_pill(
+    egui::ScrollArea::vertical()
+        .id_salt("power_freq_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            hig_columns_2_equal(
+                ui,
+                "power_freq_split",
+                |left_ui| {
+                    hig_card(left_ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        hig_card_header(
                             ui,
-                            &format!("E-Cluster: {}", sp.e_cluster_mhz.format_with_unit(0, "MHz")),
+                            match plat {
+                                HostPlatform::MacOs => "Apple Silicon Power Rails & Clocks",
+                                HostPlatform::Windows => "Processor & GPU Power Rails & Clocks",
+                                HostPlatform::Linux => "System Power Rails & Clocks",
+                            },
+                            match plat {
+                                HostPlatform::MacOs => {
+                                    "Live IOReport rail telemetry scaled against total package power draw."
+                                }
+                                HostPlatform::Windows => {
+                                    "Live NVML / Win32 power and clock telemetry scaled against active board power draw."
+                                }
+                                HostPlatform::Linux => {
+                                    "Live Linux hwmon and sysfs cpufreq telemetry scaled against system power draw."
+                                }
+                            },
+                            accent,
+                        );
+                        draw_power_rail_row(ui, "CPU Rail", &sp.cpu_watts, max_rail_w, hig_blue(ui));
+                        draw_power_rail_row(
+                            ui,
+                            "GPU Rail",
+                            &sp.gpu_watts,
+                            max_rail_w,
                             hig_green(ui),
                         );
-                        hig_status_pill(
+                        if plat.is_macos() {
+                            draw_power_rail_row(
+                                ui,
+                                "Neural Engine (ANE)",
+                                &sp.ane_watts,
+                                max_rail_w,
+                                hig_amber(ui),
+                            );
+                        }
+                        draw_power_rail_row(ui, "DRAM Rail", &sp.dram_watts, max_rail_w, accent);
+                        if plat.is_macos() {
+                            draw_power_rail_row(
+                                ui,
+                                "PMP / SoC Aux",
+                                &sp.pmp_power_watts,
+                                max_rail_w,
+                                hig_gray(ui),
+                            );
+                        }
+                        draw_power_rail_row(
                             ui,
-                            &format!("P-Cluster: {}", sp.p_cluster_mhz.format_with_unit(0, "MHz")),
-                            hig_blue(ui),
+                            "Package / Board Total",
+                            &sp.package_watts,
+                            max_rail_w,
+                            hig_red(ui),
                         );
-                    } else {
-                        hig_status_pill(
+                        draw_power_rail_row(
                             ui,
-                            &format!("CPU Clock: {}", sp.p_cluster_mhz.format_with_unit(0, "MHz")),
-                            hig_blue(ui),
+                            "System Power In",
+                            &sp.system_power_in_watts,
+                            max_rail_w,
+                            accent,
                         );
-                    }
-                    hig_status_pill(
-                        ui,
-                        &format!("GPU Clock: {}", sp.gpu_clock_mhz.format_with_unit(0, "MHz")),
-                        accent,
-                    );
-                    if plat.is_macos() {
-                        hig_status_pill(
-                            ui,
-                            &format!(
-                                "SoC Floor: {}",
-                                sp.soc_floor_residency_percent.format_with_unit(1, "%")
-                            ),
-                            hig_amber(ui),
-                        );
-                    } else {
-                        hig_status_pill(ui, plat.power_telemetry_badge(), hig_amber(ui));
-                    }
-                });
-                if !sp.cluster_clocks.is_empty() {
-                    ui.add_space(SPACE_SM);
-                    for cluster in &sp.cluster_clocks {
-                        ui.label(format!(
-                            "• {}: {} ({})",
-                            cluster.cluster_name,
-                            cluster.effective_mhz.format_with_unit(0, "MHz"),
-                            cluster.active_residency_percent.format_with_unit(1, "%"),
-                        ));
-                    }
-                }
-            });
 
+                        ui.add_space(SPACE_SM);
+                        ui.label(
+                            RichText::new(if plat.is_macos() {
+                                "DVFS Clocks & SoC Residency"
+                            } else {
+                                "Clock Frequencies & Active Provenance"
+                            })
+                            .strong(),
+                        );
+                        ui.add_space(SPACE_XS);
+                        ui.horizontal_wrapped(|ui| {
+                            if plat.is_macos() {
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "E-Cluster Clock: {} (Active Residency {})",
+                                        sp.e_cluster_mhz.format_with_unit(0, "MHz"),
+                                        sp.e_cluster_active_residency_percent
+                                            .format_with_unit(1, "%")
+                                    ),
+                                    hig_green(ui),
+                                );
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "P-Cluster Clock: {} (Active Residency {})",
+                                        sp.p_cluster_mhz.format_with_unit(0, "MHz"),
+                                        sp.p_cluster_active_residency_percent
+                                            .format_with_unit(1, "%")
+                                    ),
+                                    hig_blue(ui),
+                                );
+                            } else {
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "CPU Clock: {}",
+                                        sp.p_cluster_mhz.format_with_unit(0, "MHz")
+                                    ),
+                                    hig_blue(ui),
+                                );
+                            }
+                            hig_status_pill(
+                                ui,
+                                &format!(
+                                    "GPU Clock: {}",
+                                    sp.gpu_clock_mhz.format_with_unit(0, "MHz")
+                                ),
+                                accent,
+                            );
+                            if plat.is_macos() {
+                                hig_status_pill(
+                                    ui,
+                                    &format!(
+                                        "SoC Floor: {}",
+                                        sp.soc_floor_residency_percent.format_with_unit(1, "%")
+                                    ),
+                                    hig_amber(ui),
+                                );
+                            } else {
+                                hig_status_pill(ui, plat.power_telemetry_badge(), hig_amber(ui));
+                            }
+                        });
+                        if !sp.cluster_clocks.is_empty() {
+                            let mut seen_names: Vec<&str> = Vec::new();
+                            let mut clean_clusters = Vec::new();
+                            let mut raw_clusters = Vec::new();
+                            for cluster in &sp.cluster_clocks {
+                                let name = cluster.cluster_name.as_str();
+                                let is_measured = matches!(
+                                    cluster.effective_mhz.reading,
+                                    MetricReading::Measured { .. }
+                                );
+                                let is_dup = seen_names.contains(&name);
+                                if !is_dup {
+                                    seen_names.push(name);
+                                }
+                                if !is_dup && is_measured && !is_raw_dvfs_channel(name) {
+                                    clean_clusters.push(cluster);
+                                } else {
+                                    raw_clusters.push(cluster);
+                                }
+                            }
+                            if !clean_clusters.is_empty() {
+                                ui.add_space(SPACE_SM);
+                                for cluster in clean_clusters {
+                                    ui.label(format!(
+                                        "• {}: {} · {} active residency",
+                                        cluster.cluster_name,
+                                        cluster.effective_mhz.format_with_unit(0, "MHz"),
+                                        cluster.active_residency_percent.format_with_unit(1, "%"),
+                                    ));
+                                }
+                            }
+                            if !raw_clusters.is_empty() {
+                                ui.add_space(SPACE_XS);
+                                egui::CollapsingHeader::new("Raw DVFS Channels")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        for cluster in raw_clusters {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "• {}: {} · {} active residency",
+                                                    cluster.cluster_name,
+                                                    cluster.effective_mhz.format_with_unit(0, "MHz"),
+                                                    cluster
+                                                        .active_residency_percent
+                                                        .format_with_unit(1, "%"),
+                                                ))
+                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                .color(ui.visuals().weak_text_color()),
+                                            );
+                                        }
+                                    });
+                            }
+                        }
+                    });
+                },
+                |right_ui| {
+                    hig_card(right_ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        hig_card_header(
+                            ui,
+                            "Guided Performance Profiles",
+                            "Apply reversible process scheduling presets or restore prior nice priorities.",
+                            accent,
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Active Profile:").strong());
+                            if let Some(name) = perf_profiles.active_profile_name() {
+                                hig_status_pill(ui, name, hig_green(ui));
+                            } else {
+                                hig_status_pill(ui, "None", hig_gray(ui));
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Pending Restores: {}",
+                                    perf_profiles.pending_restores.len()
+                                ))
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                        ui.add_space(SPACE_SM);
+
+                        for idx in 0..perf_profiles.profiles.len() {
+                            let p_id = perf_profiles.profiles[idx].id.clone();
+                            let p_name = perf_profiles.profiles[idx].name.clone();
+                            let p_desc = perf_profiles.profiles[idx].description.clone();
+                            let is_active = perf_profiles
+                                .active_profile_id
+                                .as_ref()
+                                .is_some_and(|cur| cur.as_str() == p_id.as_str());
+
+                            egui::Frame::new()
+                                .fill(ui.visuals().faint_bg_color)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if is_active {
+                                        accent
+                                    } else {
+                                        ui.visuals().widgets.noninteractive.bg_stroke.color
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(SPACE_MD as i8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(p_name.as_str()).strong());
+                                        if is_active {
+                                            hig_status_pill(ui, "Active", hig_green(ui));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if is_active {
+                                                    if ui.button("Deactivate & Restore").clicked() {
+                                                        let res = perf_profiles.deactivate(snap);
+                                                        *status_out = format!(
+                                                            "Deactivated profile '{}': restored {} receipts",
+                                                            p_name,
+                                                            res.len()
+                                                        );
+                                                    }
+                                                } else if ui.button("Activate").clicked() {
+                                                    match perf_profiles.activate(
+                                                        p_id.as_str(),
+                                                        snap,
+                                                        1_700_000_000_000,
+                                                    ) {
+                                                        Ok(evs) => {
+                                                            *status_out = format!(
+                                                                "Activated profile '{}': {} process overrides queued",
+                                                                p_name,
+                                                                evs.len()
+                                                            );
+                                                        }
+                                                        Err(e) => {
+                                                            *status_out = format!(
+                                                                "Profile activation refused: {e}"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.label(
+                                        RichText::new(p_desc.as_str())
+                                            .font(FontId::proportional(TEXT_CAPTION))
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                });
+                            ui.add_space(SPACE_SM);
+                        }
+                    });
+                },
+            );
             ui.add_space(SPACE_MD);
             hig_card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        hig_card_header(
-                            ui,
-                            if plat.is_macos() {
-                                "Sleep Prevention (caffeinate -di)"
-                            } else {
-                                "System Sleep & Idle Prevention"
-                            },
-                            "Prevents your display and system from sleeping during long builds or recordings.",
-                            accent,
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if *sleep_preventing {
-                            hig_status_pill(ui, "Awake Locked", hig_green(ui));
-                        } else {
-                            hig_status_pill(ui, "Normal Sleep", hig_gray(ui));
-                        }
-                    });
-                });
+                let (sleep_lbl, sleep_col) = if *sleep_preventing {
+                    ("Awake Locked", hig_green(ui))
+                } else {
+                    ("Normal Sleep", hig_gray(ui))
+                };
+                hig_card_header_with_pill(
+                    ui,
+                    if plat.is_macos() {
+                        "Sleep Prevention (caffeinate -di)"
+                    } else {
+                        "System Sleep & Idle Prevention"
+                    },
+                    "Prevents your display and system from sleeping during long builds or recordings.",
+                    sleep_lbl,
+                    sleep_col,
+                );
                 ui.checkbox(
                     sleep_preventing,
                     match plat {
@@ -4898,110 +6723,291 @@ pub fn draw_power_and_freq_view(
                     },
                 );
             });
+            ui.add_space(12.0);
         });
+}
 
-        hig_card(&mut cols[1], |ui| {
-            ui.set_min_width(ui.available_width());
-            hig_card_header(
-                ui,
-                "Guided Performance Profiles",
-                "Apply reversible process scheduling presets or restore prior nice priorities.",
-                accent,
-            );
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Active Profile:").strong());
-                if let Some(name) = perf_profiles.active_profile_name() {
-                    hig_status_pill(ui, name, hig_green(ui));
-                } else {
-                    hig_status_pill(ui, "None", hig_gray(ui));
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "Pending Restores: {}",
-                        perf_profiles.pending_restores.len()
-                    ))
-                    .color(ui.visuals().weak_text_color()),
-                );
-            });
-            ui.add_space(SPACE_SM);
+/// Applies a curated [`CrystalGlassPreset`] to `theme`, clears any custom preset override,
+/// and syncs `color_wheel` to the preset's accent metadata.
+pub fn apply_curated_theme_preset(
+    theme: &mut ThemeEngine,
+    color_wheel: &mut ColorWheelState,
+    preset: CrystalGlassPreset,
+) {
+    let meta = preset.metadata();
+    theme.glass_preset = preset;
+    theme.custom_preset = None;
+    color_wheel.sync_from_meta(&meta);
+}
 
-            for idx in 0..perf_profiles.profiles.len() {
-                let p_id = perf_profiles.profiles[idx].id.clone();
-                let p_name = perf_profiles.profiles[idx].name.clone();
-                let p_desc = perf_profiles.profiles[idx].description.clone();
-                let is_active = perf_profiles
-                    .active_profile_id
-                    .as_ref()
-                    .is_some_and(|cur| cur.as_str() == p_id.as_str());
-
-                egui::Frame::new()
-                    .fill(ui.visuals().faint_bg_color)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if is_active {
-                            accent
-                        } else {
-                            ui.visuals().widgets.noninteractive.bg_stroke.color
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(SPACE_MD as i8))
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(p_name.as_str()).strong());
-                            if is_active {
-                                hig_status_pill(ui, "Active", hig_green(ui));
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if is_active {
-                                        if ui.button("Deactivate & Restore").clicked() {
-                                            let res = perf_profiles.deactivate(snap);
-                                            *status_out = format!(
-                                                "Deactivated profile '{}': restored {} receipts",
-                                                p_name,
-                                                res.len()
-                                            );
-                                        }
-                                    } else if ui.button("Activate").clicked() {
-                                        match perf_profiles.activate(
-                                            p_id.as_str(),
-                                            snap,
-                                            1_700_000_000_000,
-                                        ) {
-                                            Ok(evs) => {
-                                                *status_out = format!(
-                                                    "Activated profile '{}': {} process overrides queued",
-                                                    p_name,
-                                                    evs.len()
-                                                );
-                                            }
-                                            Err(e) => {
-                                                *status_out =
-                                                    format!("Profile activation refused: {e}");
-                                            }
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        ui.label(
-                            RichText::new(p_desc.as_str())
-                                .font(FontId::proportional(TEXT_CAPTION))
-                                .color(ui.visuals().weak_text_color()),
-                        );
-                    });
-                ui.add_space(SPACE_SM);
+/// Renders the scrollable curated theme preset list with accent color swatches.
+/// Returns `true` if the user selected a preset.
+pub fn draw_curated_theme_presets_list(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    max_height: f32,
+    theme: &mut ThemeEngine,
+    color_wheel: &mut ColorWheelState,
+) -> bool {
+    let mut changed = false;
+    egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .max_height(max_height)
+        .show(ui, |ui| {
+            for p in CrystalGlassPreset::ALL {
+                let meta = p.metadata();
+                let sw = srgb_to_color32(meta.accent_srgb);
+                let is_active = theme.glass_preset == p && theme.custom_preset.is_none();
+                ui.horizontal(|ui| {
+                    let (r, _) =
+                        ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, CornerRadius::same(3), sw);
+                    if ui
+                        .selectable_label(is_active, format!("{} ({})", meta.name, meta.accent_hex))
+                        .clicked()
+                    {
+                        apply_curated_theme_preset(theme, color_wheel, p);
+                        changed = true;
+                    }
+                });
             }
         });
+    changed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    PopoutAndDisplay,
+    AutomationAndAlerts,
+    RemoteAndUpdates,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 4] = [
+        Self::Appearance,
+        Self::PopoutAndDisplay,
+        Self::AutomationAndAlerts,
+        Self::RemoteAndUpdates,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::PopoutAndDisplay => "Popout & Display",
+            Self::AutomationAndAlerts => "Automation & Alerts",
+            Self::RemoteAndUpdates => "Remote & Updates",
+        }
+    }
+}
+
+/// Centers a single readable column up to `max_width` inside the available width.
+pub fn centered_settings_column(
+    ui: &mut egui::Ui,
+    max_width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let avail = ui.available_width().max(240.0);
+    let col_w = avail.min(max_width);
+    let side_pad = ((avail - col_w) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        if side_pad > 0.0 {
+            ui.add_space(side_pad);
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(col_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_width(col_w);
+                ui.set_max_width(col_w);
+                add_contents(ui);
+            },
+        );
     });
+}
+
+/// Renders one Settings row with a left-aligned label and right-aligned control(s).
+pub fn settings_row(ui: &mut egui::Ui, label: &str, control: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(label).font(FontId::proportional(TEXT_BODY)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.horizontal(|ui| control(ui));
+        });
+    });
+    ui.add_space(2.0);
+}
+
+/// Renders one Settings row with a title, secondary subtitle, and right-aligned control(s).
+pub fn settings_row_with_subtitle(
+    ui: &mut egui::Ui,
+    label: &str,
+    subtitle: &str,
+    control: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - 48.0).max(160.0));
+            ui.label(RichText::new(label).font(FontId::proportional(TEXT_BODY)));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(subtitle)
+                        .font(FontId::proportional(TEXT_CAPTION))
+                        .color(ui.visuals().weak_text_color()),
+                )
+                .wrap(),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.horizontal(|ui| control(ui));
+        });
+    });
+    ui.add_space(2.0);
+}
+
+/// Renders the sidebar-footer `"Colors / Themes"` button and its compact appearance popover.
+/// Returns `true` when any theme control changed.
+pub fn draw_colors_themes_button(
+    ui: &mut egui::Ui,
+    theme: &mut ThemeEngine,
+    color_wheel: &mut ColorWheelState,
+    last_tint_mode: &mut DisplayMode,
+    accent: Color32,
+) -> bool {
+    let mut changed = false;
+    let (response, _) = egui::containers::menu::MenuButton::new("Colors / Themes")
+        .config(
+            egui::containers::menu::MenuConfig::new()
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+        )
+        .ui(ui, |ui| {
+            ui.set_min_width(270.0);
+            ui.set_max_width(300.0);
+
+            ui.label(RichText::new("Theme Preset").strong());
+            if let Some(custom) = &theme.custom_preset {
+                ui.label(
+                    RichText::new(format!("Active: {} (Custom)", custom.name))
+                        .small()
+                        .color(accent),
+                );
+            }
+            if draw_curated_theme_presets_list(
+                ui,
+                "footer_themes_presets_list",
+                165.0,
+                theme,
+                color_wheel,
+            ) {
+                changed = true;
+            }
+
+            ui.separator();
+            ui.label(RichText::new("Display Mode").strong());
+            let is_tint = !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(theme.display_mode == DisplayMode::Color, "Color")
+                    .clicked()
+                {
+                    theme.display_mode = DisplayMode::Color;
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(theme.display_mode == DisplayMode::Mono, "Mono")
+                    .clicked()
+                {
+                    theme.display_mode = DisplayMode::Mono;
+                    changed = true;
+                }
+                if ui.selectable_label(is_tint, "Tint").clicked() {
+                    theme.display_mode = *last_tint_mode;
+                    changed = true;
+                }
+            });
+            if is_tint {
+                ui.horizontal_wrapped(|ui| {
+                    for tint in [
+                        DisplayMode::Green,
+                        DisplayMode::Amber,
+                        DisplayMode::Blue,
+                        DisplayMode::Red,
+                        DisplayMode::Purple,
+                    ] {
+                        if ui
+                            .selectable_label(theme.display_mode == tint, tint.title())
+                            .clicked()
+                        {
+                            theme.display_mode = tint;
+                            *last_tint_mode = tint;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.label(RichText::new("VFD Color").strong());
+            ui.horizontal_wrapped(|ui| {
+                for (vc, label) in [
+                    (VfdTextColor::Automatic, "Auto"),
+                    (VfdTextColor::Amber, "Amber"),
+                    (VfdTextColor::Green, "Green"),
+                    (VfdTextColor::Blue, "Cyan"),
+                ] {
+                    if ui
+                        .selectable_label(theme.vfd_text_color == vc, label)
+                        .clicked()
+                    {
+                        theme.vfd_text_color = vc;
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Saturation");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut theme.display_saturation, 0.0..=1.5)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut theme.visual_bloom, "Visual Bloom").changed() {
+                    changed = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            theme.visual_bloom,
+                            egui::Slider::new(&mut theme.visual_bloom_level, 1..=11),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            });
+        });
+    response.on_hover_text("Quick theme preset, display mode, VFD color, saturation, and bloom");
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_settings_view(
     ui: &mut egui::Ui,
+    active_tab: &mut SettingsTab,
     theme: &mut ThemeEngine,
     color_wheel: &mut ColorWheelState,
     saved_custom_presets: &mut Vec<ThemePresetMetadata>,
@@ -5021,24 +7027,46 @@ pub fn draw_settings_view(
     tokio_handle: &tokio::runtime::Handle,
     status_out: &mut String,
     accent: Color32,
-    chrome: &mut dyn FnMut(&mut egui::Ui, &mut ThemeEngine),
-    extra: &mut dyn FnMut(&mut egui::Ui, &mut ThemeEngine),
+    popout_display: &mut dyn FnMut(&mut egui::Ui, &mut ThemeEngine),
+    automation_extra: &mut dyn FnMut(&mut egui::Ui),
+    updates: &mut dyn FnMut(&mut egui::Ui),
 ) -> bool {
     let mut dirty = false;
-    hig_view_header(
-        ui,
-        "Settings & Appearance",
-        "Customize themes, accent colors, background automation, alert thresholds, and encrypted companion remote streaming.",
-        accent,
-    );
+
+    centered_settings_column(ui, 640.0, |ui| {
+        hig_view_header(
+            ui,
+            "Settings",
+            "Customize appearance, popout display, automation rules, alerts, and remote updates.",
+            accent,
+        );
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    for tab in SettingsTab::ALL {
+                        if ui
+                            .selectable_label(*active_tab == tab, tab.label())
+                            .clicked()
+                        {
+                            *active_tab = tab;
+                        }
+                    }
+                });
+            });
+        ui.add_space(SPACE_SM);
+    });
 
     egui::ScrollArea::vertical()
         .id_salt("settings_view_scroll")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            chrome(ui, theme);
-            ui.columns(2, |cols| {
-                cols[0].vertical(|ui| {
-                    // Card 1: Appearance & 20 Curated Themes
+            centered_settings_column(ui, 640.0, |ui| match *active_tab {
+                SettingsTab::Appearance => {
                     hig_card(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         let lum = theme.luminance_analyzer.current_luminance;
@@ -5046,7 +7074,7 @@ pub fn draw_settings_view(
                         hig_card_header(
                             ui,
                             &format!(
-                                "Appearance & {} Curated Themes",
+                                "Theme & Visual Effects ({} Presets)",
                                 CrystalGlassPreset::ALL.len()
                             ),
                             &format!(
@@ -5055,63 +7083,61 @@ pub fn draw_settings_view(
                             ),
                             accent,
                         );
-                        if ui
-                            .checkbox(
-                                &mut theme.use_crystal_glass_backdrop,
-                                "Enable Crystal-Glass Backdrop",
-                            )
-                            .changed()
-                        {
-                            dirty = true;
+                        settings_row(ui, "Crystal-Glass Backdrop", |ui| {
+                            if ui
+                                .checkbox(&mut theme.use_crystal_glass_backdrop, "")
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                        settings_row(ui, "Visual Bloom (VFD Phosphor & Trace Glow)", |ui| {
+                            if ui.checkbox(&mut theme.visual_bloom, "").changed() {
+                                dirty = true;
+                            }
+                        });
+                        if theme.visual_bloom {
+                            settings_row(ui, "Bloom Level", |ui| {
+                                if ui
+                                    .add(egui::Slider::new(&mut theme.visual_bloom_level, 1..=11))
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                            });
                         }
-                        if ui
-                            .checkbox(
-                                &mut theme.visual_bloom,
-                                "Visual Bloom (VFD Phosphor & Trace Glow)",
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if theme.visual_bloom
-                            && ui
+                        settings_row(ui, "Display Saturation", |ui| {
+                            if ui
                                 .add(
-                                    egui::Slider::new(&mut theme.visual_bloom_level, 1..=11)
-                                        .text("Bloom Level"),
+                                    egui::Slider::new(&mut theme.display_saturation, 0.0..=1.5)
+                                        .fixed_decimals(2),
                                 )
                                 .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut theme.display_saturation, 0.0..=1.5)
-                                    .text("Display Saturation"),
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut theme.smooth_graph_curves,
-                                "Smooth Graph Curves (Cubic Bezier)",
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut theme.high_frequency_visuals,
-                                "High-Frequency Visuals (60 Hz Frame Pacing)",
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Density");
+                            {
+                                dirty = true;
+                            }
+                        });
+                        settings_row(ui, "Smooth Graph Curves (Cubic Bezier)", |ui| {
+                            if ui.checkbox(&mut theme.smooth_graph_curves, "").changed() {
+                                dirty = true;
+                            }
+                        });
+                        settings_row(ui, "High-Frequency Visuals (60 Hz Frame Pacing)", |ui| {
+                            if ui.checkbox(&mut theme.high_frequency_visuals, "").changed() {
+                                dirty = true;
+                            }
+                        });
+                        settings_row_with_subtitle(
+                            ui,
+                            "Smooth 60 Hz graph scrolling",
+                            "Continuously animates time-series graphs between 1 Hz updates (off by default to save CPU).",
+                            |ui| {
+                                if ui.checkbox(&mut theme.smooth_graph_scrolling, "").changed() {
+                                    dirty = true;
+                                }
+                            },
+                        );
+                        settings_row(ui, "Density", |ui| {
                             for d in crate::theme::Density::ALL {
                                 if ui
                                     .selectable_label(theme.density == d, d.label())
@@ -5126,194 +7152,181 @@ pub fn draw_settings_view(
                                 }
                             }
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(SPACE_XS);
+                        ui.separator();
+                        ui.add_space(SPACE_XS);
                         ui.label(RichText::new("Curated Theme Presets").strong());
-                        egui::ScrollArea::vertical()
-                            .id_salt("presets_list")
-                            .max_height(175.0)
-                            .show(ui, |ui| {
-                                for p in CrystalGlassPreset::ALL {
-                                    let meta = p.metadata();
-                                    let sw = srgb_to_color32(meta.accent_srgb);
-                                    ui.horizontal(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(
-                                            Vec2::new(12.0, 12.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(r, CornerRadius::same(3), sw);
-                                        if ui
-                                            .selectable_label(
-                                                theme.glass_preset == p
-                                                    && theme.custom_preset.is_none(),
-                                                format!("{} ({})", meta.name, meta.accent_hex),
-                                            )
-                                            .clicked()
-                                        {
-                                            theme.glass_preset = p;
-                                            theme.custom_preset = None;
-                                            color_wheel.sync_from_meta(&meta);
-                                            dirty = true;
-                                        }
-                                    });
-                                }
-                            });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Card 2: Interactive Color Wheel & Custom Preset Studio + Collapsible JSON
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        if draw_hsv_color_wheel(
+                        if draw_curated_theme_presets_list(
                             ui,
+                            "presets_list",
+                            185.0,
                             theme,
                             color_wheel,
-                            saved_custom_presets,
-                            preset_json_buf,
-                            status_out,
-                            accent,
                         ) {
                             dirty = true;
                         }
-                        ui.add_space(6.0);
-                        egui::CollapsingHeader::new("Advanced JSON Import / Export")
+                    });
+
+                    ui.add_space(SPACE_SM);
+
+                    hig_card(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        egui::CollapsingHeader::new("Custom Theme Studio (HSV Wheel & JSON)")
                             .default_open(false)
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if ui.button("Export Preset JSON").clicked()
-                                        && let Ok(j) = theme.export_active_preset_json()
-                                    {
-                                        *preset_json_buf = j;
-                                        *status_out =
-                                            "Exported active theme preset to JSON box.".to_string();
-                                    }
-                                    if ui.button("Import Custom Preset JSON").clicked() {
-                                        match theme.import_custom_preset_json(preset_json_buf) {
-                                            Ok(m) => {
-                                                color_wheel.sync_from_meta(&m);
+                                if draw_hsv_color_wheel(
+                                    ui,
+                                    theme,
+                                    color_wheel,
+                                    saved_custom_presets,
+                                    preset_json_buf,
+                                    status_out,
+                                    accent,
+                                ) {
+                                    dirty = true;
+                                }
+                                ui.add_space(6.0);
+                                egui::CollapsingHeader::new("Advanced JSON Import / Export")
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui.button("Export Preset JSON").clicked()
+                                                && let Ok(j) = theme.export_active_preset_json()
+                                            {
+                                                *preset_json_buf = j;
                                                 *status_out =
-                                                    format!("Imported custom preset '{}'", m.name);
-                                                dirty = true;
+                                                    "Exported active theme preset to JSON box."
+                                                        .to_string();
                                             }
-                                            Err(e) => {
-                                                *status_out = format!("Invalid preset JSON: {e}");
+                                            if ui.button("Import Custom Preset JSON").clicked() {
+                                                match theme
+                                                    .import_custom_preset_json(preset_json_buf)
+                                                {
+                                                    Ok(m) => {
+                                                        color_wheel.sync_from_meta(&m);
+                                                        *status_out = format!(
+                                                            "Imported custom preset '{}'",
+                                                            m.name
+                                                        );
+                                                        dirty = true;
+                                                    }
+                                                    Err(e) => {
+                                                        *status_out =
+                                                            format!("Invalid preset JSON: {e}");
+                                                    }
+                                                }
                                             }
-                                        }
-                                    }
-                                });
-                                ui.add(
-                                    egui::TextEdit::multiline(preset_json_buf)
-                                        .desired_rows(4)
-                                        .desired_width(f32::INFINITY),
-                                );
+                                        });
+                                        ui.add(
+                                            egui::TextEdit::multiline(preset_json_buf)
+                                                .desired_rows(4)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    });
                             });
                     });
-                });
-
-                cols[1].vertical(|ui| {
-                    // Card 3: Automation, Quiet Hours & Alert Thresholds
+                }
+                SettingsTab::PopoutAndDisplay => {
+                    popout_display(ui, theme);
+                }
+                SettingsTab::AutomationAndAlerts => {
                     hig_card(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         hig_card_header(
                             ui,
-                            "Automation, Quiet Hours & Alert Thresholds",
-                            "Control automatic background throttling, notification suppression windows, and alert triggers.",
+                            "Quiet Hours & Background Automation",
+                            "Control automatic background throttling and notification suppression windows.",
                             accent,
                         );
-                        ui.horizontal(|ui| {
-                            if ui
-                                .checkbox(&mut quiet_hours.enabled, "Enable Quiet Hours Window")
-                                .changed()
-                            {
-                                dirty = true;
-                            }
+                        settings_row(ui, "Quiet Hours Window", |ui| {
                             if quiet_hours.is_active() {
                                 hig_status_pill(ui, "Quiet Active", hig_blue(ui));
                             } else {
                                 hig_status_pill(ui, "Inactive", hig_gray(ui));
                             }
+                            if ui.checkbox(&mut quiet_hours.enabled, "").changed() {
+                                dirty = true;
+                            }
                         });
-                        ui.horizontal(|ui| {
-                            ui.label("Start (HH:MM):");
+                        settings_row(ui, "Window (Start / End HH:MM)", |ui| {
                             let mut s = quiet_hours.start_hhmm.to_string();
                             if ui
-                                .add(egui::TextEdit::singleline(&mut s).desired_width(60.0))
+                                .add(egui::TextEdit::singleline(&mut s).desired_width(58.0))
                                 .changed()
                             {
                                 quiet_hours.start_hhmm = CompactString::from(s);
                                 dirty = true;
                             }
-                            ui.label("End (HH:MM):");
+                            ui.label("to");
                             let mut e = quiet_hours.end_hhmm.to_string();
                             if ui
-                                .add(egui::TextEdit::singleline(&mut e).desired_width(60.0))
+                                .add(egui::TextEdit::singleline(&mut e).desired_width(58.0))
                                 .changed()
                             {
                                 quiet_hours.end_hhmm = CompactString::from(e);
                                 dirty = true;
                             }
                         });
-                        ui.separator();
-                        if ui
-                            .checkbox(
-                                &mut autobalance.enabled,
-                                "Auto-Balance High-CPU Processes (>80% CPU lowered to nice +10)",
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut idle_throttle.enabled,
-                                "Throttle Idle Background Processes (nice +19)",
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        ui.separator();
-                        if ui
-                            .add(
-                                egui::Slider::new(alerts_cpu_thresh, 20.0..=100.0)
-                                    .text("CPU Alert %"),
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(alerts_mem_thresh, 20.0..=100.0)
-                                    .text("Memory Alert %"),
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(alerts_temp_thresh, 40.0..=115.0)
-                                    .text("Thermal Alert C"),
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(alerts_disk_thresh, 50.0..=99.0)
-                                    .text("Disk Alert %"),
-                            )
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Webhook URL:");
+                        settings_row(ui, "Auto-Balance High-CPU (>80% CPU to nice +10)", |ui| {
+                            if ui.checkbox(&mut autobalance.enabled, "").changed() {
+                                dirty = true;
+                            }
+                        });
+                        settings_row(ui, "Throttle Idle Background (nice +19)", |ui| {
+                            if ui.checkbox(&mut idle_throttle.enabled, "").changed() {
+                                dirty = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(SPACE_SM);
+
+                    hig_card(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        hig_card_header(
+                            ui,
+                            "Alert Thresholds & Webhook",
+                            "Configure resource warning thresholds and optional outbound alert delivery.",
+                            accent,
+                        );
+                        settings_row(ui, "CPU Alert %", |ui| {
+                            if ui
+                                .add(egui::Slider::new(alerts_cpu_thresh, 20.0..=100.0))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                        settings_row(ui, "Memory Alert %", |ui| {
+                            if ui
+                                .add(egui::Slider::new(alerts_mem_thresh, 20.0..=100.0))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                        settings_row(ui, "Thermal Alert C", |ui| {
+                            if ui
+                                .add(egui::Slider::new(alerts_temp_thresh, 40.0..=115.0))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                        settings_row(ui, "Disk Alert %", |ui| {
+                            if ui
+                                .add(egui::Slider::new(alerts_disk_thresh, 50.0..=99.0))
+                                .changed()
+                            {
+                                dirty = true;
+                            }
+                        });
+                        settings_row(ui, "Webhook URL", |ui| {
+                            let w = (ui.available_width() * 0.45).clamp(180.0, 280.0);
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(alerts_webhook_buf)
+                                        .desired_width(w)
                                         .hint_text("https://hooks.example.com/nexus"),
                                 )
                                 .changed()
@@ -5321,53 +7334,82 @@ pub fn draw_settings_view(
                                 dirty = true;
                             }
                         });
+                        ui.add_space(SPACE_XS);
                         ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "Recent Alerts: {} · Active Rules: {} · Stored History Rows: {}",
-                                runtime_state.recent_alerts.len(),
-                                runtime_state.active_rule_triggers.len(),
-                                runtime_state.storage_rows_written
-                            ))
-                            .font(FontId::proportional(11.5))
-                            .color(ui.visuals().weak_text_color()),
-                        );
-                        for al in runtime_state.recent_alerts.iter().rev().take(4) {
-                            ui.label(format!(
-                                "• {}: {:.1} >= {:.1} (Quiet Hours suppressed: {})",
-                                al.metric_name,
-                                al.measured_value,
-                                al.threshold,
-                                al.suppressed_by_quiet_hours
-                            ));
+                        ui.add_space(SPACE_XS);
+                        ui.horizontal_wrapped(|ui| {
+                            hig_status_pill(
+                                ui,
+                                &format!("Recent Alerts: {}", runtime_state.recent_alerts.len()),
+                                if runtime_state.recent_alerts.is_empty() {
+                                    hig_green(ui)
+                                } else {
+                                    hig_amber(ui)
+                                },
+                            );
+                            hig_status_pill(
+                                ui,
+                                &format!(
+                                    "Active Rules: {}",
+                                    runtime_state.active_rule_triggers.len()
+                                ),
+                                hig_blue(ui),
+                            );
+                            hig_status_pill(
+                                ui,
+                                &format!(
+                                    "Stored History Rows: {}",
+                                    runtime_state.storage_rows_written
+                                ),
+                                hig_gray(ui),
+                            );
+                        });
+                        if runtime_state.recent_alerts.is_empty() {
+                            ui.add_space(SPACE_XS);
+                            ui.label(
+                                RichText::new("No recent threshold alerts recorded.")
+                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        } else {
+                            ui.add_space(SPACE_XS);
+                            for al in runtime_state.recent_alerts.iter().rev().take(4) {
+                                ui.label(format!(
+                                    "• {}: {:.1} >= {:.1}{}",
+                                    al.metric_name,
+                                    al.measured_value,
+                                    al.threshold,
+                                    if al.suppressed_by_quiet_hours {
+                                        " (suppressed by Quiet Hours)"
+                                    } else {
+                                        ""
+                                    }
+                                ));
+                            }
                         }
                     });
 
-                    ui.add_space(10.0);
-
-                    // Card 4: Companion Remote Server (Bonjour & ChaCha20-Poly1305)
+                    ui.add_space(SPACE_SM);
+                    automation_extra(ui);
+                }
+                SettingsTab::RemoteAndUpdates => {
                     hig_card(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                hig_card_header(
-                                    ui,
-                                    "Companion Remote Server",
-                                    &format!(
-                                        "Bonjour ({BONJOUR_SERVICE_TYPE}, Port {DEFAULT_REMOTE_PORT}) · ChaCha20-Poly1305 encrypted telemetry"
-                                    ),
-                                    accent,
-                                );
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                                if remote_server.is_some() {
-                                    hig_status_pill(ui, "Active", hig_green(ui));
-                                } else {
-                                    hig_status_pill(ui, "Stopped", hig_gray(ui));
-                                }
-                            });
-                        });
-                        ui.horizontal_wrapped(|ui| {
+                        let (srv_lbl, srv_col) = if remote_server.is_some() {
+                            ("Active", hig_green(ui))
+                        } else {
+                            ("Stopped", hig_gray(ui))
+                        };
+                        hig_card_header_with_pill(
+                            ui,
+                            "Companion Remote Server",
+                            &format!(
+                                "Bonjour ({BONJOUR_SERVICE_TYPE}, Port {DEFAULT_REMOTE_PORT}) · ChaCha20-Poly1305 encrypted telemetry"
+                            ),
+                            srv_lbl,
+                            srv_col,
+                        );
+                        settings_row(ui, "Encrypted Telemetry Server", |ui| {
                             if remote_server.is_none() {
                                 if ui.button("Start Remote Server").clicked() {
                                     match RemoteServerHandle::start(
@@ -5395,23 +7437,17 @@ pub fn draw_settings_view(
                                 }
                                 *status_out = "Companion remote server stopped.".to_string();
                             }
-                            if ui
-                                .checkbox(
-                                    remote_allow_cgnat,
-                                    "Allow Tailscale / CGNAT peers (100.64.0.0/10)",
-                                )
-                                .changed()
+                        });
+                        settings_row(ui, "Allow Tailscale / CGNAT peers (100.64.0.0/10)", |ui| {
+                            if ui.checkbox(remote_allow_cgnat, "").changed()
                                 && let Some(srv) = remote_server
                                 && let Ok(mut st) = srv.status.lock()
                             {
                                 st.allow_cgnat = *remote_allow_cgnat;
                             }
-                            if ui
-                                .checkbox(
-                                    remote_advertise_bonjour,
-                                    "Advertise via Bonjour (dns-sd -R)",
-                                )
-                                .changed()
+                        });
+                        settings_row(ui, "Advertise via Bonjour (dns-sd -R)", |ui| {
+                            if ui.checkbox(remote_advertise_bonjour, "").changed()
                                 && let Some(srv) = remote_server
                             {
                                 match srv.set_bonjour_advertising(*remote_advertise_bonjour) {
@@ -5464,12 +7500,65 @@ pub fn draw_settings_view(
                             );
                         }
                     });
-                });
+
+                    ui.add_space(SPACE_SM);
+
+                    hig_card(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        hig_card_header(
+                            ui,
+                            "Updates",
+                            "Manage automatic release checks and manually check for updates.",
+                            accent,
+                        );
+                        updates(ui);
+                    });
+                }
             });
-            extra(ui, theme);
+            ui.add_space(12.0);
         });
 
     dirty
+}
+
+pub fn draw_disk_top_entries_list(
+    ui: &mut egui::Ui,
+    empty_msg: &str,
+    scroll_id: &str,
+    max_height: f32,
+    entries: &[nexus_disk::DiskNodeSummary],
+    limit: usize,
+    accent: Color32,
+) {
+    if entries.is_empty() {
+        ui.label(RichText::new(empty_msg).color(ui.visuals().weak_text_color()));
+    } else {
+        let row_w = (ui.available_width() - 12.0).max(80.0);
+        let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 4.0).max(20.0);
+        let gap = ui.spacing().item_spacing.y;
+        let row_pitch = (row_h + gap).max(1.0);
+        let visible_rows = ((max_height + gap) / row_pitch).floor().max(1.0);
+        let snapped_max_height = visible_rows * row_h + (visible_rows - 1.0) * gap;
+        egui::ScrollArea::vertical()
+            .id_salt(scroll_id)
+            .auto_shrink([false, true])
+            .max_height(snapped_max_height)
+            .show(ui, |ui| {
+                for entry in entries.iter().take(limit) {
+                    ui.allocate_ui(Vec2::new(row_w, row_h), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{:>9}", format_bytes(entry.size)))
+                                    .monospace()
+                                    .color(accent),
+                            );
+                            ui.add(egui::Label::new(entry.full_path.as_str()).truncate())
+                                .on_hover_text(entry.full_path.as_str());
+                        });
+                    });
+                }
+            });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5489,44 +7578,28 @@ pub fn draw_disk_space_extra_tabs(
 ) {
     match tab {
         DiskSubTab::Visualizer => {
-            ui.columns(2, |cols| {
-                hig_card(&mut cols[0], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    hig_card_header(
+            ui.add_space(SPACE_SM);
+            hig_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "Largest Files ({})",
+                        disk_report.largest_files.len().min(10)
+                    ))
+                    .strong(),
+                )
+                .id_salt("disk_largest_files_footer")
+                .default_open(false)
+                .show(ui, |ui| {
+                    draw_disk_top_entries_list(
                         ui,
-                        "Top Directories",
-                        "Folders consuming the largest share of scanned storage.",
+                        "Scan a directory to list largest files.",
+                        "disk_largest_files_scroll",
+                        200.0,
+                        &disk_report.largest_files,
+                        10,
                         accent,
                     );
-                    for d in disk_report.top_directories.iter().take(10) {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{:>9}", format_bytes(d.size)))
-                                    .monospace()
-                                    .color(accent),
-                            );
-                            ui.add(egui::Label::new(d.full_path.as_str()).truncate());
-                        });
-                    }
-                });
-                hig_card(&mut cols[1], |ui| {
-                    ui.set_min_width(ui.available_width());
-                    hig_card_header(
-                        ui,
-                        "Largest Files",
-                        "Individual files occupying the most disk space in this scan.",
-                        accent,
-                    );
-                    for f in disk_report.largest_files.iter().take(10) {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{:>9}", format_bytes(f.size)))
-                                    .monospace()
-                                    .color(accent),
-                            );
-                            ui.add(egui::Label::new(f.full_path.as_str()).truncate());
-                        });
-                    }
                 });
             });
         }
@@ -5566,6 +7639,15 @@ pub fn draw_disk_space_extra_tabs(
                     Color32::from_rgb(236, 240, 246)
                 };
                 painter.rect_filled(rect, CornerRadius::same(6), map_bg);
+                if treemap_rects.is_empty() {
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "Scan a directory to generate a storage treemap.",
+                        FontId::proportional(TEXT_BODY),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
                 let hover_pos = resp.hover_pos();
                 let mut hovered_info: Option<String> = None;
 
@@ -5609,7 +7691,7 @@ pub fn draw_disk_space_extra_tabs(
                     }
                 }
                 if let Some(tip) = hovered_info {
-                    ui.add_space(4.0);
+                    ui.add_space(SPACE_XS);
                     ui.label(RichText::new(tip).color(accent));
                 }
             });
@@ -5623,7 +7705,7 @@ pub fn draw_disk_space_extra_tabs(
                     "Runs a two-pass size and SHA-256 content check to locate exact duplicate files.",
                     accent,
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Run 2-Pass SHA-256 Duplicate Scan").clicked() && !*dup_scanning {
                         *dup_scanning = true;
                         let root_clone = disk_report.root_node.clone();
@@ -5633,47 +7715,69 @@ pub fn draw_disk_space_extra_tabs(
                             *slot.lock().unwrap_or_else(|e| e.into_inner()) = res;
                         });
                     }
-                    if *dup_scanning {
-                        hig_status_pill(ui, "Hashing...", hig_blue(ui));
-                    }
+                    let groups_count = duplicate_groups
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if *dup_scanning {
+                            hig_status_pill(ui, "Hashing...", hig_blue(ui));
+                        } else {
+                            hig_status_pill(
+                                ui,
+                                &format!("{groups_count} groups"),
+                                if groups_count == 0 {
+                                    hig_gray(ui)
+                                } else {
+                                    accent
+                                },
+                            );
+                        }
+                    });
                 });
                 let groups = duplicate_groups.lock().unwrap_or_else(|e| e.into_inner());
                 if *dup_scanning && !groups.is_empty() {
                     *dup_scanning = false;
                 }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("Duplicate Groups Found: {}", groups.len())).strong(),
-                );
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("dup_groups_scroll")
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for g in groups.iter().take(40) {
-                            hig_card(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "SHA256 {}.. · Size {} · Wasted {} ({} copies)",
-                                        &g.hash_hex[..12.min(g.hash_hex.len())],
-                                        format_bytes(g.file_size),
-                                        format_bytes(g.wasted_bytes),
-                                        g.paths.len()
-                                    ))
-                                    .strong(),
-                                );
-                                for p in &g.paths {
+                ui.add_space(SPACE_SM);
+                if groups.is_empty() {
+                    let msg = if *dup_scanning {
+                        "Hashing candidate files with SHA-256..."
+                    } else {
+                        "No duplicate groups listed yet. Run a 2-pass SHA-256 scan to check scanned files."
+                    };
+                    ui.label(RichText::new(msg).color(ui.visuals().weak_text_color()));
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("dup_groups_scroll")
+                        .auto_shrink([false, true])
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for g in groups.iter().take(40) {
+                                hig_card(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
                                     ui.label(
-                                        RichText::new(p.as_str())
-                                            .font(FontId::proportional(11.5))
-                                            .color(ui.visuals().weak_text_color()),
+                                        RichText::new(format!(
+                                            "SHA256 {}.. · Size {} · Wasted {} ({} copies)",
+                                            &g.hash_hex[..12.min(g.hash_hex.len())],
+                                            format_bytes(g.file_size),
+                                            format_bytes(g.wasted_bytes),
+                                            g.paths.len()
+                                        ))
+                                        .strong(),
                                     );
-                                }
-                            });
-                            ui.add_space(4.0);
-                        }
-                    });
+                                    for p in &g.paths {
+                                        ui.label(
+                                            RichText::new(p.as_str())
+                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                    }
+                                });
+                                ui.add_space(SPACE_XS);
+                            }
+                        });
+                }
             });
         }
         DiskSubTab::Snapshots => {
@@ -5685,7 +7789,7 @@ pub fn draw_disk_space_extra_tabs(
                     "Save point-in-time directory trees to SQLite and compare disk usage changes.",
                     accent,
                 );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Save Disk Snapshot to SQLite").clicked() {
                         let _ = disk_store.save_disk_snapshot(disk_report, Some("GUI Disk Scan"));
                         *disk_snapshots = disk_store.list_disk_snapshots(None).unwrap_or_default();
@@ -5695,19 +7799,56 @@ pub fn draw_disk_space_extra_tabs(
                         let targ = disk_snapshots[0].id;
                         *selected_diff = disk_store.diff_disk_snapshots(base, targ).ok();
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        hig_status_pill(
+                            ui,
+                            &format!("{} saved", disk_snapshots.len()),
+                            if disk_snapshots.is_empty() {
+                                hig_gray(ui)
+                            } else {
+                                accent
+                            },
+                        );
+                    });
                 });
-                ui.add_space(6.0);
-                for snap in disk_snapshots.iter().take(8) {
-                    ui.label(format!(
-                        "#{} [{}] {} — {} ({} files)",
-                        snap.id,
-                        snap.label,
-                        snap.root_path,
-                        format_bytes(snap.total_bytes),
-                        snap.total_files
-                    ));
+                ui.add_space(SPACE_SM);
+                if disk_snapshots.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No saved snapshots yet. Save a snapshot to track storage growth over time.",
+                        )
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                } else {
+                    egui::ScrollArea::both()
+                        .id_salt("disk_snapshots_scroll")
+                        .auto_shrink([false, true])
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("disk_snapshots_grid")
+                                .num_columns(5)
+                                .striped(true)
+                                .spacing([12.0, 5.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("ID").strong());
+                                    ui.label(RichText::new("Label").strong());
+                                    ui.label(RichText::new("Root Path").strong());
+                                    ui.label(RichText::new("Size").strong());
+                                    ui.label(RichText::new("Files").strong());
+                                    ui.end_row();
+                                    for snap in disk_snapshots.iter().take(16) {
+                                        ui.label(format!("#{}", snap.id));
+                                        ui.label(snap.label.as_str());
+                                        ui.label(snap.root_path.as_str());
+                                        ui.label(format_bytes(snap.total_bytes));
+                                        ui.label(snap.total_files.to_string());
+                                        ui.end_row();
+                                    }
+                                });
+                        });
                 }
                 if let Some(diff) = selected_diff {
+                    ui.add_space(SPACE_XS);
                     ui.separator();
                     ui.label(
                         RichText::new(format!(
@@ -5738,29 +7879,42 @@ pub fn draw_disk_space_extra_tabs(
                     },
                     accent,
                 );
-                egui::Grid::new("volumes_grid")
-                    .num_columns(6)
-                    .striped(true)
-                    .spacing([14.0, 5.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Mount Point").strong());
-                        ui.label(RichText::new("Filesystem").strong());
-                        ui.label(RichText::new("Total").strong());
-                        ui.label(RichText::new("Used").strong());
-                        ui.label(RichText::new("Available").strong());
-                        ui.label(RichText::new("Used %").strong());
-                        ui.end_row();
+                if volumes.is_empty() {
+                    ui.label(
+                        RichText::new("No mounted volumes detected.")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                } else {
+                    egui::ScrollArea::both()
+                        .id_salt("disk_volumes_scroll")
+                        .auto_shrink([false, true])
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("volumes_grid")
+                                .num_columns(6)
+                                .striped(true)
+                                .spacing([14.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Mount Point").strong());
+                                    ui.label(RichText::new("Filesystem").strong());
+                                    ui.label(RichText::new("Total").strong());
+                                    ui.label(RichText::new("Used").strong());
+                                    ui.label(RichText::new("Available").strong());
+                                    ui.label(RichText::new("Used %").strong());
+                                    ui.end_row();
 
-                        for v in volumes {
-                            ui.label(v.mount_point.as_str());
-                            ui.label(v.filesystem.as_str());
-                            ui.label(format_metric_bytes(&v.total_bytes));
-                            ui.label(format_metric_bytes(&v.used_bytes));
-                            ui.label(format_metric_bytes(&v.available_bytes));
-                            ui.label(v.used_percent.format_with_unit(1, "%"));
-                            ui.end_row();
-                        }
-                    });
+                                    for v in volumes {
+                                        ui.label(v.mount_point.as_str());
+                                        ui.label(v.filesystem.as_str());
+                                        ui.label(format_metric_bytes(&v.total_bytes));
+                                        ui.label(format_metric_bytes(&v.used_bytes));
+                                        ui.label(format_metric_bytes(&v.available_bytes));
+                                        ui.label(v.used_percent.format_with_unit(1, "%"));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
             });
         }
     }
@@ -5789,7 +7943,55 @@ pub fn draw_single_vfd_bar(
     accent: Color32,
     theme: &ThemeEngine,
 ) {
-    ui.group(|ui| {
+    let _ = draw_single_vfd_bar_inner(
+        ui, title, readout, level, positional, accent, theme, false, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_clickable_vfd_bar(
+    ui: &mut egui::Ui,
+    title: &str,
+    readout: &str,
+    level: f64,
+    positional: bool,
+    accent: Color32,
+    theme: &ThemeEngine,
+    hover_hint: &str,
+) -> egui::Response {
+    draw_single_vfd_bar_inner(
+        ui,
+        title,
+        readout,
+        level,
+        positional,
+        accent,
+        theme,
+        true,
+        Some(hover_hint),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_single_vfd_bar_inner(
+    ui: &mut egui::Ui,
+    title: &str,
+    readout: &str,
+    level: f64,
+    positional: bool,
+    accent: Color32,
+    theme: &ThemeEngine,
+    compact_clickable: bool,
+    hover_hint: Option<&str>,
+) -> egui::Response {
+    let mut frame = egui::Frame::group(ui.style());
+    if compact_clickable {
+        frame = frame.inner_margin(egui::Margin::symmetric(8, 5));
+    }
+    let inner = frame.show(ui, |ui| {
+        if compact_clickable {
+            ui.set_min_width(ui.available_width());
+        }
         let title_font = FontId::new(11.0, FontFamily::Name("michroma".into()));
         let readout_font = FontId::new(15.0, FontFamily::Name("led".into()));
         let measure = |ui: &egui::Ui, text: &str, font: &FontId| {
@@ -5816,7 +8018,10 @@ pub fn draw_single_vfd_bar(
         }
 
         let avail_w = ui.available_width().max(8.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 18.0), egui::Sense::hover());
+        let bar_h = if compact_clickable { 14.0 } else { 18.0 };
+        let seg_h = if compact_clickable { 10.0 } else { 12.0 };
+        let seg_y_off = (bar_h - seg_h) * 0.5;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, bar_h), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(2), Color32::from_rgb(8, 12, 16));
 
@@ -5835,7 +8040,7 @@ pub fn draw_single_vfd_bar(
         for i in 0..steps {
             let x0 = rect.min.x + (i as f32) * (seg_w + gap);
             let seg_rect =
-                Rect::from_min_size(Pos2::new(x0, rect.min.y + 3.0), Vec2::new(seg_w, 12.0));
+                Rect::from_min_size(Pos2::new(x0, rect.min.y + seg_y_off), Vec2::new(seg_w, seg_h));
             let lit_rgb = if positional {
                 theme.apply_display_saturation(vfd_positional_lit_srgb(i))
             } else {
@@ -5916,10 +8121,30 @@ pub fn draw_single_vfd_bar(
         }
         let _ = VfdSegmentedMeterState::compute_geometry(f64::from(avail_w), 8.0, 2.0, 12.0);
     });
+    let mut resp = inner.response;
+    if compact_clickable {
+        resp = resp
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            ui.painter().rect_stroke(
+                resp.rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, accent),
+                StrokeKind::Inside,
+            );
+        }
+        if let Some(hint) = hover_hint {
+            resp = resp.on_hover_text(hint);
+        }
+    }
+    resp
 }
 
 /// egui temp-data key holding the scroll repaint interval chosen by the event loop.
 pub(crate) const SCROLL_REPAINT_INTERVAL_ID: &str = "nexus_scroll_repaint_interval";
+/// egui temp-data key holding whether opt-in 60 Hz smooth graph scrolling is enabled.
+pub(crate) const SMOOTH_GRAPH_SCROLLING_ID: &str = "nexus_smooth_graph_scrolling";
 /// Segments narrower than this many pixels are drawn straight instead of as Bezier curves.
 const BEZIER_MIN_SEGMENT_PX: f32 = 4.0;
 /// Graphs shorter than this skip the bloom halo (it is not visible at that size).
@@ -5943,6 +8168,19 @@ pub fn scroll_repaint_interval(visual_frame_rate: u32, focused: bool) -> Duratio
     .clamp(15, 144);
     let fps = if focused { fps } else { (fps / 2).max(15) };
     Duration::from_secs_f64(1.0 / f64::from(fps))
+}
+
+/// Returns the repaint interval for smooth graph scrolling, or `None` when disabled
+/// or when gaming-mode throttling pauses visual frame rate (`visual_frame_rate == 0`).
+pub fn smooth_scroll_repaint_interval(
+    enabled: bool,
+    visual_frame_rate: u32,
+    focused: bool,
+) -> Option<Duration> {
+    if !enabled || visual_frame_rate == 0 {
+        return None;
+    }
+    Some(scroll_repaint_interval(visual_frame_rate, focused))
 }
 
 /// Bezier substeps for a segment `width_px` wide: about one per 4 px, between 2 and 8.
@@ -5997,11 +8235,19 @@ struct ScrollClock {
 }
 
 /// Returns the "now" timestamp (in sample-clock seconds) for this frame and whether the
-/// graph is still scrolling. The offset between the frame clock and the sample clock is
-/// re-anchored when a sample lands and slewed smoothly, so arrivals cause no jump; `now`
-/// never moves backwards. Extrapolation stops `2 x interval` (min 3 s) past the newest
-/// sample so a paused feed freezes instead of scrolling away.
-fn scroll_clock_now(key: usize, newest_t: f64, frame_time: f64, interval: f64) -> (f64, bool) {
+/// graph is still scrolling. When `smooth_scrolling` is false, snaps directly to
+/// `newest_t` with `scrolling = false` so graphs redraw only on snapshots and user input.
+/// When `smooth_scrolling` is true, the offset between the frame clock and the sample
+/// clock is re-anchored when a sample lands and slewed smoothly, so arrivals cause no
+/// jump; `now` never moves backwards, and extrapolation stops `2 x interval` (min 3 s)
+/// past the newest sample so a paused feed freezes instead of scrolling away.
+fn scroll_clock_now(
+    key: usize,
+    newest_t: f64,
+    frame_time: f64,
+    interval: f64,
+    smooth_scrolling: bool,
+) -> (f64, bool) {
     thread_local! {
         static CLOCKS: std::cell::RefCell<std::collections::HashMap<usize, ScrollClock>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
@@ -6022,6 +8268,14 @@ fn scroll_clock_now(key: usize, newest_t: f64, frame_time: f64, interval: f64) -
             last_frame: frame_time,
             last_now: newest_t,
         });
+        if !smooth_scrolling {
+            st.last_newest = newest_t;
+            st.offset = fresh;
+            st.target_offset = fresh;
+            st.last_frame = frame_time;
+            st.last_now = newest_t;
+            return (newest_t, false);
+        }
         if newest_t != st.last_newest {
             st.target_offset = fresh;
             if (fresh - st.offset).abs() > interval.max(1.0) * 1.5 || newest_t < st.last_newest {
@@ -6037,7 +8291,7 @@ fn scroll_clock_now(key: usize, newest_t: f64, frame_time: f64, interval: f64) -
         let cap = newest_t + (interval * 2.0).max(3.0);
         let now = (frame_time + st.offset).max(st.last_now).min(cap);
         st.last_now = now;
-        (now, now < cap)
+        (now, (cap - now) > 1e-4)
     })
 }
 
@@ -6049,7 +8303,7 @@ pub fn draw_multi_series_history_canvas(
     ui: &mut egui::Ui,
     title: &str,
     series: &[(&str, Color32, &CompressedHistoryGraph)],
-    _accent: Color32,
+    accent: Color32,
     height: f32,
     show_legend: bool,
     fill_opacity: u8,
@@ -6061,6 +8315,94 @@ pub fn draw_multi_series_history_canvas(
     range_from: f64,
     range_to: f64,
     unit: &str,
+) {
+    if series.is_empty() {
+        draw_multi_series_history_canvas_with_units(
+            ui,
+            title,
+            &[],
+            accent,
+            height,
+            show_legend,
+            fill_opacity,
+            grid_lines,
+            smooth_curves,
+            visual_bloom,
+            bloom_level,
+            range_auto_y,
+            range_from,
+            range_to,
+            unit,
+        );
+        return;
+    }
+    if series.len() <= 8 {
+        let placeholder = ("", Color32::TRANSPARENT, "", series[0].2);
+        let mut buf = [placeholder; 8];
+        for (dst, &(lbl, col, graph)) in buf.iter_mut().zip(series.iter()) {
+            *dst = (lbl, col, unit, graph);
+        }
+        draw_multi_series_history_canvas_with_units(
+            ui,
+            title,
+            &buf[..series.len()],
+            accent,
+            height,
+            show_legend,
+            fill_opacity,
+            grid_lines,
+            smooth_curves,
+            visual_bloom,
+            bloom_level,
+            range_auto_y,
+            range_from,
+            range_to,
+            unit,
+        );
+        return;
+    }
+    let with_units: Vec<(&str, Color32, &str, &CompressedHistoryGraph)> = series
+        .iter()
+        .map(|&(lbl, col, graph)| (lbl, col, unit, graph))
+        .collect();
+    draw_multi_series_history_canvas_with_units(
+        ui,
+        title,
+        &with_units,
+        accent,
+        height,
+        show_legend,
+        fill_opacity,
+        grid_lines,
+        smooth_curves,
+        visual_bloom,
+        bloom_level,
+        range_auto_y,
+        range_from,
+        range_to,
+        unit,
+    );
+}
+
+/// Renders one or more `CompressedHistoryGraph` series where each series specifies its own
+/// legend/tooltip unit while `y_axis_unit` labels the shared Y-axis bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_multi_series_history_canvas_with_units(
+    ui: &mut egui::Ui,
+    title: &str,
+    series: &[(&str, Color32, &str, &CompressedHistoryGraph)],
+    _accent: Color32,
+    height: f32,
+    show_legend: bool,
+    fill_opacity: u8,
+    grid_lines: bool,
+    smooth_curves: bool,
+    visual_bloom: bool,
+    bloom_level: u32,
+    range_auto_y: bool,
+    range_from: f64,
+    range_to: f64,
+    y_axis_unit: &str,
 ) {
     if !title.is_empty() {
         ui.label(
@@ -6075,42 +8417,25 @@ pub fn draw_multi_series_history_canvas(
         // LEGEND_MAX) go into a "+N" label that lists them on hover. A first chip wider than
         // the tile truncates. A long legend never runs past the tile edge.
         const LEGEND_MAX: usize = 6;
-        let fmt = |v: f64| format_chart_value(v, unit, 1);
         let font = FontId::proportional(TEXT_CAPTION);
         let text_col = ui.visuals().text_color();
         let gap = ui.spacing().item_spacing.x;
         let avail = ui.available_width();
-        // Stats are computed only for chips that can be shown (LEGEND_MAX), never for every series.
-        let chip_text = |&(lbl, _col, graph): &(&str, Color32, &CompressedHistoryGraph)| -> String {
-            let mut count = 0usize;
-            let mut sum = 0.0_f64;
-            let mut peak = f64::NEG_INFINITY;
-            let mut latest: Option<f64> = None;
-            for s in &graph.samples {
-                if let Some(v) = s.value.filter(|v| v.is_finite()) {
-                    count += 1;
-                    sum += v;
-                    if v > peak {
-                        peak = v;
-                    }
-                    latest = Some(v);
+        // Stats are computed once per snapshot mutation and cached in `CompressedHistoryGraph`.
+        let chip_text =
+            |&(lbl, _col, s_unit, graph): &(&str, Color32, &str, &CompressedHistoryGraph)| -> String {
+                let name = if lbl.is_empty() { "Current" } else { lbl };
+                if let Some((cur, avg, peak)) = graph.stats() {
+                    format!(
+                        "{name}: {} (Avg {} · Peak {})",
+                        format_chart_value(cur, s_unit, 1),
+                        format_chart_value(avg, s_unit, 1),
+                        format_chart_value(peak, s_unit, 1),
+                    )
+                } else {
+                    format!("{name}: No data")
                 }
-            }
-            let name = if lbl.is_empty() { "Current" } else { lbl };
-            if count > 0
-                && let Some(cur) = latest
-            {
-                let avg = sum / (count as f64);
-                format!(
-                    "{name}: {} (Avg {} · Peak {})",
-                    fmt(cur),
-                    fmt(avg),
-                    fmt(peak)
-                )
-            } else {
-                format!("{name}: No data")
-            }
-        };
+            };
         // Chip width: text + dot (8) + inner gap + margins (2 x 8) + stroke (2).
         let chip_w = |text: &str| {
             ui.painter()
@@ -6186,6 +8511,15 @@ pub fn draw_multi_series_history_canvas(
         Vec2::new(ui.available_width().max(120.0), height),
         egui::Sense::hover(),
     );
+    let top_pad = if height >= 72.0 { 14.0 } else { 4.0 };
+    let bot_pad = if height >= 72.0 { 14.0 } else { 4.0 };
+    let plot_rect = Rect::from_min_max(
+        Pos2::new(rect.min.x + 2.0, rect.min.y + top_pad),
+        Pos2::new(
+            (rect.max.x - 2.0).max(rect.min.x + 12.0),
+            (rect.max.y - bot_pad).max(rect.min.y + top_pad + 8.0),
+        ),
+    );
     let painter = ui.painter_at(rect);
     let dark = ui.visuals().dark_mode;
     let kde = kde_scheme_of(ui.ctx());
@@ -6218,14 +8552,14 @@ pub fn draw_multi_series_history_canvas(
         let grid_stroke = Stroke::new(1.0, grid_col);
         for band in 1..4 {
             let frac = band as f32 * 0.25;
-            let x = rect.min.x + rect.width() * frac;
+            let x = plot_rect.min.x + plot_rect.width() * frac;
             painter.line_segment(
-                [Pos2::new(x, rect.min.y), Pos2::new(x, rect.max.y)],
+                [Pos2::new(x, plot_rect.min.y), Pos2::new(x, plot_rect.max.y)],
                 grid_stroke,
             );
-            let y = rect.min.y + rect.height() * frac;
+            let y = plot_rect.min.y + plot_rect.height() * frac;
             painter.line_segment(
-                [Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y)],
+                [Pos2::new(plot_rect.min.x, y), Pos2::new(plot_rect.max.x, y)],
                 grid_stroke,
             );
         }
@@ -6233,40 +8567,45 @@ pub fn draw_multi_series_history_canvas(
 
     let newest_t = series
         .iter()
-        .filter_map(|(_, _, g)| g.samples.last().map(|s| s.sampled_at_sec))
+        .filter_map(|(_, _, _, g)| g.samples.back().map(|s| s.sampled_at_sec))
         .fold(0.0_f64, f64::max);
     let oldest_t = series
         .iter()
-        .filter_map(|(_, _, g)| g.samples.first().map(|s| s.sampled_at_sec))
+        .filter_map(|(_, _, _, g)| g.samples.front().map(|s| s.sampled_at_sec))
         .fold(newest_t, f64::min);
-    // Smooth time-based scrolling: x comes from age relative to the frame clock, not to
-    // the newest sample, so the curve slides every frame instead of stepping per sample.
+    // Smooth time-based scrolling: when opt-in `SMOOTH_GRAPH_SCROLLING_ID` is enabled, x comes
+    // from age relative to the frame clock so the curve slides every frame instead of stepping
+    // per sample. Off by default to keep idle CPU near zero.
+    let smooth_scrolling = ui.ctx().data(|d| {
+        d.get_temp::<bool>(egui::Id::unique(SMOOTH_GRAPH_SCROLLING_ID))
+            .unwrap_or(false)
+    });
     let frame_time = ui.input(|i| i.time);
     let key = series
         .first()
-        .map_or(0, |(_, _, g)| std::ptr::from_ref(*g) as usize);
+        .map_or(0, |(_, _, _, g)| std::ptr::from_ref(*g) as usize);
     let sample_interval = series
         .first()
-        .and_then(|(_, _, g)| {
+        .and_then(|(_, _, _, g)| {
             let n = g.samples.len();
             (n >= 2).then(|| g.samples[n - 1].sampled_at_sec - g.samples[n - 2].sampled_at_sec)
         })
         .filter(|d| d.is_finite() && *d > 0.0)
         .unwrap_or(1.0);
-    let (now_t, scrolling) = scroll_clock_now(key, newest_t, frame_time, sample_interval);
+    let (now_t, scrolling) =
+        scroll_clock_now(key, newest_t, frame_time, sample_interval, smooth_scrolling);
     let window_sec = (now_t - oldest_t).max(1.0);
     let age_mapper = AgeToXMapper::new(window_sec, 15.0);
 
+    let all_percent = y_axis_unit == "%"
+        && !series.is_empty()
+        && series.iter().all(|(_, _, s_unit, _)| *s_unit == "%");
     let (y_floor, y_ceiling) = if !range_auto_y && range_to > range_from {
         (range_from, range_to)
-    } else if unit == "%" {
+    } else if all_percent {
         let max_sample_val = series
             .iter()
-            .flat_map(|(_, _, g)| {
-                g.samples
-                    .iter()
-                    .filter_map(|s| s.value.filter(|v| v.is_finite()))
-            })
+            .filter_map(|(_, _, _, g)| g.stats().map(|(_, _, peak)| peak))
             .fold(100.0_f64, f64::max);
         let ceil = if max_sample_val > 100.5 {
             (max_sample_val * 1.15).max(100.0)
@@ -6277,73 +8616,43 @@ pub fn draw_multi_series_history_canvas(
     } else {
         let max_sample_val = series
             .iter()
-            .flat_map(|(_, _, g)| {
-                g.samples
-                    .iter()
-                    .filter_map(|s| s.value.filter(|v| v.is_finite()))
-            })
+            .filter_map(|(_, _, _, g)| g.stats().map(|(_, _, peak)| peak))
             .fold(1.0_f64, f64::max);
         let ceil = (max_sample_val * 1.20).max(1.0);
         (0.0, ceil)
     };
     let y_span = (y_ceiling - y_floor).max(1e-6);
 
-    if height >= 72.0 {
-        let axis_col = if dark {
-            Color32::from_rgba_unmultiplied(214, 224, 238, 195)
-        } else {
-            Color32::from_rgba_unmultiplied(51, 65, 85, 210)
-        };
-        painter.text(
-            rect.min + Vec2::new(6.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            format_chart_value(y_ceiling, unit, 0),
-            FontId::proportional(TEXT_CAPTION),
-            axis_col,
-        );
-        painter.text(
-            Pos2::new(rect.min.x + 6.0, rect.max.y - 4.0),
-            egui::Align2::LEFT_BOTTOM,
-            format_chart_value(y_floor, unit, 0),
-            FontId::proportional(TEXT_CAPTION),
-            axis_col,
-        );
-    }
-
     let map_pt = |t_sec: f64, val: f64| -> Pos2 {
         let age = (now_t - t_sec).max(0.0);
         let nx = age_mapper.map(age) as f32;
         let ny = ((val - y_floor) / y_span).clamp(0.0, 1.0) as f32;
         Pos2::new(
-            rect.min.x + nx * rect.width(),
-            rect.max.y - ny * rect.height(),
+            plot_rect.min.x + nx * plot_rect.width(),
+            plot_rect.max.y - ny * plot_rect.height(),
         )
     };
 
-    for &(_, col, graph) in series {
-        let subpaths = graph.build_curve_subpaths();
+    for &(_, col, _, graph) in series {
+        let subpaths = graph.curve_subpaths();
         let top_fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), fill_opacity);
         let bot_fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 4);
         let stroke = Stroke::new(1.8, col);
-        let latest_val = graph
-            .samples
-            .iter()
-            .rev()
-            .find_map(|s| s.value.filter(|v| v.is_finite()));
+        let latest_val = graph.stats().map(|(cur, _, _)| cur);
 
         if subpaths.is_empty() || (newest_t - oldest_t) < 0.05 {
             if let Some(val) = latest_val {
                 let ny = ((val - y_floor) / y_span).clamp(0.0, 1.0) as f32;
-                let y = rect.max.y - ny * rect.height();
-                let p0 = Pos2::new(rect.min.x, y);
-                let p1 = Pos2::new(rect.max.x, y);
+                let y = plot_rect.max.y - ny * plot_rect.height();
+                let p0 = Pos2::new(plot_rect.min.x, y);
+                let p1 = Pos2::new(plot_rect.max.x, y);
                 let pts = vec![p0, p1];
                 if fill_opacity > 0 {
                     let mut mesh = egui::Mesh::default();
                     mesh.colored_vertex(p0, top_fill);
-                    mesh.colored_vertex(Pos2::new(p0.x, rect.max.y), bot_fill);
+                    mesh.colored_vertex(Pos2::new(p0.x, plot_rect.max.y), bot_fill);
                     mesh.colored_vertex(p1, top_fill);
-                    mesh.colored_vertex(Pos2::new(p1.x, rect.max.y), bot_fill);
+                    mesh.colored_vertex(Pos2::new(p1.x, plot_rect.max.y), bot_fill);
                     mesh.add_triangle(0, 1, 2);
                     mesh.add_triangle(1, 3, 2);
                     painter.add(egui::Shape::mesh(mesh));
@@ -6398,7 +8707,7 @@ pub fn draw_multi_series_history_canvas(
                 }
             }
             let mut points: Vec<Pos2> =
-                Vec::with_capacity(raw.len().min((rect.width().max(1.0) as usize) * 2 + 4));
+                Vec::with_capacity(raw.len().min((plot_rect.width().max(1.0) as usize) * 2 + 4));
             decimate_min_max_per_column(&raw, &mut points);
             SCRATCH_POINTS.with(|c| *c.borrow_mut() = raw);
             if points.len() >= 2 {
@@ -6407,7 +8716,7 @@ pub fn draw_multi_series_history_canvas(
                     let mut mesh = egui::Mesh::default();
                     for p in &points {
                         mesh.colored_vertex(*p, top_fill);
-                        mesh.colored_vertex(Pos2::new(p.x, rect.max.y), bot_fill);
+                        mesh.colored_vertex(Pos2::new(p.x, plot_rect.max.y), bot_fill);
                     }
                     for i in 0..(points.len() - 1) {
                         let v = (i * 2) as u32;
@@ -6417,7 +8726,7 @@ pub fn draw_multi_series_history_canvas(
                     painter.add(egui::Shape::mesh(mesh));
                 }
 
-                if visual_bloom && rect.height() >= BLOOM_MIN_GRAPH_HEIGHT {
+                if visual_bloom && plot_rect.height() >= BLOOM_MIN_GRAPH_HEIGHT {
                     // A wide soft halo hides sub-pixel detail: draw it from every other
                     // point (endpoints kept), halving its tessellation cost.
                     let bloom_w = 3.4 + (bloom_level.clamp(1, 11) as f32) * 0.25;
@@ -6436,14 +8745,14 @@ pub fn draw_multi_series_history_canvas(
         if let Some(last_pt) = latest_drawn_pt {
             // Extend the last value to "now" (right edge) so the newest segment never leaves
             // a gap while the curve slides between samples.
-            if last_pt.x < rect.max.x - 0.5 {
-                let edge = Pos2::new(rect.max.x, last_pt.y);
+            if last_pt.x < plot_rect.max.x - 0.5 {
+                let edge = Pos2::new(plot_rect.max.x, last_pt.y);
                 if fill_opacity > 0 {
                     let mut mesh = egui::Mesh::default();
                     mesh.colored_vertex(last_pt, top_fill);
-                    mesh.colored_vertex(Pos2::new(last_pt.x, rect.max.y), bot_fill);
+                    mesh.colored_vertex(Pos2::new(last_pt.x, plot_rect.max.y), bot_fill);
                     mesh.colored_vertex(edge, top_fill);
-                    mesh.colored_vertex(Pos2::new(edge.x, rect.max.y), bot_fill);
+                    mesh.colored_vertex(Pos2::new(edge.x, plot_rect.max.y), bot_fill);
                     mesh.add_triangle(0, 1, 2);
                     mesh.add_triangle(1, 3, 2);
                     painter.add(egui::Shape::mesh(mesh));
@@ -6453,9 +8762,34 @@ pub fn draw_multi_series_history_canvas(
         }
     }
 
-    // Continuous repaint only while this graph is on screen and the clock is advancing.
-    // Hidden tabs never call this drawer; minimized/occluded windows are idled by the loop.
-    if scrolling && ui.is_rect_visible(rect) {
+    // Paint Y-axis labels AFTER series curves/fills inside the top/bottom padding bands so
+    // `"0%"` never collides with plot lines.
+    if height >= 72.0 {
+        let axis_col = if dark {
+            Color32::from_rgba_unmultiplied(214, 224, 238, 210)
+        } else {
+            Color32::from_rgba_unmultiplied(51, 65, 85, 220)
+        };
+        painter.text(
+            rect.min + Vec2::new(6.0, 2.0),
+            egui::Align2::LEFT_TOP,
+            format_chart_value(y_ceiling, y_axis_unit, 0),
+            FontId::proportional(TEXT_CAPTION),
+            axis_col,
+        );
+        painter.text(
+            Pos2::new(rect.min.x + 6.0, rect.max.y - 2.0),
+            egui::Align2::LEFT_BOTTOM,
+            format_chart_value(y_floor, y_axis_unit, 0),
+            FontId::proportional(TEXT_CAPTION),
+            axis_col,
+        );
+    }
+
+    // Continuous repaint only when opt-in smooth scrolling is enabled, this graph is on
+    // screen, and the clock is advancing. Hidden tabs never call this drawer;
+    // minimized/occluded windows are idled by the loop.
+    if smooth_scrolling && scrolling && ui.is_rect_visible(rect) {
         let interval = ui
             .ctx()
             .data(|d| d.get_temp::<Duration>(egui::Id::unique(SCROLL_REPAINT_INTERVAL_ID)))
@@ -6471,7 +8805,7 @@ pub fn draw_multi_series_history_canvas(
         let mut scrub_x: Option<f32> = None;
         let mut scrub_age = 0.0_f64;
 
-        for &(lbl, col, graph) in series {
+        for &(lbl, col, s_unit, graph) in series {
             let mut best: Option<(f32, Pos2, f64, f64)> = None;
             for s in &graph.samples {
                 if let Some(v) = s.value {
@@ -6491,14 +8825,14 @@ pub fn draw_multi_series_history_canvas(
                 painter.circle_filled(pt, 3.8, col);
                 painter.circle_stroke(pt, 5.0, Stroke::new(1.1, Color32::WHITE));
                 let name = if lbl.is_empty() { "Sample" } else { lbl };
-                tip_lines.push(format!("{name}: {val:.1}{unit}"));
+                tip_lines.push(format!("{name}: {}", format_chart_value(val, s_unit, 1)));
             }
         }
 
         if let Some(sx) = scrub_x {
             let cross = Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 240, 255, 110));
             painter.line_segment(
-                [Pos2::new(sx, rect.min.y), Pos2::new(sx, rect.max.y)],
+                [Pos2::new(sx, plot_rect.min.y), Pos2::new(sx, plot_rect.max.y)],
                 cross,
             );
             tip_lines.push(format!("({scrub_age:.1}s ago)"));
@@ -6694,10 +9028,146 @@ mod scroll_perf_tests {
     }
 
     #[test]
+    fn smooth_scroll_repaint_interval_respects_toggle_and_focus() {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        assert_eq!(smooth_scroll_repaint_interval(false, 60, true), None);
+        assert_eq!(smooth_scroll_repaint_interval(false, 60, false), None);
+        assert_eq!(smooth_scroll_repaint_interval(true, 0, true), None);
+        let focused = smooth_scroll_repaint_interval(true, 60, true).expect("focused interval");
+        let unfocused =
+            smooth_scroll_repaint_interval(true, 60, false).expect("unfocused interval");
+        assert!((ms(focused) - 16.667).abs() < 0.01);
+        assert!((ms(unfocused) - 33.333).abs() < 0.01);
+    }
+
+    #[test]
+    fn scroll_clock_stops_scrolling_when_caught_up_to_newest_t() {
+        let key = 0xDEAD_BEEF_usize;
+        let (now1, s1) = scroll_clock_now(key, 100.0, 10.0, 1.0, false);
+        assert!((now1 - 100.0).abs() < 1e-6);
+        assert!(!s1, "default static mode must not schedule continuous scrolling");
+
+        // 1s idle later, next 1Hz snapshot arrives -> still caught up immediately
+        let (now2, s2) = scroll_clock_now(key, 101.0, 11.0, 1.0, false);
+        assert!((now2 - 101.0).abs() < 1e-6);
+        assert!(!s2);
+    }
+
+    #[test]
+    fn scroll_clock_advances_between_snapshots_when_smooth_scrolling_enabled() {
+        let key = 0xCAFE_BABE_usize;
+        let (now1, s1) = scroll_clock_now(key, 100.0, 10.0, 1.0, true);
+        assert!((now1 - 100.0).abs() < 1e-6);
+        assert!(s1, "opt-in smooth scrolling should advance between snapshots");
+
+        // 16.67ms later without a new snapshot, now advances smoothly.
+        let (now2, s2) = scroll_clock_now(key, 100.0, 10.0 + (1.0 / 60.0), 1.0, true);
+        assert!(now2 > now1);
+        assert!((now2 - (100.0 + 1.0 / 60.0)).abs() < 1e-5);
+        assert!(s2);
+
+        // Once paused past cap (newest_t + max(2*interval, 3.0)), scrolling freezes.
+        let mut now_final = now2;
+        let mut scrolling_final = s2;
+        for step in 1..=20 {
+            let (n, s) = scroll_clock_now(key, 100.0, 10.0 + f64::from(step) * 0.25, 1.0, true);
+            now_final = n;
+            scrolling_final = s;
+        }
+        assert!((now_final - 103.0).abs() < 1e-6);
+        assert!(!scrolling_final);
+    }
+
+    #[test]
     fn bezier_steps_scale_with_width() {
         assert_eq!(bezier_steps_for_width(5.0), 2);
         assert_eq!(bezier_steps_for_width(16.0), 4);
         assert_eq!(bezier_steps_for_width(400.0), 8);
+    }
+
+    #[test]
+    fn history_canvas_schedules_repaint_only_when_smooth_scrolling_enabled() {
+        let mut graph = CompressedHistoryGraph::new(32);
+        graph.push_raw(100.0, Some(25.0));
+        graph.push_raw(101.0, Some(50.0));
+
+        let run_canvas = |ctx: &egui::Context, time: f64, smooth: bool, focused: bool| {
+            if let Some(interval) = smooth_scroll_repaint_interval(smooth, 60, focused) {
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique(SMOOTH_GRAPH_SCROLLING_ID), true);
+                    d.insert_temp(egui::Id::unique(SCROLL_REPAINT_INTERVAL_ID), interval);
+                });
+            } else {
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::unique(SMOOTH_GRAPH_SCROLLING_ID), false);
+                    d.remove::<Duration>(egui::Id::unique(SCROLL_REPAINT_INTERVAL_ID));
+                });
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(600.0, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_multi_series_history_canvas(
+                        ui,
+                        "CPU",
+                        &[("CPU", Color32::LIGHT_BLUE, &graph)],
+                        Color32::LIGHT_BLUE,
+                        120.0,
+                        true,
+                        40,
+                        true,
+                        true,
+                        false,
+                        5,
+                        true,
+                        0.0,
+                        100.0,
+                        "%",
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(Duration::MAX, |v| v.repaint_delay)
+        };
+
+        // Disabled (default): after initial layout settles, no continuous repaint is scheduled.
+        let ctx_off = egui::Context::default();
+        let mut delay_off = Duration::ZERO;
+        for step in 0..5 {
+            delay_off = run_canvas(&ctx_off, 10.0 + f64::from(step) * 0.5, false, true);
+        }
+        assert!(
+            delay_off > Duration::from_secs(60),
+            "expected idle repaint_delay when off, got {delay_off:?}"
+        );
+
+        // Enabled (focused): ~16.67 ms repaint delay.
+        let ctx_on = egui::Context::default();
+        for step in 0..4 {
+            let _ = run_canvas(&ctx_on, 10.0 + f64::from(step) * 0.017, true, true);
+        }
+        let delay_focused = run_canvas(&ctx_on, 10.100, true, true);
+        let focused_ms = delay_focused.as_secs_f64() * 1000.0;
+        assert!(
+            (focused_ms - 16.667).abs() < 1.0,
+            "expected ~16.67ms focused repaint delay, got {focused_ms:.2}ms"
+        );
+
+        // Enabled (unfocused): ~33.33 ms repaint delay.
+        let delay_unfocused = run_canvas(&ctx_on, 10.133, true, false);
+        let unfocused_ms = delay_unfocused.as_secs_f64() * 1000.0;
+        assert!(
+            (unfocused_ms - 33.333).abs() < 1.0,
+            "expected ~33.33ms unfocused repaint delay, got {unfocused_ms:.2}ms"
+        );
     }
 }
 
@@ -6722,5 +9192,462 @@ mod vfd_strip_layout_tests {
         // Never zero, even in a tiny pane.
         assert_eq!(vfd_strip_per_row(50.0, 6, 8.0, 170.0), 1);
         assert_eq!(vfd_strip_per_row(50.0, 0, 8.0, 170.0), 1);
+    }
+}
+
+#[cfg(test)]
+mod layout_polish_tests {
+    use super::*;
+
+    #[test]
+    fn hig_columns_2_equal_matches_tall_card_and_shrinks_without_ratchet() {
+        let ctx = egui::Context::default();
+        let mut right_extra = 120.0_f32;
+        let mut left_h = 0.0_f32;
+        let mut right_h = 0.0_f32;
+
+        // Frame 1 & 2: right card is taller; both cards equalize to right card height.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                hig_columns_2_equal(
+                    ui,
+                    "test_eq_row",
+                    |ui| {
+                        left_h = hig_card(ui, |ui| {
+                            ui.add_space(40.0);
+                        })
+                        .response
+                        .rect
+                        .height();
+                    },
+                    |ui| {
+                        right_h = hig_card(ui, |ui| {
+                            ui.add_space(right_extra);
+                        })
+                        .response
+                        .rect
+                        .height();
+                    },
+                );
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            (left_h - right_h).abs() < 1.5,
+            "left_h={left_h} should equal right_h={right_h}"
+        );
+        let tall_h = right_h;
+
+        // Shrink right card content; both cards must shrink together (no height ratchet).
+        right_extra = 40.0;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                hig_columns_2_equal(
+                    ui,
+                    "test_eq_row",
+                    |ui| {
+                        left_h = hig_card(ui, |ui| {
+                            ui.add_space(40.0);
+                        })
+                        .response
+                        .rect
+                        .height();
+                    },
+                    |ui| {
+                        right_h = hig_card(ui, |ui| {
+                            ui.add_space(right_extra);
+                        })
+                        .response
+                        .rect
+                        .height();
+                    },
+                );
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            (left_h - right_h).abs() < 1.5,
+            "shrunk left_h={left_h} should equal shrunk right_h={right_h}"
+        );
+        assert!(
+            right_h < tall_h - 40.0,
+            "card height must shrink without ratcheting: tall_h={tall_h}, new_h={right_h}"
+        );
+    }
+
+    #[test]
+    fn health_level_hig_color_maps_good_to_green_not_amber() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(health_level_hig_color(ui, HealthLevel::Excellent), hig_green(ui));
+            assert_eq!(health_level_hig_color(ui, HealthLevel::Good), hig_green(ui));
+            assert_eq!(health_level_hig_color(ui, HealthLevel::Fair), hig_amber(ui));
+            assert_eq!(health_level_hig_color(ui, HealthLevel::Poor), hig_red(ui));
+            assert_eq!(health_level_hig_color(ui, HealthLevel::Critical), hig_red(ui));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn apply_curated_theme_preset_clears_custom_preset_and_syncs_color_wheel() {
+        let mut theme = ThemeEngine::default();
+        theme.custom_preset = Some(CrystalGlassPreset::Nord.metadata());
+        let mut wheel = ColorWheelState::new();
+        apply_curated_theme_preset(&mut theme, &mut wheel, CrystalGlassPreset::Neon);
+        assert_eq!(theme.glass_preset, CrystalGlassPreset::Neon);
+        assert!(theme.custom_preset.is_none());
+        let expected = CrystalGlassPreset::Neon.metadata();
+        assert_eq!(
+            theme.active_preset_metadata().accent_hex,
+            expected.accent_hex
+        );
+    }
+
+    #[test]
+    fn settings_tab_defaults_to_appearance_with_four_tabs() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Appearance);
+        assert_eq!(
+            SettingsTab::ALL.map(SettingsTab::label),
+            [
+                "Appearance",
+                "Popout & Display",
+                "Automation & Alerts",
+                "Remote & Updates"
+            ]
+        );
+    }
+
+    #[test]
+    fn perf_subtab_defaults_to_cpu_with_eight_variants() {
+        use crate::views::PerfSubTab;
+        assert_eq!(PerfSubTab::default(), PerfSubTab::Cpu);
+        assert_eq!(PerfSubTab::ALL.len(), 8);
+        for sub in PerfSubTab::ALL {
+            assert!(!sub.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn colors_themes_button_opens_popover_and_dismisses_on_outside_click() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut theme = ThemeEngine::default();
+        let mut wheel = ColorWheelState::new();
+        let mut last_tint = DisplayMode::Green;
+        let mut btn_center = egui::Pos2::ZERO;
+        let mut btn_id = egui::Id::NULL;
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.1),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    btn_id = ui.next_auto_id();
+                    let _ = draw_colors_themes_button(
+                        ui,
+                        &mut theme,
+                        &mut wheel,
+                        &mut last_tint,
+                        Color32::LIGHT_BLUE,
+                    );
+                    btn_center = ui.min_rect().center();
+                });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        for (step, events) in [
+            vec![egui::Event::PointerMoved(btn_center)],
+            vec![egui::Event::PointerButton {
+                pos: btn_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: btn_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = egui::RawInput {
+                time: Some(0.2 + step as f64 * 0.05),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(std::mem::take(&mut input), |ui| {
+                ui.horizontal(|ui| {
+                    let _ = draw_colors_themes_button(
+                        ui,
+                        &mut theme,
+                        &mut wheel,
+                        &mut last_tint,
+                        Color32::LIGHT_BLUE,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+        }
+        let popup_id = btn_id.with("popup");
+        assert!(
+            egui::Popup::is_id_open(&ctx, popup_id),
+            "clicking Colors / Themes at {btn_center:?} should open popover"
+        );
+        if let Some(resp) = ctx.read_response(popup_id) {
+            assert!(
+                resp.rect.width() <= 320.0,
+                "Colors / Themes popover width {} should stay compact",
+                resp.rect.width()
+            );
+        }
+
+        // Click outside the popup to verify clean click-outside dismissal.
+        let outside = egui::pos2(900.0, 400.0);
+        for (idx, events) in [
+            vec![egui::Event::PointerMoved(outside)],
+            vec![egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = egui::RawInput {
+                time: Some(1.0 + idx as f64 * 0.05),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(std::mem::take(&mut input), |ui| {
+                ui.horizontal(|ui| {
+                    let _ = draw_colors_themes_button(
+                        ui,
+                        &mut theme,
+                        &mut wheel,
+                        &mut last_tint,
+                        Color32::LIGHT_BLUE,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            !egui::Popup::is_id_open(&ctx, popup_id),
+            "clicking outside should close the Colors / Themes popover"
+        );
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "no popup should remain open after clicking outside"
+        );
+    }
+
+    #[test]
+    fn format_system_info_report_includes_all_sections_and_three_tier_topology() {
+        let mut snap = SystemSnapshot::new_empty(42, 1_700_000_000_000_000_000);
+        let src_cpu = snap.intern_source("macos.cpu.host_processor_info");
+        let src_mem = snap.intern_source("macos.memory.host_statistics64");
+        let prov_cpu = nexus_core::MetricProvenance {
+            source: src_cpu,
+            unit_tag: None,
+            sampled_at_ns: snap.sampled_at_ns,
+            window_ns: 0,
+            quality: nexus_core::MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        let prov_mem = nexus_core::MetricProvenance {
+            source: src_mem,
+            unit_tag: None,
+            sampled_at_ns: snap.sampled_at_ns,
+            window_ns: 0,
+            quality: nexus_core::MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        snap.system.cpu_percent = Metric::measured(18.5, prov_cpu);
+        snap.system.mem_used_percent = Metric::measured(44.2, prov_mem);
+        snap.system.gpu_model = CompactString::from("Apple M6 Pro");
+        snap.networks.push(nexus_core::NetworkSnapshot {
+            interface: CompactString::from("en0"),
+            rx_bytes_total: Metric::measured(1024.0, prov_cpu),
+            tx_bytes_total: Metric::measured(512.0, prov_cpu),
+            rx_packets_total: Metric::measured(10.0, prov_cpu),
+            tx_packets_total: Metric::measured(5.0, prov_cpu),
+            rx_bytes_per_sec: Metric::measured(2048.0, prov_cpu),
+            tx_bytes_per_sec: Metric::measured(1024.0, prov_cpu),
+        });
+        let hw = SystemHardwareSummary {
+            hostname: CompactString::from("sigmamini"),
+            os_name: CompactString::from("macOS"),
+            os_version: CompactString::from("26.0"),
+            architecture: CompactString::from("arm64"),
+            chip_model: CompactString::from("Apple M6 Pro"),
+            physical_cores: 12,
+            logical_cores: 12,
+            p_cores: 6,
+            e_cores: 6,
+            perf_levels: vec![
+                nexus_core::PerfLevelCount {
+                    name: CompactString::from("Super"),
+                    physical_cores: 2,
+                    logical_cores: 2,
+                },
+                nexus_core::PerfLevelCount {
+                    name: CompactString::from("Performance"),
+                    physical_cores: 4,
+                    logical_cores: 4,
+                },
+                nexus_core::PerfLevelCount {
+                    name: CompactString::from("Efficiency"),
+                    physical_cores: 6,
+                    logical_cores: 6,
+                },
+            ],
+            l2_cache_kb: 16384,
+            l3_cache_kb: 0,
+            total_ram_bytes: 32 * 1024 * 1024 * 1024,
+            gpu_model: CompactString::from("Apple M6 Pro"),
+            gpu_cores: Some(20),
+            firmware_version: CompactString::from("Mac16,1"),
+        };
+        let storage = vec![StorageInspectorEntry {
+            bsd_name: CompactString::from("disk0"),
+            device_node: CompactString::from("/dev/disk0"),
+            model_name: CompactString::from("APPLE SSD AP1024"),
+            protocol: CompactString::from("Apple Fabric"),
+            smart_status: CompactString::from("Verified"),
+            mount_point: Some(CompactString::from("/")),
+            volume_name: Some(CompactString::from("Macintosh HD")),
+            file_system: Some(CompactString::from("APFS")),
+            total_bytes: 1_000_000_000_000,
+            available_bytes: 500_000_000_000,
+            container_total_bytes: None,
+            container_free_bytes: None,
+            is_internal: true,
+            is_ejectable: false,
+        }];
+
+        let report = format_system_info_report(&snap, &hw, &storage, &[]);
+        for section in [
+            "=== HOST & OS ===",
+            "=== PROCESSOR & TOPOLOGY ===",
+            "=== MEMORY ===",
+            "=== GRAPHICS & ANE ===",
+            "=== STORAGE & SMART ===",
+            "=== NETWORK ===",
+            "=== SENSOR PROVENANCE ===",
+        ] {
+            assert!(report.contains(section), "missing section {section}");
+        }
+        assert!(report.contains("2 Super, 4 Performance, 6 Efficiency"));
+        assert!(report.contains("APPLE SSD AP1024"));
+        assert!(report.contains("en0:"));
+        assert!(report.contains("Mach + IOReport"));
+        assert!(report.contains("Mach vm_statistics64"));
+    }
+
+    #[test]
+    fn format_unix_timestamp_utc_formats_known_epoch() {
+        assert_eq!(format_unix_timestamp_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            format_unix_timestamp_utc(1_700_000_000),
+            "2023-11-14 22:13:20 UTC"
+        );
+    }
+
+    #[test]
+    fn sysinfo_categories_groups_and_export_modes_match_spec() {
+        assert_eq!(SysInfoCategory::default(), SysInfoCategory::HardwareOverview);
+        assert_eq!(SysInfoCategory::ALL.len(), 10);
+        assert_eq!(SysInfoGroup::Hardware.categories().len(), 5);
+        assert_eq!(SysInfoGroup::Network.categories().len(), 2);
+        assert_eq!(SysInfoGroup::Software.categories().len(), 3);
+        assert_eq!(WirelessRadarTab::default(), WirelessRadarTab::WifiSpectrum);
+
+        let snap = SystemSnapshot::new_empty(1, 100);
+        let hw = SystemHardwareSummary {
+            hostname: CompactString::from("sigmamini"),
+            os_name: CompactString::from("macOS"),
+            os_version: CompactString::from("26.0"),
+            architecture: CompactString::from("arm64"),
+            chip_model: CompactString::from("Apple M6 Pro"),
+            physical_cores: 12,
+            logical_cores: 12,
+            p_cores: 6,
+            e_cores: 6,
+            perf_levels: Vec::new(),
+            l2_cache_kb: 16384,
+            l3_cache_kb: 0,
+            total_ram_bytes: 32 * 1024 * 1024 * 1024,
+            gpu_model: CompactString::from("Apple M6 Pro"),
+            gpu_cores: Some(20),
+            firmware_version: CompactString::from("Mac16,1"),
+        };
+        let cache = PlatformDataCache::default();
+
+        let (sel_body, sel_name) = format_system_info_export(
+            SysInfoExportMode::SelectedCategory,
+            SysInfoCategory::Memory,
+            &snap,
+            &hw,
+            &[],
+            &cache,
+        );
+        assert_eq!(sel_name, "nexus-sysinfo-memory.txt");
+        assert!(sel_body.contains("=== MEMORY ==="));
+        assert!(!sel_body.contains("=== STORAGE & SMART ==="));
+
+        let (all_body, all_name) = format_system_info_export(
+            SysInfoExportMode::AllCategories,
+            SysInfoCategory::HardwareOverview,
+            &snap,
+            &hw,
+            &[],
+            &cache,
+        );
+        assert_eq!(all_name, "nexus-system-info.txt");
+        assert!(all_body.contains("=== HOST & OS ==="));
+        assert!(all_body.contains("=== STORAGE & SMART ==="));
+
+        let (diag_body, diag_name) = format_system_info_export(
+            SysInfoExportMode::NexusDiagnostics,
+            SysInfoCategory::HardwareOverview,
+            &snap,
+            &hw,
+            &[],
+            &cache,
+        );
+        assert_eq!(diag_name, "nexus-diagnostics.txt");
+        assert!(diag_body.contains("=== HEALTH & BOTTLENECK DIAGNOSTICS ==="));
+        assert!(diag_body.contains("Coherence Contract:"));
+        assert!(diag_body.contains("=== SENSOR PROVENANCE ==="));
     }
 }

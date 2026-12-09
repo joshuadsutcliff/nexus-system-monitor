@@ -1,10 +1,115 @@
 #[cfg(target_os = "macos")]
 pub mod ffi;
 pub mod ioreport;
+#[cfg(target_os = "macos")]
+pub mod macos_app;
 pub mod system_ops;
 
 /// Retains exited processes for `5,000,000,000` ns (5.0 s).
 pub const EXITED_PROCESS_RETENTION_NS: u64 = 5_000_000_000;
+
+/// Parsed CPU topology across arbitrary `hw.perflevel{i}.*` tiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuTopologySummary {
+    pub perf_levels: Vec<nexus_core::PerfLevelCount>,
+    pub perf_cores: u32,
+    pub eff_cores: u32,
+}
+
+/// Pure parser mapping `(name, physical_cores, logical_cores)` sysctl tuples into
+/// `PerfLevelCount` entries and backward-compatible `(perf_cores, eff_cores)` totals.
+pub fn parse_perf_levels(levels: &[(Option<String>, u32, u32)]) -> CpuTopologySummary {
+    let mut perf_levels = Vec::with_capacity(levels.len());
+    let mut perf_cores = 0u32;
+    let mut eff_cores = 0u32;
+
+    for (idx, (raw_name, phys, log)) in levels.iter().enumerate() {
+        let trimmed = raw_name.as_deref().map(str::trim).unwrap_or("");
+        let display_name = if !trimmed.is_empty() {
+            compact_str::CompactString::from(trimmed)
+        } else if levels.len() == 2 {
+            if idx == 0 {
+                compact_str::CompactString::const_new("Performance")
+            } else {
+                compact_str::CompactString::const_new("Efficiency")
+            }
+        } else {
+            compact_str::CompactString::from(format!("Tier {idx}"))
+        };
+
+        let is_eff = if !trimmed.is_empty() {
+            trimmed.to_ascii_lowercase().contains("efficiency")
+        } else {
+            levels.len() == 2 && idx == 1
+        };
+
+        if is_eff {
+            eff_cores = eff_cores.saturating_add(*phys);
+        } else {
+            perf_cores = perf_cores.saturating_add(*phys);
+        }
+
+        perf_levels.push(nexus_core::PerfLevelCount {
+            name: display_name,
+            physical_cores: *phys,
+            logical_cores: *log,
+        });
+    }
+
+    CpuTopologySummary {
+        perf_levels,
+        perf_cores,
+        eff_cores,
+    }
+}
+
+/// Queries `hw.nperflevels` and `hw.perflevel{i}.*` sysctls, falling back cleanly if unavailable.
+#[cfg(target_os = "macos")]
+pub(crate) fn query_macos_cpu_topology() -> CpuTopologySummary {
+    if let Some(n) = ffi::sysctl_u32("hw.nperflevels").filter(|&n| n > 0) {
+        let count = n.min(32);
+        let mut raw_levels = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let name = system_ops::sysctl_string(&format!("hw.perflevel{i}.name"));
+            let phys_opt = ffi::sysctl_u32(&format!("hw.perflevel{i}.physicalcpu"));
+            let log_opt = ffi::sysctl_u32(&format!("hw.perflevel{i}.logicalcpu"));
+            let phys = phys_opt.or(log_opt).unwrap_or(0);
+            let log = log_opt.or(phys_opt).unwrap_or(0);
+            raw_levels.push((name, phys, log));
+        }
+        return parse_perf_levels(&raw_levels);
+    }
+
+    let p_phys = ffi::sysctl_u32("hw.perflevel0.physicalcpu");
+    let p_log = ffi::sysctl_u32("hw.perflevel0.logicalcpu");
+    let e_phys = ffi::sysctl_u32("hw.perflevel1.physicalcpu");
+    let e_log = ffi::sysctl_u32("hw.perflevel1.logicalcpu");
+
+    if p_phys.is_some() || p_log.is_some() || e_phys.is_some() || e_log.is_some() {
+        let mut raw_levels = Vec::new();
+        if p_phys.is_some() || p_log.is_some() {
+            raw_levels.push((
+                system_ops::sysctl_string("hw.perflevel0.name"),
+                p_phys.or(p_log).unwrap_or(0),
+                p_log.or(p_phys).unwrap_or(0),
+            ));
+        }
+        if e_phys.is_some() || e_log.is_some() {
+            raw_levels.push((
+                system_ops::sysctl_string("hw.perflevel1.name"),
+                e_phys.or(e_log).unwrap_or(0),
+                e_log.or(e_phys).unwrap_or(0),
+            ));
+        }
+        parse_perf_levels(&raw_levels)
+    } else {
+        CpuTopologySummary {
+            perf_levels: Vec::new(),
+            perf_cores: 0,
+            eff_cores: 0,
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod macos_collector {
@@ -22,7 +127,7 @@ mod macos_collector {
     use core_foundation_sys::base::kCFAllocatorDefault;
     use core_foundation_sys::dictionary::{CFDictionaryRef, CFMutableDictionaryRef};
     use nexus_core::{
-        CoreTelemetry, DiskSnapshot, LogicalProcessorClass, Metric, MetricProvenance,
+        CoreTelemetry, DiskSnapshot, DomainMask, LogicalProcessorClass, Metric, MetricProvenance,
         MetricQuality, MetricReading, NetworkSnapshot, ProcessKey, ProcessSnapshot, ProviderHealth,
         ProviderHealthState, SocPowerMetrics, SourceId, SystemSnapshot, ThermalMetrics,
         ThermalSensorReading, UnavailableReason, UnitTag, repair_snapshot_coherence,
@@ -49,18 +154,55 @@ mod macos_collector {
         sampled_at_ns: u64,
     }
 
+    #[derive(Debug, Clone)]
+    struct PrevProcDelta {
+        total_time_ns: u64,
+        sampled_at_ns: u64,
+        ppid: i32,
+        name: CompactString,
+        last_cpu_pct: f64,
+        last_mem_bytes: f64,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct SmcKeyCacheEntry {
+        label: &'static str,
+        key_u32: u32,
+        data_type: u32,
+        data_size: u32,
+    }
+
+    struct SmcConnection {
+        conn: u32,
+        keys: Option<Vec<SmcKeyCacheEntry>>,
+    }
+
+    impl Drop for SmcConnection {
+        fn drop(&mut self) {
+            if self.conn != 0 {
+                // SAFETY: `self.conn` was opened via `IOServiceOpen`.
+                unsafe {
+                    let _ = IOServiceClose(self.conn);
+                }
+                self.conn = 0;
+            }
+        }
+    }
+
     struct CollectorInner {
         epoch: Instant,
         generation: u64,
+        perf_levels: Vec<nexus_core::PerfLevelCount>,
         perf_cores: u32,
         eff_cores: u32,
         prev_core_ticks: Vec<CpuTicks>,
         prev_cpu_sampled_at_ns: Option<u64>,
-        prev_procs: HashMap<ProcessKey, (u64, u64, ProcessSnapshot)>,
+        prev_procs: HashMap<ProcessKey, PrevProcDelta>,
         exited_procs: HashMap<ProcessKey, ProcessSnapshot>,
         prev_disks: HashMap<CompactString, PrevIoCounter>,
         prev_nets: HashMap<CompactString, PrevIoCounter>,
         ioreport: Option<IoReportSampler>,
+        smc: Option<SmcConnection>,
     }
 
     /// Live macOS (Apple Silicon / Intel) telemetry collector pipeline.
@@ -76,20 +218,16 @@ mod macos_collector {
 
     impl MacCollector {
         pub fn new() -> Self {
-            let perf_cores = sysctl_u32("hw.perflevel0.physicalcpu")
-                .or_else(|| sysctl_u32("hw.perflevel0.logicalcpu"))
-                .unwrap_or(0);
-            let eff_cores = sysctl_u32("hw.perflevel1.physicalcpu")
-                .or_else(|| sysctl_u32("hw.perflevel1.logicalcpu"))
-                .unwrap_or(0);
+            let topo = crate::query_macos_cpu_topology();
             let ioreport = IoReportSampler::try_new();
 
             Self {
                 inner: Mutex::new(CollectorInner {
                     epoch: Instant::now(),
                     generation: 0,
-                    perf_cores,
-                    eff_cores,
+                    perf_levels: topo.perf_levels,
+                    perf_cores: topo.perf_cores,
+                    eff_cores: topo.eff_cores,
                     prev_core_ticks: Vec::new(),
                     prev_cpu_sampled_at_ns: None,
                     prev_procs: HashMap::new(),
@@ -97,6 +235,7 @@ mod macos_collector {
                     prev_disks: HashMap::new(),
                     prev_nets: HashMap::new(),
                     ioreport,
+                    smc: None,
                 }),
             }
         }
@@ -104,22 +243,36 @@ mod macos_collector {
         /// Executes a full collection pass, repairs snapshot coherence (`RepairSnapshotCoherence`),
         /// and returns a coherent `SystemSnapshot`.
         pub fn collect(&self) -> SystemSnapshot {
+            self.collect_with_domains(DomainMask::all())
+        }
+
+        /// Executes a domain-filtered collection pass, skipping optional subsystems not in `domains`.
+        pub fn collect_with_domains(&self, domains: DomainMask) -> SystemSnapshot {
             let mut guard = self.inner.lock();
             guard.generation += 1;
             let generation = guard.generation;
             let sampled_at_ns = (guard.epoch.elapsed().as_nanos() as u64).max(1);
 
             let mut snapshot = SystemSnapshot::new_empty(generation, sampled_at_ns);
+            snapshot.system.perf_levels = guard.perf_levels.clone();
             snapshot.system.performance_core_count = guard.perf_cores;
             snapshot.system.efficiency_core_count = guard.eff_cores;
 
-            Self::collect_cpu(&mut guard, &mut snapshot, sampled_at_ns);
-            Self::collect_memory(&mut snapshot, sampled_at_ns);
-            Self::collect_gpu(&mut snapshot, sampled_at_ns);
-            Self::collect_power_and_thermals(&mut guard, &mut snapshot, sampled_at_ns);
-            Self::collect_disks(&mut guard, &mut snapshot, sampled_at_ns);
-            Self::collect_networks(&mut guard, &mut snapshot, sampled_at_ns);
-            Self::collect_processes(&mut guard, &mut snapshot, sampled_at_ns);
+            if domains.contains(DomainMask::CPU_MEM_GPU) {
+                Self::collect_cpu(&mut guard, &mut snapshot, sampled_at_ns);
+                Self::collect_memory(&mut snapshot, sampled_at_ns);
+                Self::collect_gpu(&mut snapshot, sampled_at_ns);
+            }
+            if domains.intersects(DomainMask::SOC_POWER | DomainMask::THERMALS) {
+                Self::collect_power_and_thermals(&mut guard, &mut snapshot, sampled_at_ns, domains);
+            }
+            if domains.contains(DomainMask::DISK_NET_IO) {
+                Self::collect_disks(&mut guard, &mut snapshot, sampled_at_ns);
+                Self::collect_networks(&mut guard, &mut snapshot, sampled_at_ns);
+            }
+            if domains.contains(DomainMask::PROCESSES) {
+                Self::collect_processes(&mut guard, &mut snapshot, sampled_at_ns);
+            }
 
             let _ = repair_snapshot_coherence(&mut snapshot);
             snapshot
@@ -675,6 +828,7 @@ mod macos_collector {
             state: &mut CollectorInner,
             snapshot: &mut SystemSnapshot,
             sampled_at_ns: u64,
+            domains: DomainMask,
         ) {
             let src_ioreport = snapshot.intern_source("macos.power.ioreport.energy_model");
             let src_power_telem = snapshot.intern_source("macos.power.ioreg.power_telemetry");
@@ -682,22 +836,33 @@ mod macos_collector {
             let src_notify = snapshot.intern_source("macos.thermal.darwin_notify");
             let src_smc = snapshot.intern_source("macos.thermal.applesmc");
 
-            // 1. Read AppleSmartBattery -> PowerTelemetryData (`SystemPowerIn`, `SystemLoad` in mW)
-            let (sys_power_in_w, sys_load_w) = Self::read_power_telemetry_watts();
+            if domains.contains(DomainMask::SOC_POWER) {
+                // 1. Read AppleSmartBattery -> PowerTelemetryData (`SystemPowerIn`, `SystemLoad` in mW)
+                let (sys_power_in_w, sys_load_w) = Self::read_power_telemetry_watts();
 
-            // 2. Sample libIOReport Energy Model + CPU Stats
-            let soc_power = if let Some(sampler) = &mut state.ioreport {
-                sampler.sample_soc_power(
-                    sampled_at_ns,
-                    src_ioreport,
-                    src_power_telem,
-                    sys_power_in_w,
-                    sys_load_w,
-                )
+                // 2. Sample libIOReport Energy Model + CPU Stats
+                let soc_power = if let Some(sampler) = &mut state.ioreport {
+                    sampler.sample_soc_power(
+                        sampled_at_ns,
+                        src_ioreport,
+                        src_power_telem,
+                        sys_power_in_w,
+                        sys_load_w,
+                    )
+                } else {
+                    SocPowerMetrics::empty_unavailable(sampled_at_ns)
+                };
+                snapshot.hardware_telemetry.soc_power = soc_power;
             } else {
-                SocPowerMetrics::empty_unavailable(sampled_at_ns)
-            };
-            snapshot.hardware_telemetry.soc_power = soc_power;
+                snapshot.hardware_telemetry.soc_power =
+                    SocPowerMetrics::empty_unavailable(sampled_at_ns);
+            }
+
+            if !domains.contains(DomainMask::THERMALS) {
+                snapshot.hardware_telemetry.thermals =
+                    ThermalMetrics::empty_unavailable(sampled_at_ns);
+                return;
+            }
 
             // 3. Thermal warning level (`IOPMGetThermalWarningLevel` with `notify_get_state` fallback)
             let mut level: u32 = 0;
@@ -741,8 +906,8 @@ mod macos_collector {
                 )
             };
 
-            // 4. AppleSMC thermal sensors (`0x1005db8c4`, selector 2)
-            let sensors = Self::read_smc_thermal_sensors(sampled_at_ns, src_smc);
+            // 4. AppleSMC thermal sensors (`0x1005db8c4`, selector 2) via persistent connection
+            let sensors = Self::read_smc_thermal_sensors(state, sampled_at_ns, src_smc);
             let mut max_temp: Option<f64> = None;
             for s in &sensors {
                 if let MetricReading::Measured { value, .. } = s.celsius.reading {
@@ -826,34 +991,138 @@ mod macos_collector {
             }
         }
 
-        fn read_smc_thermal_sensors(
-            sampled_at_ns: u64,
-            src_smc: SourceId,
-        ) -> Vec<ThermalSensorReading> {
-            let mut readings = Vec::new();
-            let Ok(cls) = CString::new("AppleSMC") else {
-                return readings;
-            };
+        fn open_smc_connection() -> Option<SmcConnection> {
+            let cls = CString::new("AppleSMC").ok()?;
             // SAFETY: `IOServiceMatching` is consumed by `IOServiceGetMatchingService`.
             let service = unsafe {
                 let matching = IOServiceMatching(cls.as_ptr());
                 if matching.is_null() {
-                    return readings;
+                    return None;
                 }
                 IOServiceGetMatchingService(kIOMainPortDefault, matching)
             };
             if service == 0 {
-                return readings;
+                return None;
             }
             let _svc_guard = IoObjectGuard(service);
 
             let mut conn: u32 = 0;
-            // SAFETY: Opens user client type `0` on `AppleSMC` and closes it before returning.
+            // SAFETY: Opens user client type `0` on `AppleSMC`; closed on `SmcConnection::drop`.
             let kr =
                 unsafe { IOServiceOpen(service, mach2::traps::mach_task_self(), 0, &raw mut conn) };
             if kr != KERN_SUCCESS || conn == 0 {
-                return readings;
+                return None;
             }
+            Some(SmcConnection { conn, keys: None })
+        }
+
+        fn decode_smc_temp(data_type: u32, data_size: u32, bytes: &[u8; 32]) -> Option<f64> {
+            let flt_tag = u32::from_be_bytes(*b"flt ");
+            let sp78_tag = u32::from_be_bytes(*b"sp78");
+            if data_type == flt_tag && data_size == 4 {
+                let val = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f64;
+                if val.is_finite() { Some(val) } else { None }
+            } else if data_type == sp78_tag && data_size == 2 {
+                let raw = i16::from_be_bytes([bytes[0], bytes[1]]);
+                Some((raw as f64) / 256.0)
+            } else {
+                None
+            }
+        }
+
+        fn read_smc_value(
+            conn: u32,
+            key_u32: u32,
+            data_type: u32,
+            data_size: u32,
+        ) -> Result<Option<f64>, i32> {
+            let req = SmcKeyData {
+                key: key_u32,
+                data8: 5, // kSMCReadKey
+                key_info: crate::ffi::SmcKeyInfoData {
+                    data_size,
+                    ..Default::default()
+                },
+                ..SmcKeyData::default()
+            };
+            let mut resp = SmcKeyData::default();
+            let mut out_size = size_of::<SmcKeyData>();
+            // SAFETY: `req` and `resp` are 80-byte `SmcKeyData` structs passed to selector `2`.
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    conn,
+                    2,
+                    (&raw const req).cast::<c_void>(),
+                    size_of::<SmcKeyData>(),
+                    (&raw mut resp).cast::<c_void>(),
+                    &raw mut out_size,
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(kr);
+            }
+            if resp.result != 0 {
+                return Ok(None);
+            }
+            Ok(Self::decode_smc_temp(data_type, data_size, &resp.bytes))
+        }
+
+        fn probe_smc_key(
+            conn: u32,
+            label: &'static str,
+            fourcc: [u8; 4],
+        ) -> Option<(SmcKeyCacheEntry, f64)> {
+            let key_u32 = u32::from_be_bytes(fourcc);
+            let req = SmcKeyData {
+                key: key_u32,
+                data8: 9, // kSMCGetKeyInfo
+                ..SmcKeyData::default()
+            };
+            let mut resp = SmcKeyData::default();
+            let mut out_size = size_of::<SmcKeyData>();
+
+            // SAFETY: `req` and `resp` are 80-byte `SmcKeyData` structs passed to selector `2`.
+            let kr = unsafe {
+                IOConnectCallStructMethod(
+                    conn,
+                    2,
+                    (&raw const req).cast::<c_void>(),
+                    size_of::<SmcKeyData>(),
+                    (&raw mut resp).cast::<c_void>(),
+                    &raw mut out_size,
+                )
+            };
+            if kr != KERN_SUCCESS || resp.result != 0 || resp.key_info.data_size == 0 {
+                return None;
+            }
+            let data_type = resp.key_info.data_type;
+            let data_size = resp.key_info.data_size;
+            let val = Self::read_smc_value(conn, key_u32, data_type, data_size)
+                .ok()
+                .flatten()?;
+            (5.0..=130.0).contains(&val).then_some((
+                SmcKeyCacheEntry {
+                    label,
+                    key_u32,
+                    data_type,
+                    data_size,
+                },
+                val,
+            ))
+        }
+
+        fn read_smc_thermal_sensors(
+            state: &mut CollectorInner,
+            sampled_at_ns: u64,
+            src_smc: SourceId,
+        ) -> Vec<ThermalSensorReading> {
+            let mut readings = Vec::new();
+            if state.smc.is_none() {
+                state.smc = Self::open_smc_connection();
+            }
+            let Some(smc) = state.smc.as_mut() else {
+                return readings;
+            };
 
             // Verified Apple Silicon SMC thermal keys (`0x1005db8c4` + M-series keys)
             const KEYS: &[(&str, [u8; 4])] = &[
@@ -882,87 +1151,47 @@ mod macos_collector {
                 contributed_by_stale: false,
             };
 
-            for &(label, fourcc) in KEYS {
-                if let Some(celsius) = Self::read_single_smc_temp(conn, fourcc)
-                    && (5.0..=130.0).contains(&celsius)
-                {
-                    readings.push(ThermalSensorReading {
-                        name: CompactString::const_new(label),
-                        celsius: Metric::measured(celsius, prov),
-                    });
+            let mut conn_broken = false;
+            if let Some(cached_keys) = smc.keys.as_ref() {
+                readings.reserve(cached_keys.len());
+                for entry in cached_keys {
+                    match Self::read_smc_value(
+                        smc.conn,
+                        entry.key_u32,
+                        entry.data_type,
+                        entry.data_size,
+                    ) {
+                        Ok(Some(celsius)) if (5.0..=130.0).contains(&celsius) => {
+                            readings.push(ThermalSensorReading {
+                                name: CompactString::const_new(entry.label),
+                                celsius: Metric::measured(celsius, prov),
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            conn_broken = true;
+                            break;
+                        }
+                    }
                 }
+            } else {
+                let mut discovered = Vec::new();
+                for &(label, fourcc) in KEYS {
+                    if let Some((entry, celsius)) = Self::probe_smc_key(smc.conn, label, fourcc) {
+                        discovered.push(entry);
+                        readings.push(ThermalSensorReading {
+                            name: CompactString::const_new(label),
+                            celsius: Metric::measured(celsius, prov),
+                        });
+                    }
+                }
+                smc.keys = Some(discovered);
             }
 
-            // SAFETY: `conn` was opened above via `IOServiceOpen`.
-            unsafe {
-                let _ = IOServiceClose(conn);
+            if conn_broken {
+                state.smc = None;
             }
             readings
-        }
-
-        fn read_single_smc_temp(conn: u32, fourcc: [u8; 4]) -> Option<f64> {
-            let key_u32 = u32::from_be_bytes(fourcc);
-            let mut req = SmcKeyData {
-                key: key_u32,
-                data8: 9, // kSMCGetKeyInfo
-                ..SmcKeyData::default()
-            };
-            let mut resp = SmcKeyData::default();
-            let mut out_size = size_of::<SmcKeyData>();
-
-            // SAFETY: `req` and `resp` are 80-byte `SmcKeyData` structs passed to selector `2`.
-            let kr1 = unsafe {
-                IOConnectCallStructMethod(
-                    conn,
-                    2,
-                    (&raw const req).cast::<c_void>(),
-                    size_of::<SmcKeyData>(),
-                    (&raw mut resp).cast::<c_void>(),
-                    &raw mut out_size,
-                )
-            };
-            if kr1 != KERN_SUCCESS || resp.result != 0 || resp.key_info.data_size == 0 {
-                return None;
-            }
-
-            let data_type = resp.key_info.data_type;
-            let data_size = resp.key_info.data_size;
-            req.key_info.data_size = data_size;
-            req.data8 = 5; // kSMCReadKey
-            resp = SmcKeyData::default();
-            out_size = size_of::<SmcKeyData>();
-
-            // SAFETY: `req` and `resp` are 80-byte `SmcKeyData` structs passed to selector `2`.
-            let kr2 = unsafe {
-                IOConnectCallStructMethod(
-                    conn,
-                    2,
-                    (&raw const req).cast::<c_void>(),
-                    size_of::<SmcKeyData>(),
-                    (&raw mut resp).cast::<c_void>(),
-                    &raw mut out_size,
-                )
-            };
-            if kr2 != KERN_SUCCESS || resp.result != 0 {
-                return None;
-            }
-
-            let flt_tag = u32::from_be_bytes(*b"flt ");
-            let sp78_tag = u32::from_be_bytes(*b"sp78");
-            if data_type == flt_tag && data_size == 4 {
-                let val = f32::from_le_bytes([
-                    resp.bytes[0],
-                    resp.bytes[1],
-                    resp.bytes[2],
-                    resp.bytes[3],
-                ]) as f64;
-                if val.is_finite() { Some(val) } else { None }
-            } else if data_type == sp78_tag && data_size == 2 {
-                let raw = i16::from_be_bytes([resp.bytes[0], resp.bytes[1]]);
-                Some((raw as f64) / 256.0)
-            } else {
-                None
-            }
         }
 
         fn collect_disks(
@@ -1351,9 +1580,53 @@ mod macos_collector {
 
             // Compute mach timebase factor to convert mach absolute time ticks to nanoseconds
             let (numer, denom) = mach_timebase();
+            let total_mem = sysctl_u64("hw.memsize").unwrap_or(0);
 
-            let mut next_procs: HashMap<ProcessKey, (u64, u64, ProcessSnapshot)> =
+            let mut next_procs: HashMap<ProcessKey, PrevProcDelta> =
                 HashMap::with_capacity(pid_count);
+            snapshot.processes.reserve(pid_count);
+
+            let compute_cpu_pct = |prev: Option<&PrevProcDelta>,
+                                   total_time_ns: u64,
+                                   source: SourceId,
+                                   quality: MetricQuality| {
+                if let Some(p) = prev {
+                    let dt_ns = sampled_at_ns.saturating_sub(p.sampled_at_ns);
+                    let pct_prov = MetricProvenance {
+                        source,
+                        unit_tag: Some(UnitTag::PERCENT),
+                        sampled_at_ns,
+                        window_ns: dt_ns,
+                        quality,
+                        contributed_by_stale: false,
+                    };
+                    if dt_ns > 0 && total_time_ns >= p.total_time_ns {
+                        let d_cpu = total_time_ns - p.total_time_ns;
+                        let pct = ((d_cpu as f64) / (dt_ns as f64) * 100.0).max(0.0);
+                        (Metric::measured(pct, pct_prov), pct)
+                    } else {
+                        (
+                            Metric::unavailable(UnavailableReason::NotYetAvailable, pct_prov),
+                            f64::NAN,
+                        )
+                    }
+                } else {
+                    (
+                        Metric::unavailable(
+                            UnavailableReason::NotYetAvailable,
+                            MetricProvenance {
+                                source,
+                                unit_tag: Some(UnitTag::PERCENT),
+                                sampled_at_ns,
+                                window_ns: 0,
+                                quality,
+                                contributed_by_stale: false,
+                            },
+                        ),
+                        f64::NAN,
+                    )
+                }
+            };
 
             for &pid in &pids[..pid_count] {
                 if pid <= 0 {
@@ -1386,52 +1659,47 @@ mod macos_collector {
                     let raw_ticks = ri.ri_user_time.saturating_add(ri.ri_system_time);
                     let total_time_ns = raw_ticks.saturating_mul(numer) / denom.max(1);
 
-                    let cpu_percent =
-                        if let Some((prev_time_ns, prev_at_ns, _)) = state.prev_procs.get(&key) {
-                            let dt_ns = sampled_at_ns.saturating_sub(*prev_at_ns);
-                            let pct_prov = MetricProvenance {
-                                source: src_rusage,
-                                unit_tag: Some(UnitTag::PERCENT),
-                                sampled_at_ns,
-                                window_ns: dt_ns,
-                                quality: MetricQuality::Authoritative,
-                                contributed_by_stale: false,
-                            };
-                            if dt_ns > 0 && total_time_ns >= *prev_time_ns {
-                                let d_cpu = total_time_ns - *prev_time_ns;
-                                let pct = ((d_cpu as f64) / (dt_ns as f64) * 100.0).max(0.0);
-                                Metric::measured(pct, pct_prov)
-                            } else {
-                                Metric::unavailable(UnavailableReason::NotYetAvailable, pct_prov)
-                            }
-                        } else {
-                            Metric::unavailable(
-                                UnavailableReason::NotYetAvailable,
-                                MetricProvenance {
-                                    source: src_rusage,
-                                    unit_tag: Some(UnitTag::PERCENT),
-                                    sampled_at_ns,
-                                    window_ns: 0,
-                                    quality: MetricQuality::Authoritative,
-                                    contributed_by_stale: false,
-                                },
-                            )
-                        };
+                    let (cpu_percent, last_cpu_pct) = compute_cpu_pct(
+                        state.prev_procs.get(&key),
+                        total_time_ns,
+                        src_rusage,
+                        MetricQuality::Authoritative,
+                    );
 
                     let bp = bytes_prov(src_rusage, MetricQuality::Authoritative);
+                    let (phys_footprint_bytes, last_mem_bytes) =
+                        if total_mem > 0 && ri.ri_phys_footprint > total_mem.saturating_mul(2) {
+                            (
+                                Metric::unavailable(UnavailableReason::TransientError, bp),
+                                f64::NAN,
+                            )
+                        } else {
+                            let v = ri.ri_phys_footprint as f64;
+                            (Metric::measured(v, bp), v)
+                        };
                     let proc_snap = ProcessSnapshot {
                         key,
                         ppid,
-                        name,
+                        name: name.clone(),
                         cpu_percent,
-                        phys_footprint_bytes: Metric::measured(ri.ri_phys_footprint as f64, bp),
+                        phys_footprint_bytes,
                         resident_bytes: Metric::measured(ri.ri_resident_size as f64, bp),
                         disk_read_bytes: Metric::measured(ri.ri_diskio_bytesread as f64, bp),
                         disk_write_bytes: Metric::measured(ri.ri_diskio_byteswritten as f64, bp),
                         exited_at_ns: None,
                     };
-                    snapshot.processes.push(proc_snap.clone());
-                    next_procs.insert(key, (total_time_ns, sampled_at_ns, proc_snap));
+                    snapshot.processes.push(proc_snap);
+                    next_procs.insert(
+                        key,
+                        PrevProcDelta {
+                            total_time_ns,
+                            sampled_at_ns,
+                            ppid,
+                            name,
+                            last_cpu_pct,
+                            last_mem_bytes,
+                        },
+                    );
                 } else {
                     // Check `errno` (`EPERM` / `EACCES` -> `AccessDenied`) and try `PROC_PIDTASKINFO` fallback (`0x1005a8e70`)
                     // SAFETY: `__error()` returns a valid pointer to thread-local `errno`.
@@ -1458,45 +1726,19 @@ mod macos_collector {
                     if ti_ret == ti_sz {
                         let raw_ticks = ti.pti_total_user.saturating_add(ti.pti_total_system);
                         let total_time_ns = raw_ticks.saturating_mul(numer) / denom.max(1);
-                        let cpu_percent = if let Some((prev_time_ns, prev_at_ns, _)) =
-                            state.prev_procs.get(&key)
-                        {
-                            let dt_ns = sampled_at_ns.saturating_sub(*prev_at_ns);
-                            let pct_prov = MetricProvenance {
-                                source: src_taskinfo,
-                                unit_tag: Some(UnitTag::PERCENT),
-                                sampled_at_ns,
-                                window_ns: dt_ns,
-                                quality: MetricQuality::Fallback,
-                                contributed_by_stale: false,
-                            };
-                            if dt_ns > 0 && total_time_ns >= *prev_time_ns {
-                                let d_cpu = total_time_ns - *prev_time_ns;
-                                let pct = ((d_cpu as f64) / (dt_ns as f64) * 100.0).max(0.0);
-                                Metric::measured(pct, pct_prov)
-                            } else {
-                                Metric::unavailable(UnavailableReason::NotYetAvailable, pct_prov)
-                            }
-                        } else {
-                            Metric::unavailable(
-                                UnavailableReason::NotYetAvailable,
-                                MetricProvenance {
-                                    source: src_taskinfo,
-                                    unit_tag: Some(UnitTag::PERCENT),
-                                    sampled_at_ns,
-                                    window_ns: 0,
-                                    quality: MetricQuality::Fallback,
-                                    contributed_by_stale: false,
-                                },
-                            )
-                        };
+                        let (cpu_percent, last_cpu_pct) = compute_cpu_pct(
+                            state.prev_procs.get(&key),
+                            total_time_ns,
+                            src_taskinfo,
+                            MetricQuality::Fallback,
+                        );
 
                         let bp_rusage = bytes_prov(src_rusage, MetricQuality::Authoritative);
                         let bp_fallback = bytes_prov(src_taskinfo, MetricQuality::Fallback);
                         let proc_snap = ProcessSnapshot {
                             key,
                             ppid,
-                            name,
+                            name: name.clone(),
                             cpu_percent,
                             phys_footprint_bytes: Metric::unavailable(reason, bp_rusage),
                             resident_bytes: Metric::measured(
@@ -1507,8 +1749,18 @@ mod macos_collector {
                             disk_write_bytes: Metric::unavailable(reason, bp_rusage),
                             exited_at_ns: None,
                         };
-                        snapshot.processes.push(proc_snap.clone());
-                        next_procs.insert(key, (total_time_ns, sampled_at_ns, proc_snap));
+                        snapshot.processes.push(proc_snap);
+                        next_procs.insert(
+                            key,
+                            PrevProcDelta {
+                                total_time_ns,
+                                sampled_at_ns,
+                                ppid,
+                                name,
+                                last_cpu_pct,
+                                last_mem_bytes: f64::NAN,
+                            },
+                        );
                     } else {
                         let bp = bytes_prov(src_rusage, MetricQuality::Authoritative);
                         let pct_prov = MetricProvenance {
@@ -1536,10 +1788,51 @@ mod macos_collector {
             }
 
             // Retain exited processes for `5,000,000,000` ns (`0x100544c7c`)
-            for (old_key, (_, _, mut old_snap)) in state.prev_procs.drain() {
-                if !next_procs.contains_key(&old_key) {
-                    old_snap.exited_at_ns = Some(sampled_at_ns);
-                    state.exited_procs.insert(old_key, old_snap);
+            if !state.prev_procs.is_empty() {
+                let src_exit = snapshot.intern_source("macos.proc.exited");
+                for (old_key, old) in state.prev_procs.drain() {
+                    if !next_procs.contains_key(&old_key) {
+                        let mk_metric = |val: f64, unit: UnitTag| {
+                            let prov = MetricProvenance {
+                                source: src_exit,
+                                unit_tag: Some(unit),
+                                sampled_at_ns: old.sampled_at_ns,
+                                window_ns: 0,
+                                quality: MetricQuality::Fallback,
+                                contributed_by_stale: true,
+                            };
+                            if val.is_finite() {
+                                Metric::measured(val, prov)
+                            } else {
+                                Metric::unavailable(UnavailableReason::NotYetAvailable, prov)
+                            }
+                        };
+                        let unavail_bytes = Metric::unavailable(
+                            UnavailableReason::NotYetAvailable,
+                            MetricProvenance {
+                                source: src_exit,
+                                unit_tag: Some(UnitTag::BYTES),
+                                sampled_at_ns: old.sampled_at_ns,
+                                window_ns: 0,
+                                quality: MetricQuality::Unknown,
+                                contributed_by_stale: true,
+                            },
+                        );
+                        state.exited_procs.insert(
+                            old_key,
+                            ProcessSnapshot {
+                                key: old_key,
+                                ppid: old.ppid,
+                                name: old.name,
+                                cpu_percent: mk_metric(old.last_cpu_pct, UnitTag::PERCENT),
+                                phys_footprint_bytes: mk_metric(old.last_mem_bytes, UnitTag::BYTES),
+                                resident_bytes: unavail_bytes,
+                                disk_read_bytes: unavail_bytes,
+                                disk_write_bytes: unavail_bytes,
+                                exited_at_ns: Some(sampled_at_ns),
+                            },
+                        );
+                    }
                 }
             }
             state.exited_procs.retain(|_, exited| {
@@ -1594,6 +1887,13 @@ impl MacCollector {
         self.inner.collect()
     }
 
+    pub fn collect_with_domains(
+        &self,
+        _domains: nexus_core::DomainMask,
+    ) -> nexus_core::SystemSnapshot {
+        self.collect()
+    }
+
     pub fn read_process_key(
         pid: i32,
     ) -> Option<(nexus_core::ProcessKey, i32, compact_str::CompactString)> {
@@ -1626,6 +1926,13 @@ impl MacCollector {
         self.inner.collect()
     }
 
+    pub fn collect_with_domains(
+        &self,
+        _domains: nexus_core::DomainMask,
+    ) -> nexus_core::SystemSnapshot {
+        self.collect()
+    }
+
     pub fn read_process_key(
         pid: i32,
     ) -> Option<(nexus_core::ProcessKey, i32, compact_str::CompactString)> {
@@ -1651,6 +1958,13 @@ impl MacCollector {
 
     pub fn collect(&self) -> nexus_core::SystemSnapshot {
         nexus_core::SystemSnapshot::new_empty(1, 1)
+    }
+
+    pub fn collect_with_domains(
+        &self,
+        _domains: nexus_core::DomainMask,
+    ) -> nexus_core::SystemSnapshot {
+        self.collect()
     }
 
     pub fn read_process_key(
@@ -1688,5 +2002,46 @@ mod tests {
             snap2.system.cpu_percent.state()
         );
         assert!(!snap2.processes.is_empty());
+
+        let cpu_only = collector.collect_with_domains(nexus_core::DomainMask::CPU_MEM_GPU);
+        assert_eq!(cpu_only.first_coherence_fault(), None);
+        assert!(cpu_only.processes.is_empty());
+        assert!(cpu_only.disks.is_empty());
+        assert!(cpu_only.networks.is_empty());
+    }
+
+    #[test]
+    fn parse_perf_levels_supports_two_tier_m4_and_three_tier_m6() {
+        // 2-tier Apple Silicon (e.g. M4: 4 Performance, 6 Efficiency = 10)
+        let m4 = parse_perf_levels(&[
+            (Some("Performance".to_string()), 4, 4),
+            (Some("Efficiency".to_string()), 6, 6),
+        ]);
+        assert_eq!(m4.perf_levels.len(), 2);
+        assert_eq!(m4.perf_cores, 4);
+        assert_eq!(m4.eff_cores, 6);
+        assert_eq!(m4.perf_levels[0].name, "Performance");
+        assert_eq!(m4.perf_levels[1].name, "Efficiency");
+
+        // 3-tier Apple Silicon (Apple M6: 2 Super, 4 Performance, 6 Efficiency = 12)
+        let m6 = parse_perf_levels(&[
+            (Some("Super".to_string()), 2, 2),
+            (Some("Performance".to_string()), 4, 4),
+            (Some("Efficiency".to_string()), 6, 6),
+        ]);
+        assert_eq!(m6.perf_levels.len(), 3);
+        assert_eq!(m6.perf_cores, 6); // 2 Super + 4 Performance
+        assert_eq!(m6.eff_cores, 6);
+        assert_eq!(
+            m6.perf_levels.iter().map(|t| t.logical_cores).sum::<u32>(),
+            12
+        );
+
+        // Missing names on a 2-tier system fallback to perflevel0=Performance, perflevel1=Efficiency
+        let unnamed = parse_perf_levels(&[(None, 4, 4), (Some("  ".to_string()), 6, 6)]);
+        assert_eq!(unnamed.perf_cores, 4);
+        assert_eq!(unnamed.eff_cores, 6);
+        assert_eq!(unnamed.perf_levels[0].name, "Performance");
+        assert_eq!(unnamed.perf_levels[1].name, "Efficiency");
     }
 }

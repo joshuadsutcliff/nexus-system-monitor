@@ -11,10 +11,8 @@ use core_foundation_sys::string::CFStringRef;
 #[cfg(target_os = "macos")]
 use libloading::{Library, Symbol};
 #[cfg(target_os = "macos")]
-use nexus_core::{
-    ClusterClockMetric, MediaEngineBlockMetric, Metric, MetricProvenance, MetricQuality,
-    SocPowerMetrics, SourceId, UnavailableReason, UnitTag,
-};
+use nexus_core::{ClusterClockMetric, MediaEngineBlockMetric, SocPowerMetrics};
+use nexus_core::{Metric, MetricProvenance, MetricQuality, SourceId, UnavailableReason, UnitTag};
 use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
@@ -351,11 +349,7 @@ impl IoReportSampler {
         let _delta_guard = CfGuard(delta_dict.cast());
 
         let dt_sec = (dt_ns as f64) / 1_000_000_000.0;
-        let mut cpu_joules: Option<f64> = None;
-        let mut gpu_joules: Option<f64> = None;
-        let mut ane_joules: Option<f64> = None;
-        let mut dram_joules: Option<f64> = None;
-        let mut pmp_joules: Option<f64> = None;
+        let mut energy = EnergyModelAccumulator::default();
         let mut p_res_sum = 0.0_f64;
         let mut p_res_cnt = 0u32;
         let mut e_res_sum = 0.0_f64;
@@ -401,37 +395,12 @@ impl IoReportSampler {
                 let unit_opt = unsafe { cfstring_to_string((self.fn_get_unit_label)(ch)) };
                 let unit = unit_opt.as_deref().unwrap_or("").trim();
 
-                if let Some(scale) = energy_unit_to_joules(unit) {
+                if group.eq_ignore_ascii_case("Energy Model")
+                    && energy_unit_to_joules(unit).is_some()
+                {
                     // SAFETY: `ch` is a simple integer energy channel.
                     let raw = unsafe { (self.fn_get_int_value)(ch, 0) };
-                    if raw >= 0 {
-                        let joules = (raw as f64) * scale;
-                        match name.as_str() {
-                            "CPU Energy" => {
-                                cpu_joules = Some(cpu_joules.unwrap_or(0.0).max(joules));
-                            }
-                            "CPU" if cpu_joules.is_none() => {
-                                cpu_joules = Some(joules);
-                            }
-                            "GPU Energy" => {
-                                // Prefer "GPU Energy" (nJ) over "GPU" (0 mJ) on Apple M4
-                                gpu_joules = Some(joules);
-                            }
-                            "GPU" if gpu_joules.is_none() => {
-                                gpu_joules = Some(joules);
-                            }
-                            "ANE" | "ANE Energy" => {
-                                ane_joules = Some(ane_joules.unwrap_or(0.0).max(joules));
-                            }
-                            "DRAM" | "DRAM Energy" => {
-                                dram_joules = Some(dram_joules.unwrap_or(0.0).max(joules));
-                            }
-                            "PMP" | "PMP Energy" => {
-                                pmp_joules = Some(pmp_joules.unwrap_or(0.0).max(joules));
-                            }
-                            _ => {}
-                        }
-                    }
+                    let _ = energy.record(&group, &name, unit, raw);
                     continue;
                 }
 
@@ -450,41 +419,47 @@ impl IoReportSampler {
                     }
 
                     if state_cnt > 1 && (name.starts_with("PCPU") || name.starts_with("ECPU")) {
+                        let is_noise = is_excluded_cluster_clock_channel(&name);
                         if let Some(active_pct) = compute_active_residency_percent(&states) {
-                            if name.starts_with("PCPU") {
-                                p_res_sum += active_pct;
-                                p_res_cnt += 1;
-                            } else {
-                                e_res_sum += active_pct;
-                                e_res_cnt += 1;
-                            }
                             let eff_mhz = decode_dvfs_effective_mhz(&states);
-                            if let Some(mhz) = eff_mhz {
+                            if !is_noise {
                                 if name.starts_with("PCPU") {
-                                    p_mhz_sum += mhz;
-                                    p_mhz_cnt += 1;
+                                    p_res_sum += active_pct;
+                                    p_res_cnt += 1;
                                 } else {
-                                    e_mhz_sum += mhz;
-                                    e_mhz_cnt += 1;
+                                    e_res_sum += active_pct;
+                                    e_res_cnt += 1;
+                                }
+                                if let Some(mhz) = eff_mhz {
+                                    if name.starts_with("PCPU") {
+                                        p_mhz_sum += mhz;
+                                        p_mhz_cnt += 1;
+                                    } else {
+                                        e_mhz_sum += mhz;
+                                        e_mhz_cnt += 1;
+                                    }
                                 }
                             }
-                            cluster_clocks.push(ClusterClockMetric {
-                                cluster_name: CompactString::from(name.as_str()),
-                                is_performance: name.starts_with("PCPU"),
-                                effective_mhz: match eff_mhz {
-                                    Some(mhz) => {
-                                        Metric::measured(mhz, mhz_prov(src_ioreport, dt_ns))
-                                    }
-                                    None => Metric::unavailable(
-                                        UnavailableReason::Unsupported,
-                                        mhz_prov(src_ioreport, dt_ns),
+                            upsert_cluster_clock(
+                                &mut cluster_clocks,
+                                ClusterClockMetric {
+                                    cluster_name: CompactString::from(name.as_str()),
+                                    is_performance: name.starts_with("PCPU"),
+                                    effective_mhz: match eff_mhz {
+                                        Some(mhz) => {
+                                            Metric::measured(mhz, mhz_prov(src_ioreport, dt_ns))
+                                        }
+                                        None => Metric::unavailable(
+                                            UnavailableReason::Unsupported,
+                                            mhz_prov(src_ioreport, dt_ns),
+                                        ),
+                                    },
+                                    active_residency_percent: Metric::measured(
+                                        active_pct,
+                                        pct_prov(src_ioreport, dt_ns),
                                     ),
                                 },
-                                active_residency_percent: Metric::measured(
-                                    active_pct,
-                                    pct_prov(src_ioreport, dt_ns),
-                                ),
-                            });
+                            );
                         }
                     } else if (group.eq_ignore_ascii_case("GPU Stats")
                         || subgroup.eq_ignore_ascii_case("GPU Performance States")
@@ -521,32 +496,23 @@ impl IoReportSampler {
             }
         };
 
+        let cpu_joules = energy.resolved_cpu_joules();
         let cpu_watts = to_watt_metric(cpu_joules);
-        let gpu_watts = to_watt_metric(gpu_joules);
-        let ane_watts = to_watt_metric(ane_joules);
-        let dram_watts = to_watt_metric(dram_joules);
-        let pmp_power_watts = to_watt_metric(pmp_joules);
+        let gpu_watts = to_watt_metric(energy.gpu_joules);
+        let ane_watts = to_watt_metric(energy.ane_joules);
+        let dram_watts = to_watt_metric(energy.dram_joules);
+        let pmp_power_watts = to_watt_metric(energy.pmp_joules);
 
-        let ioreport_sum_w = cpu_joules.unwrap_or(0.0)
-            + gpu_joules.unwrap_or(0.0)
-            + ane_joules.unwrap_or(0.0)
-            + dram_joules.unwrap_or(0.0);
-        let package_watts = if ioreport_sum_w > 0.0 {
-            Metric::measured(
-                (ioreport_sum_w / dt_sec).clamp(0.0, 1000.0),
-                base_prov(src_ioreport, dt_ns, MetricQuality::Authoritative),
-            )
-        } else if let Some(load_w) = system_load_w.or(system_power_in_w) {
-            Metric::measured(
-                load_w.clamp(0.0, 1000.0),
-                base_prov(src_power_telem, dt_ns, MetricQuality::Fallback),
-            )
-        } else {
-            Metric::unavailable(
-                UnavailableReason::Unsupported,
-                base_prov(src_ioreport, dt_ns, MetricQuality::Unknown),
-            )
-        };
+        let package_watts = compute_package_watts(
+            &energy,
+            dt_sec,
+            sampled_at_ns,
+            dt_ns,
+            src_ioreport,
+            src_power_telem,
+            system_power_in_w,
+            system_load_w,
+        );
 
         let p_cluster_active_residency_percent = if p_res_cnt > 0 {
             Metric::measured(
@@ -907,11 +873,173 @@ fn compute_active_residency_percent(states: &[(String, i64)]) -> Option<f64> {
     Some(((active as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
 }
 
-#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+pub(crate) struct EnergyModelAccumulator {
+    pub cpu_joules: Option<f64>,
+    pub gpu_joules: Option<f64>,
+    pub ane_joules: Option<f64>,
+    pub dram_joules: Option<f64>,
+    pub pmp_joules: Option<f64>,
+    pub agg_cluster_joules: f64,
+    pub numbered_cluster_joules: f64,
+}
+
+impl EnergyModelAccumulator {
+    /// Records one `"Energy Model"` channel reading. Returns `true` if handled as an energy channel.
+    pub fn record(&mut self, group: &str, name: &str, unit: &str, raw: i64) -> bool {
+        if !group.eq_ignore_ascii_case("Energy Model") {
+            return false;
+        }
+        let Some(scale) = energy_unit_to_joules(unit) else {
+            return false;
+        };
+        if raw >= 0 {
+            let joules = (raw as f64) * scale;
+            let trimmed = name.trim();
+            match trimmed {
+                "CPU Energy" => {
+                    self.cpu_joules = Some(self.cpu_joules.unwrap_or(0.0).max(joules));
+                }
+                "CPU" if self.cpu_joules.is_none_or(|v| v <= 0.0) => {
+                    self.cpu_joules = Some(joules);
+                }
+                "GPU Energy" => {
+                    // Prefer "GPU Energy" (nJ) over "GPU" (0 mJ) on Apple M4
+                    self.gpu_joules = Some(joules);
+                }
+                "GPU" if self.gpu_joules.is_none() => {
+                    self.gpu_joules = Some(joules);
+                }
+                "ANE" | "ANE Energy" => {
+                    self.ane_joules = Some(self.ane_joules.unwrap_or(0.0).max(joules));
+                }
+                "DRAM" | "DRAM Energy" => {
+                    self.dram_joules = Some(self.dram_joules.unwrap_or(0.0).max(joules));
+                }
+                "PMP" | "PMP Energy" => {
+                    self.pmp_joules = Some(self.pmp_joules.unwrap_or(0.0).max(joules));
+                }
+                _ => {
+                    let up = trimmed.to_ascii_uppercase();
+                    if !is_excluded_cpu_energy_channel(&up) {
+                        if matches!(up.as_str(), "ECPU" | "PCPU" | "SCPU" | "MCPU") {
+                            self.agg_cluster_joules += joules;
+                        } else if is_numbered_cpu_cluster_channel(&up) {
+                            self.numbered_cluster_joules += joules;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn resolved_cpu_joules(&self) -> Option<f64> {
+        if self.cpu_joules.is_some_and(|v| v > 0.0) {
+            self.cpu_joules
+        } else if self.agg_cluster_joules > 0.0 {
+            Some(self.agg_cluster_joules)
+        } else if self.numbered_cluster_joules > 0.0 {
+            Some(self.numbered_cluster_joules)
+        } else {
+            self.cpu_joules
+        }
+    }
+}
+
+fn is_excluded_cpu_energy_channel(up: &str) -> bool {
+    up.ends_with("_SRAM") || up.contains("DTL") || up.ends_with("CPM")
+}
+
+fn is_excluded_cluster_clock_channel(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    up.ends_with("_TRIG") || is_excluded_cpu_energy_channel(&up)
+}
+
+fn upsert_cluster_clock(cluster_clocks: &mut Vec<ClusterClockMetric>, entry: ClusterClockMetric) {
+    let new_measured = matches!(
+        entry.effective_mhz.reading,
+        nexus_core::MetricReading::Measured { .. }
+    );
+    if let Some(existing) = cluster_clocks
+        .iter_mut()
+        .find(|c| c.cluster_name == entry.cluster_name)
+    {
+        let existing_measured = matches!(
+            existing.effective_mhz.reading,
+            nexus_core::MetricReading::Measured { .. }
+        );
+        if !existing_measured && new_measured {
+            *existing = entry;
+        }
+        return;
+    }
+    cluster_clocks.push(entry);
+}
+
+fn is_numbered_cpu_cluster_channel(up: &str) -> bool {
+    ["ECPU", "PCPU", "SCPU", "MCPU"].iter().any(|prefix| {
+        up.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_package_watts(
+    acc: &EnergyModelAccumulator,
+    dt_sec: f64,
+    sampled_at_ns: u64,
+    dt_ns: u64,
+    src_ioreport: SourceId,
+    src_power_telem: SourceId,
+    system_power_in_w: Option<f64>,
+    system_load_w: Option<f64>,
+) -> Metric<f64> {
+    let base_prov = |src: SourceId, quality: MetricQuality| MetricProvenance {
+        source: src,
+        unit_tag: Some(UnitTag::WATTS),
+        sampled_at_ns,
+        window_ns: dt_ns,
+        quality,
+        contributed_by_stale: false,
+    };
+    let cpu_joules = acc.resolved_cpu_joules();
+    let ioreport_sum_w = cpu_joules.unwrap_or(0.0)
+        + acc.gpu_joules.unwrap_or(0.0)
+        + acc.ane_joules.unwrap_or(0.0)
+        + acc.dram_joules.unwrap_or(0.0)
+        + acc.pmp_joules.unwrap_or(0.0);
+
+    if cpu_joules.unwrap_or(0.0) <= 0.0
+        && let Some(load_w) = system_load_w.or(system_power_in_w)
+    {
+        Metric::measured(
+            load_w.clamp(0.0, 1000.0),
+            base_prov(src_power_telem, MetricQuality::Fallback),
+        )
+    } else if ioreport_sum_w > 0.0 && dt_sec > 0.0 {
+        Metric::measured(
+            (ioreport_sum_w / dt_sec).clamp(0.0, 1000.0),
+            base_prov(src_ioreport, MetricQuality::Authoritative),
+        )
+    } else if let Some(load_w) = system_load_w.or(system_power_in_w) {
+        Metric::measured(
+            load_w.clamp(0.0, 1000.0),
+            base_prov(src_power_telem, MetricQuality::Fallback),
+        )
+    } else {
+        Metric::unavailable(
+            UnavailableReason::Unsupported,
+            base_prov(src_ioreport, MetricQuality::Unknown),
+        )
+    }
+}
+
 fn energy_unit_to_joules(unit: &str) -> Option<f64> {
-    match unit {
+    match unit.trim() {
+        "pJ" => Some(1e-12),
         "nJ" => Some(1e-9),
-        "uJ" | "µJ" => Some(1e-6),
+        "uJ" | "\u{00b5}J" | "\u{03bc}J" => Some(1e-6),
         "mJ" => Some(1e-3),
         "J" => Some(1.0),
         _ => None,
@@ -1029,5 +1157,169 @@ mod tests {
             ("P2".to_string(), 200),
         ];
         assert_eq!(decode_dvfs_effective_mhz(&unmapped), None);
+    }
+
+    #[test]
+    fn energy_unit_to_joules_supports_trimmed_si_units_including_greek_mu_and_pj() {
+        assert_eq!(energy_unit_to_joules(" pJ "), Some(1e-12));
+        assert_eq!(energy_unit_to_joules("nJ"), Some(1e-9));
+        assert_eq!(energy_unit_to_joules("uJ"), Some(1e-6));
+        assert_eq!(energy_unit_to_joules("\u{00b5}J"), Some(1e-6));
+        assert_eq!(energy_unit_to_joules("\u{03bc}J"), Some(1e-6));
+        assert_eq!(energy_unit_to_joules(" mJ\n"), Some(1e-3));
+        assert_eq!(energy_unit_to_joules("J"), Some(1.0));
+        assert_eq!(energy_unit_to_joules("W"), None);
+    }
+
+    #[test]
+    fn energy_accumulator_aggregates_clusters_without_double_counting_sram_dtl_cpm() {
+        let mut acc = EnergyModelAccumulator::default();
+
+        // Non-"Energy Model" group must be ignored
+        assert!(!acc.record("CPU Stats", "CPU Energy", "mJ", 5000));
+        assert_eq!(acc.resolved_cpu_joules(), None);
+
+        // "CPU Energy" at 0.0 must NOT shadow a nonzero "CPU" channel
+        assert!(acc.record("Energy Model", "CPU Energy", "mJ", 0));
+        assert!(acc.record("Energy Model", "CPU", "mJ", 1200));
+        assert!((acc.resolved_cpu_joules().unwrap() - 1.2).abs() < 1e-9);
+
+        // Excluded *_SRAM, *DTL*, *CPM must never be counted; aggregate cluster beats numbered
+        let mut cluster_acc = EnergyModelAccumulator::default();
+        assert!(cluster_acc.record("Energy Model", "CPU Energy", "mJ", 0));
+        assert!(cluster_acc.record("Energy Model", "ECPU_SRAM", "mJ", 500));
+        assert!(cluster_acc.record("Energy Model", "PCPU_DTL0", "mJ", 500));
+        assert!(cluster_acc.record("Energy Model", "ECPU_CPM", "mJ", 500));
+        assert!(cluster_acc.record("Energy Model", "ECPU", "mJ", 800));
+        assert!(cluster_acc.record("Energy Model", "PCPU", "mJ", 1200));
+        assert!(cluster_acc.record("Energy Model", "SCPU", "mJ", 600));
+        assert!(cluster_acc.record("Energy Model", "ECPU0", "mJ", 400));
+        assert!(cluster_acc.record("Energy Model", "PCPU0", "mJ", 700));
+        assert!((cluster_acc.resolved_cpu_joules().unwrap() - 2.6).abs() < 1e-9);
+
+        // When aggregate cluster channels are absent/zero, numbered per-core channels sum
+        let mut numbered_acc = EnergyModelAccumulator::default();
+        assert!(numbered_acc.record("Energy Model", "ECPU0", "mJ", 300));
+        assert!(numbered_acc.record("Energy Model", "ECPU1", "mJ", 200));
+        assert!(numbered_acc.record("Energy Model", "PCPU0", "mJ", 500));
+        assert!(numbered_acc.record("Energy Model", "SCPU0", "mJ", 400));
+        assert!(numbered_acc.record("Energy Model", "MCPU0", "mJ", 100));
+        assert!(numbered_acc.record("Energy Model", "ECPU0_SRAM", "mJ", 999));
+        assert!((numbered_acc.resolved_cpu_joules().unwrap() - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn package_watts_falls_back_when_cpu_joules_zero_and_gpu_is_tiny_residual() {
+        use nexus_core::MetricReading;
+
+        let mut acc = EnergyModelAccumulator::default();
+        acc.record("Energy Model", "CPU Energy", "mJ", 0);
+        acc.record("Energy Model", "ANE", "mJ", 0);
+        acc.record("Energy Model", "DRAM", "mJ", 0);
+        // Tiny GPU residual (~0.12 W over 1s)
+        acc.record("Energy Model", "GPU Energy", "nJ", 120_000_000);
+        acc.record("Energy Model", "PMP", "mJ", 0);
+
+        let src_ioreport = SourceId(1);
+        let src_power_telem = SourceId(2);
+        let pkg = compute_package_watts(
+            &acc,
+            1.0,
+            1_000_000_000,
+            1_000_000_000,
+            src_ioreport,
+            src_power_telem,
+            Some(9.8),
+            Some(10.5),
+        );
+
+        assert_eq!(pkg.provenance.quality, MetricQuality::Fallback);
+        assert_eq!(pkg.provenance.source, src_power_telem);
+        match pkg.reading {
+            MetricReading::Measured { value, .. } => assert!((value - 10.5).abs() < 1e-6),
+            other => panic!("expected Measured fallback, got {other:?}"),
+        }
+
+        // Also test PMP inclusion and Authoritative path when CPU energy is positive
+        let mut active_acc = EnergyModelAccumulator::default();
+        active_acc.record("Energy Model", "CPU Energy", "mJ", 4000);
+        active_acc.record("Energy Model", "GPU Energy", "nJ", 500_000_000);
+        active_acc.record("Energy Model", "PMP Energy", "mJ", 500);
+        let pkg_active = compute_package_watts(
+            &active_acc,
+            1.0,
+            2_000_000_000,
+            1_000_000_000,
+            src_ioreport,
+            src_power_telem,
+            Some(9.8),
+            Some(10.5),
+        );
+        assert_eq!(pkg_active.provenance.quality, MetricQuality::Authoritative);
+        assert_eq!(pkg_active.provenance.source, src_ioreport);
+        match pkg_active.reading {
+            MetricReading::Measured { value, .. } => assert!((value - 5.0).abs() < 1e-6),
+            other => panic!("expected Measured authoritative, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cluster_clock_noise_filter_and_dedup_prefer_measured_mhz() {
+        use nexus_core::MetricReading;
+        assert!(is_excluded_cluster_clock_channel("ECPU_TRIG"));
+        assert!(is_excluded_cluster_clock_channel("pcpu_sram"));
+        assert!(is_excluded_cluster_clock_channel("PCPU_DTL0"));
+        assert!(is_excluded_cluster_clock_channel("ECPU_CPM"));
+        assert!(!is_excluded_cluster_clock_channel("PCPU"));
+        assert!(!is_excluded_cluster_clock_channel("ECPU0"));
+
+        let prov_mhz = MetricProvenance {
+            source: SourceId(1),
+            unit_tag: Some(UnitTag::MEGAHERTZ),
+            sampled_at_ns: 1,
+            window_ns: 1,
+            quality: MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        let prov_pct = MetricProvenance {
+            unit_tag: Some(UnitTag::PERCENT),
+            ..prov_mhz
+        };
+
+        let mut list = Vec::new();
+        upsert_cluster_clock(
+            &mut list,
+            ClusterClockMetric {
+                cluster_name: CompactString::const_new("ECPU"),
+                is_performance: false,
+                effective_mhz: Metric::unavailable(UnavailableReason::Unsupported, prov_mhz),
+                active_residency_percent: Metric::measured(10.0, prov_pct),
+            },
+        );
+        upsert_cluster_clock(
+            &mut list,
+            ClusterClockMetric {
+                cluster_name: CompactString::const_new("ECPU"),
+                is_performance: false,
+                effective_mhz: Metric::measured(1850.0, prov_mhz),
+                active_residency_percent: Metric::measured(24.0, prov_pct),
+            },
+        );
+        // Subsequent unavailable entry must not overwrite the measured entry
+        upsert_cluster_clock(
+            &mut list,
+            ClusterClockMetric {
+                cluster_name: CompactString::const_new("ECPU"),
+                is_performance: false,
+                effective_mhz: Metric::unavailable(UnavailableReason::Unsupported, prov_mhz),
+                active_residency_percent: Metric::measured(5.0, prov_pct),
+            },
+        );
+
+        assert_eq!(list.len(), 1);
+        match list[0].effective_mhz.reading {
+            MetricReading::Measured { value, .. } => assert!((value - 1850.0).abs() < 1e-6),
+            other => panic!("expected measured MHz, got {other:?}"),
+        }
     }
 }

@@ -102,6 +102,55 @@ impl Destination {
     }
 }
 
+/// Sub-section selector for the `Performance` destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum PerfSubTab {
+    #[default]
+    Cpu,
+    Memory,
+    Disks,
+    Network,
+    Gpu,
+    Npu,
+    Energy,
+    Thermals,
+}
+
+impl PerfSubTab {
+    pub const ALL: [Self; 8] = [
+        Self::Cpu,
+        Self::Memory,
+        Self::Disks,
+        Self::Network,
+        Self::Gpu,
+        Self::Npu,
+        Self::Energy,
+        Self::Thermals,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        self.label_for(HostPlatform::current())
+    }
+
+    #[inline]
+    pub const fn label_for(self, platform: HostPlatform) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Memory => "Memory",
+            Self::Disks => "Disks",
+            Self::Network => "Network",
+            Self::Gpu => "GPU",
+            Self::Npu => match platform {
+                HostPlatform::MacOs => "ANE / NPU",
+                HostPlatform::Windows | HostPlatform::Linux => "NPU",
+            },
+            Self::Energy => "Energy",
+            Self::Thermals => "Thermals",
+        }
+    }
+}
+
 /// Heat ramp RGBA mapping (`v` in `[0.0, 1.0]`):
 /// - Clamps `v` to `[0.0, 1.0]` (NaN -> `0.0`)
 /// - Alpha `A = 0.28 * v + 0.10` (`[0.10, 0.38]`)
@@ -395,6 +444,37 @@ impl ProcessTableState {
         }
         self.tree_epoch += 1;
         self.cached_key = None;
+    }
+
+    /// Expands every ancestor of `target_pid` so the row is visible in Tree mode.
+    pub fn ensure_pid_visible_in_tree(&mut self, snap: &SystemSnapshot, target_pid: i32) {
+        if !self.is_tree() {
+            return;
+        }
+        let mut by_pid: HashMap<i32, &ProcessSnapshot> = HashMap::with_capacity(snap.processes.len());
+        for p in &snap.processes {
+            by_pid.insert(p.key.pid, p);
+        }
+        let mut visited = HashSet::new();
+        let mut cur_pid = target_pid;
+        let mut changed = false;
+        while visited.insert(cur_pid) {
+            let Some(proc_snap) = by_pid.get(&cur_pid) else {
+                break;
+            };
+            let id = proc_snap.key.to_collapsed_id_string();
+            if self.expanded_process_ids.insert(id) {
+                changed = true;
+            }
+            if proc_snap.ppid <= 0 || proc_snap.ppid == cur_pid {
+                break;
+            }
+            cur_pid = proc_snap.ppid;
+        }
+        if changed {
+            self.tree_epoch += 1;
+            self.cached_key = None;
+        }
     }
 
     /// True in Tree mode.

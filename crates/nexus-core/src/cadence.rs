@@ -210,7 +210,7 @@ pub struct SnapshotPublisher {
 
 impl SnapshotPublisher {
     /// Publishes a verified coherent snapshot to the depth-1 UI watch channel and bounded
-    /// automation (capacity 32) and storage (capacity 64) rings without blocking the sampler.
+    /// automation (capacity 8) and storage (capacity 8) rings without blocking the sampler.
     pub fn publish(&self, snapshot: Arc<SystemSnapshot>) {
         let _ = self.ui_tx.send(Arc::clone(&snapshot));
         let _ = self.automation_tx.try_send(Arc::clone(&snapshot));
@@ -227,15 +227,15 @@ impl SnapshotPublisher {
 pub struct SnapshotHub {
     /// Depth-1 coalescing channel for the main UI and up to 6 pop-outs.
     pub ui_inbox: watch::Receiver<Arc<SystemSnapshot>>,
-    /// Dedicated bounded ring (capacity 32) for `RulesEngine` and `AlertsService`.
+    /// Dedicated bounded ring (capacity 8) for `RulesEngine` and `AlertsService`.
     pub automation_rx: mpsc::Receiver<Arc<SystemSnapshot>>,
-    /// Dedicated bounded ring (capacity 64) for the single-threaded SQLite writer actor.
+    /// Dedicated bounded ring (capacity 8) for the single-threaded SQLite writer actor.
     pub storage_rx: mpsc::Receiver<Arc<SystemSnapshot>>,
 }
 
 impl SnapshotHub {
-    pub const AUTOMATION_CAPACITY: usize = 32;
-    pub const STORAGE_CAPACITY: usize = 64;
+    pub const AUTOMATION_CAPACITY: usize = 8;
+    pub const STORAGE_CAPACITY: usize = 8;
 
     pub fn new(initial: Arc<SystemSnapshot>) -> (SnapshotPublisher, Self) {
         let (ui_tx, ui_inbox) = watch::channel(initial);

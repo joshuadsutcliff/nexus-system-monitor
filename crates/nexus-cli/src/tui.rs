@@ -14,7 +14,7 @@ use nexus_collectors_macos::system_ops::{
 };
 use nexus_core::{
     DisplayMode, HealthScoring, Metric, MetricReading, NetworkConnectionEntry, ServiceEntry,
-    StartupItem, SystemSnapshot, bundled,
+    StartupItem, SystemSnapshot, bundled, format_perf_levels,
 };
 use nexus_disk::{DiskScanReport, RectBounds, compute_squarified_treemap, scan_directory_parallel};
 use nexus_ui::{TaskManagerApp, validate_all_embedded_shaders};
@@ -518,13 +518,24 @@ fn draw_performance_pane(f: &mut Frame<'_>, area: Rect, state: &mut TuiState, ac
     let snap = &state.snapshot;
     let sp = &snap.hardware_telemetry.soc_power;
     let th = &snap.hardware_telemetry.thermals;
-    let lines = vec![
-        Line::from(format!(
-            "Topology:    {} P-cores + {} E-cores ({} logical) | GPU: {}",
+    let topology_str = if snap.system.perf_levels.len() > 2 {
+        format!(
+            "{} ({} logical)",
+            format_perf_levels(&snap.system.perf_levels),
+            snap.system.cores.len()
+        )
+    } else {
+        format!(
+            "{} P-cores + {} E-cores ({} logical)",
             snap.system.performance_core_count,
             snap.system.efficiency_core_count,
-            snap.system.cores.len(),
-            snap.system.gpu_model
+            snap.system.cores.len()
+        )
+    };
+    let lines = vec![
+        Line::from(format!(
+            "Topology:    {} | GPU: {}",
+            topology_str, snap.system.gpu_model
         )),
         Line::from(format!(
             "CPU Load:    Total={} | User={} | Kernel={} | LoadAvg(1m)={}",

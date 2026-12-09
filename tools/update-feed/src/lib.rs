@@ -56,7 +56,7 @@ pub const ASSET_MAP: &[(&str, &str)] = &[
     ),
     (
         "macos-aarch64-app",
-        "NexusMonitor-MacOS-Portable-{v}.tar.gz",
+        "NexusMonitor-MacOS-arm64-Portable-{v}.tar.gz",
     ),
     (
         "macos-x86_64-app",
