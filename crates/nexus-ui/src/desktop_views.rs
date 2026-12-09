@@ -16,7 +16,6 @@ use compact_str::CompactString;
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2,
 };
-use serde::{Deserialize, Serialize};
 use nexus_automation::{
     AlertNotification, AutoBalanceService, IdleThrottleService, PerformanceProfileService,
     QuietHoursService, RuleTriggerEvent,
@@ -41,6 +40,7 @@ use nexus_disk::{
     DiskScanReport, DiskSnapshotDiff, DiskSnapshotInfo, DiskSnapshotStore, DuplicateGroup,
     MetricsHistoryStore, RectBounds, TreemapRect, compute_squarified_treemap, find_duplicates,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -311,7 +311,9 @@ pub fn hig_card<R>(
                 if scope.card_count == 1 {
                     scope.measured_outer_h = Some(nat_outer_h);
                 }
-                let target = (scope.card_count == 1).then_some(scope.target_outer_h).flatten();
+                let target = (scope.card_count == 1)
+                    .then_some(scope.target_outer_h)
+                    .flatten();
                 d.insert_temp(scope_id, scope);
                 target
             });
@@ -1625,10 +1627,7 @@ pub fn draw_history_line<T: SparklineScalar>(
         let y_max = if scale_100 {
             100.0
         } else {
-            values
-                .iter()
-                .map(|v| v.as_f64())
-                .fold(1.0_f64, f64::max)
+            values.iter().map(|v| v.as_f64()).fold(1.0_f64, f64::max)
         };
         let n = values.len();
         let pts: Vec<Pos2> = values
@@ -1819,13 +1818,7 @@ pub fn draw_inline_hbar(ui: &mut egui::Ui, frac: f32, label: &str, accent: Color
     draw_inline_hbar_w(ui, 56.0, frac, label, accent);
 }
 
-pub fn draw_inline_hbar_w(
-    ui: &mut egui::Ui,
-    bar_w: f32,
-    frac: f32,
-    label: &str,
-    accent: Color32,
-) {
+pub fn draw_inline_hbar_w(ui: &mut egui::Ui, bar_w: f32, frac: f32, label: &str, accent: Color32) {
     ui.horizontal(|ui| {
         draw_hig_progress_bar(ui, bar_w, 8.0, frac, accent);
         ui.label(label);
@@ -2433,7 +2426,10 @@ pub fn draw_services_view(
             ui.separator();
             for (filter_opt, label) in [
                 (None, format!("All ({total_services})")),
-                (Some(ServiceState::Running), format!("Running ({running_count})")),
+                (
+                    Some(ServiceState::Running),
+                    format!("Running ({running_count})"),
+                ),
                 (
                     Some(ServiceState::Stopped),
                     format!("Stopped / On-Demand ({stopped_count})"),
@@ -2453,7 +2449,9 @@ pub fn draw_services_view(
             if plat.is_macos()
                 && ui
                     .small_button("Login Items...")
-                    .on_hover_text("Open macOS System Settings › General › Login Items & Extensions")
+                    .on_hover_text(
+                        "Open macOS System Settings › General › Login Items & Extensions",
+                    )
                     .clicked()
             {
                 open_macos_privacy_pane(
@@ -2535,7 +2533,8 @@ pub fn draw_services_view(
                                 toggle: i.modifiers.command,
                             });
                             for svc in &visible {
-                                let is_sel = cache.service_selection.contains(&svc.name.to_string());
+                                let is_sel =
+                                    cache.service_selection.contains(&svc.name.to_string());
                                 let lbl_resp = ui.add(
                                     egui::Button::selectable(is_sel, svc.name.as_str())
                                         .frame_when_inactive(false),
@@ -2546,9 +2545,11 @@ pub fn draw_services_view(
                                     lbl_resp.on_hover_text(format!("Binary: {}", svc.binary_path))
                                 };
                                 if lbl_resp.clicked() {
-                                    cache
-                                        .service_selection
-                                        .click(&svc.name.to_string(), mods, &order);
+                                    cache.service_selection.click(
+                                        &svc.name.to_string(),
+                                        mods,
+                                        &order,
+                                    );
                                 }
                                 if lbl_resp.secondary_clicked() {
                                     cache
@@ -2578,12 +2579,16 @@ pub fn draw_services_view(
                                     },
                                     ServiceState::Paused
                                     | ServiceState::StartPending
-                                    | ServiceState::StopPending => (svc.state.as_str(), hig_amber(ui)),
+                                    | ServiceState::StopPending => {
+                                        (svc.state.as_str(), hig_amber(ui))
+                                    }
                                     ServiceState::Unknown => ("Unknown", hig_gray(ui)),
                                 };
                                 hig_status_pill(ui, badge_txt, badge_col);
                                 ui.label(svc.start_type.as_str());
-                                ui.label(svc.pid.map_or_else(|| "—".to_string(), |p| p.to_string()));
+                                ui.label(
+                                    svc.pid.map_or_else(|| "—".to_string(), |p| p.to_string()),
+                                );
                                 ui.label(
                                     RichText::new(service_scope_label(svc))
                                         .color(ui.visuals().weak_text_color()),
@@ -2999,11 +3004,7 @@ pub fn draw_connections_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, a
                 "By Remote Host",
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                hig_status_pill(
-                    ui,
-                    &format!("{active_app_count} apps"),
-                    accent,
-                );
+                hig_status_pill(ui, &format!("{active_app_count} apps"), accent);
             });
         });
         ui.add_space(SPACE_SM);
@@ -3074,7 +3075,8 @@ pub fn draw_connections_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, a
                                         };
                                         hig_status_pill(ui, c.state.as_str(), state_col);
                                         ui.label(
-                                            c.pid.map_or_else(|| "-".to_string(), |p| p.to_string()),
+                                            c.pid
+                                                .map_or_else(|| "-".to_string(), |p| p.to_string()),
                                         );
                                         ui.label(c.process_name.as_str());
                                         let rx_tx = match (c.rx_bytes, c.tx_bytes) {
@@ -3355,11 +3357,7 @@ pub fn draw_wireless_radar_view(
                                                     egui::Label::new(n.ssid.as_str()).truncate(),
                                                 );
                                                 if n.is_connected {
-                                                    hig_status_pill(
-                                                        ui,
-                                                        "Connected",
-                                                        hig_green(ui),
-                                                    );
+                                                    hig_status_pill(ui, "Connected", hig_green(ui));
                                                 }
                                             });
                                             let band_col = match n.band {
@@ -3751,7 +3749,11 @@ fn append_sysinfo_hardware_section(
 
     let _ = writeln!(out, "=== HOST & OS ===");
     let _ = writeln!(out, "Hostname: {}", hw.hostname);
-    let _ = writeln!(out, "OS: {} {} ({})", hw.os_name, hw.os_version, hw.architecture);
+    let _ = writeln!(
+        out,
+        "OS: {} {} ({})",
+        hw.os_name, hw.os_version, hw.architecture
+    );
     let _ = writeln!(
         out,
         "Firmware / Model: {}",
@@ -3932,7 +3934,11 @@ fn append_sysinfo_provenance_section(out: &mut String, snap: &SystemSnapshot) {
     let _ = writeln!(
         out,
         "CPU: {} ({})",
-        provenance_badge_label(snap, snap.system.cpu_percent.provenance.source, "Mach + IOReport"),
+        provenance_badge_label(
+            snap,
+            snap.system.cpu_percent.provenance.source,
+            "Mach + IOReport"
+        ),
         snap.source_name(snap.system.cpu_percent.provenance.source)
     );
     let _ = writeln!(
@@ -3966,16 +3972,30 @@ fn append_sysinfo_provenance_section(out: &mut String, snap: &SystemSnapshot) {
         "Thermals: {} ({})",
         provenance_badge_label(
             snap,
-            snap.hardware_telemetry.thermals.max_die_celsius.provenance.source,
+            snap.hardware_telemetry
+                .thermals
+                .max_die_celsius
+                .provenance
+                .source,
             "AppleSMC"
         ),
-        snap.source_name(snap.hardware_telemetry.thermals.max_die_celsius.provenance.source)
+        snap.source_name(
+            snap.hardware_telemetry
+                .thermals
+                .max_die_celsius
+                .provenance
+                .source
+        )
     );
     if let Some(d) = snap.disks.first() {
         let _ = writeln!(
             out,
             "Disks: {} ({})",
-            provenance_badge_label(snap, d.read_bytes_per_sec.provenance.source, "IOKit BlockStorage"),
+            provenance_badge_label(
+                snap,
+                d.read_bytes_per_sec.provenance.source,
+                "IOKit BlockStorage"
+            ),
             snap.source_name(d.read_bytes_per_sec.provenance.source)
         );
     }
@@ -3983,7 +4003,11 @@ fn append_sysinfo_provenance_section(out: &mut String, snap: &SystemSnapshot) {
         let _ = writeln!(
             out,
             "Network: {} ({})",
-            provenance_badge_label(snap, n.rx_bytes_per_sec.provenance.source, "sysctl / if_data"),
+            provenance_badge_label(
+                snap,
+                n.rx_bytes_per_sec.provenance.source,
+                "sysctl / if_data"
+            ),
             snap.source_name(n.rx_bytes_per_sec.provenance.source)
         );
     }
@@ -4057,7 +4081,12 @@ pub fn format_system_info_category_report(
                 th.warning_level.format_with_unit(0, "")
             );
             for s in &th.sensors {
-                let _ = writeln!(out, "Sensor {}: {}", s.name, s.celsius.format_with_unit(1, "C"));
+                let _ = writeln!(
+                    out,
+                    "Sensor {}: {}",
+                    s.name,
+                    s.celsius.format_with_unit(1, "C")
+                );
             }
         }
         SysInfoCategory::Wifi => {
@@ -4165,14 +4194,19 @@ pub fn format_system_info_category_report(
         }
         SysInfoCategory::Applications => {
             let _ = writeln!(out, "=== APPLICATIONS ===");
-            let _ = writeln!(out, "Installed Applications: {}", cache.installed_apps.len());
+            let _ = writeln!(
+                out,
+                "Installed Applications: {}",
+                cache.installed_apps.len()
+            );
             for a in cache.installed_apps.iter().take(80) {
                 let _ = writeln!(
                     out,
                     "{} (v{}) | {} | {}",
                     a.name,
                     a.version,
-                    a.size_bytes.map_or_else(|| "Unknown".to_string(), format_bytes),
+                    a.size_bytes
+                        .map_or_else(|| "Unknown".to_string(), format_bytes),
                     a.bundle_id
                 );
             }
@@ -4330,8 +4364,11 @@ pub fn draw_system_info_and_health_view(
         HostPlatform::Windows => "Win32 / WMI",
         HostPlatform::Linux => "procfs / sysfs",
     };
-    let cpu_prov =
-        provenance_badge_label(snap, snap.system.cpu_percent.provenance.source, "Mach + IOReport");
+    let cpu_prov = provenance_badge_label(
+        snap,
+        snap.system.cpu_percent.provenance.source,
+        "Mach + IOReport",
+    );
     let mem_prov = provenance_badge_label(
         snap,
         snap.system.mem_used_percent.provenance.source,
@@ -4343,14 +4380,26 @@ pub fn draw_system_info_and_health_view(
         "IOReport GPU",
     );
     let disk_prov = snap.disks.first().map_or("IOKit BlockStorage", |d| {
-        provenance_badge_label(snap, d.read_bytes_per_sec.provenance.source, "IOKit BlockStorage")
+        provenance_badge_label(
+            snap,
+            d.read_bytes_per_sec.provenance.source,
+            "IOKit BlockStorage",
+        )
     });
     let net_prov = snap.networks.first().map_or("sysctl / if_data", |n| {
-        provenance_badge_label(snap, n.rx_bytes_per_sec.provenance.source, "sysctl / if_data")
+        provenance_badge_label(
+            snap,
+            n.rx_bytes_per_sec.provenance.source,
+            "sysctl / if_data",
+        )
     });
     let power_prov = provenance_badge_label(
         snap,
-        snap.hardware_telemetry.soc_power.package_watts.provenance.source,
+        snap.hardware_telemetry
+            .soc_power
+            .package_watts
+            .provenance
+            .source,
         "IOReport Energy",
     );
 
@@ -5203,7 +5252,10 @@ pub fn draw_users_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, accent:
         ui.horizontal_wrapped(|ui| {
             for (mode, label) in [
                 (UsersFilterMode::All, format!("All ({total_sessions})")),
-                (UsersFilterMode::Console, format!("Console ({console_count})")),
+                (
+                    UsersFilterMode::Console,
+                    format!("Console ({console_count})"),
+                ),
                 (
                     UsersFilterMode::TerminalSsh,
                     format!("Terminal / SSH ({terminal_ssh_count})"),
@@ -5274,8 +5326,7 @@ pub fn draw_users_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, accent:
                                 ui.label(u.login_time.as_str());
                                 let (badge_txt, badge_col) = if u.tty == "console" {
                                     ("Console", hig_blue(ui))
-                                } else if !u.host.is_empty() && u.host != "local" && u.host != "-"
-                                {
+                                } else if !u.host.is_empty() && u.host != "local" && u.host != "-" {
                                     ("Remote / SSH", hig_amber(ui))
                                 } else {
                                     (u.state.as_str(), hig_green(ui))
@@ -5855,8 +5906,7 @@ pub fn draw_installed_apps_view(
                     painter.rect_filled(bar_rect, CornerRadius::same(4), track);
                     let denom = (total_footprint.max(1)) as f64;
                     let bundle_w = ((bundle_bytes as f64 / denom) as f32) * bar_rect.width();
-                    let lib_w =
-                        ((selected_related_bytes as f64 / denom) as f32) * bar_rect.width();
+                    let lib_w = ((selected_related_bytes as f64 / denom) as f32) * bar_rect.width();
                     let bundle_col = hig_blue(ui);
                     let lib_col = hig_amber(ui);
                     if bundle_w > 0.5 {
@@ -5892,10 +5942,7 @@ pub fn draw_installed_apps_view(
                         );
                         ui.colored_label(
                             lib_col,
-                            format!(
-                                "{support_lbl}: {}",
-                                format_bytes(selected_related_bytes)
-                            ),
+                            format!("{support_lbl}: {}", format_bytes(selected_related_bytes)),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -5946,7 +5993,11 @@ pub fn draw_installed_apps_view(
                     ui.separator();
                     let move_btn_label = format!(
                         "Move App + {} Selected Related to {}",
-                        cache.selected_app_related.iter().filter(|(_, c)| *c).count(),
+                        cache
+                            .selected_app_related
+                            .iter()
+                            .filter(|(_, c)| *c)
+                            .count(),
                         plat.trash_noun()
                     );
                     let move_btn_tip = match plat {
@@ -5990,7 +6041,9 @@ pub fn draw_installed_apps_view(
                         }
                     }
                     if plat.is_macos()
-                        && (cache.app_uninstall_status.contains("Operation not permitted")
+                        && (cache
+                            .app_uninstall_status
+                            .contains("Operation not permitted")
                             || cache.app_uninstall_status.contains("permission")
                             || cache.app_uninstall_status.contains("failed"))
                     {
@@ -6360,10 +6413,7 @@ pub fn draw_drivers_view(ui: &mut egui::Ui, cache: &mut PlatformDataCache, accen
 
 fn is_raw_dvfs_channel(name: &str) -> bool {
     let up = name.trim().to_ascii_uppercase();
-    up.ends_with("_TRIG")
-        || up.ends_with("_SRAM")
-        || up.contains("DTL")
-        || up.ends_with("CPM")
+    up.ends_with("_TRIG") || up.ends_with("_SRAM") || up.contains("DTL") || up.ends_with("CPM")
 }
 
 pub fn draw_power_and_freq_view(
@@ -6984,7 +7034,10 @@ pub fn draw_colors_themes_button(
                 });
             });
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut theme.visual_bloom, "Visual Bloom").changed() {
+                if ui
+                    .checkbox(&mut theme.visual_bloom, "Visual Bloom")
+                    .changed()
+                {
                     changed = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -8039,8 +8092,10 @@ fn draw_single_vfd_bar_inner(
 
         for i in 0..steps {
             let x0 = rect.min.x + (i as f32) * (seg_w + gap);
-            let seg_rect =
-                Rect::from_min_size(Pos2::new(x0, rect.min.y + seg_y_off), Vec2::new(seg_w, seg_h));
+            let seg_rect = Rect::from_min_size(
+                Pos2::new(x0, rect.min.y + seg_y_off),
+                Vec2::new(seg_w, seg_h),
+            );
             let lit_rgb = if positional {
                 theme.apply_display_saturation(vfd_positional_lit_srgb(i))
             } else {
@@ -8422,20 +8477,25 @@ pub fn draw_multi_series_history_canvas_with_units(
         let gap = ui.spacing().item_spacing.x;
         let avail = ui.available_width();
         // Stats are computed once per snapshot mutation and cached in `CompressedHistoryGraph`.
-        let chip_text =
-            |&(lbl, _col, s_unit, graph): &(&str, Color32, &str, &CompressedHistoryGraph)| -> String {
-                let name = if lbl.is_empty() { "Current" } else { lbl };
-                if let Some((cur, avg, peak)) = graph.stats() {
-                    format!(
-                        "{name}: {} (Avg {} · Peak {})",
-                        format_chart_value(cur, s_unit, 1),
-                        format_chart_value(avg, s_unit, 1),
-                        format_chart_value(peak, s_unit, 1),
-                    )
-                } else {
-                    format!("{name}: No data")
-                }
-            };
+        let chip_text = |&(lbl, _col, s_unit, graph): &(
+            &str,
+            Color32,
+            &str,
+            &CompressedHistoryGraph,
+        )|
+         -> String {
+            let name = if lbl.is_empty() { "Current" } else { lbl };
+            if let Some((cur, avg, peak)) = graph.stats() {
+                format!(
+                    "{name}: {} (Avg {} · Peak {})",
+                    format_chart_value(cur, s_unit, 1),
+                    format_chart_value(avg, s_unit, 1),
+                    format_chart_value(peak, s_unit, 1),
+                )
+            } else {
+                format!("{name}: No data")
+            }
+        };
         // Chip width: text + dot (8) + inner gap + margins (2 x 8) + stroke (2).
         let chip_w = |text: &str| {
             ui.painter()
@@ -8832,7 +8892,10 @@ pub fn draw_multi_series_history_canvas_with_units(
         if let Some(sx) = scrub_x {
             let cross = Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 240, 255, 110));
             painter.line_segment(
-                [Pos2::new(sx, plot_rect.min.y), Pos2::new(sx, plot_rect.max.y)],
+                [
+                    Pos2::new(sx, plot_rect.min.y),
+                    Pos2::new(sx, plot_rect.max.y),
+                ],
                 cross,
             );
             tip_lines.push(format!("({scrub_age:.1}s ago)"));
@@ -9045,7 +9108,10 @@ mod scroll_perf_tests {
         let key = 0xDEAD_BEEF_usize;
         let (now1, s1) = scroll_clock_now(key, 100.0, 10.0, 1.0, false);
         assert!((now1 - 100.0).abs() < 1e-6);
-        assert!(!s1, "default static mode must not schedule continuous scrolling");
+        assert!(
+            !s1,
+            "default static mode must not schedule continuous scrolling"
+        );
 
         // 1s idle later, next 1Hz snapshot arrives -> still caught up immediately
         let (now2, s2) = scroll_clock_now(key, 101.0, 11.0, 1.0, false);
@@ -9058,7 +9124,10 @@ mod scroll_perf_tests {
         let key = 0xCAFE_BABE_usize;
         let (now1, s1) = scroll_clock_now(key, 100.0, 10.0, 1.0, true);
         assert!((now1 - 100.0).abs() < 1e-6);
-        assert!(s1, "opt-in smooth scrolling should advance between snapshots");
+        assert!(
+            s1,
+            "opt-in smooth scrolling should advance between snapshots"
+        );
 
         // 16.67ms later without a new snapshot, now advances smoothly.
         let (now2, s2) = scroll_clock_now(key, 100.0, 10.0 + (1.0 / 60.0), 1.0, true);
@@ -9280,11 +9349,17 @@ mod layout_polish_tests {
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            assert_eq!(health_level_hig_color(ui, HealthLevel::Excellent), hig_green(ui));
+            assert_eq!(
+                health_level_hig_color(ui, HealthLevel::Excellent),
+                hig_green(ui)
+            );
             assert_eq!(health_level_hig_color(ui, HealthLevel::Good), hig_green(ui));
             assert_eq!(health_level_hig_color(ui, HealthLevel::Fair), hig_amber(ui));
             assert_eq!(health_level_hig_color(ui, HealthLevel::Poor), hig_red(ui));
-            assert_eq!(health_level_hig_color(ui, HealthLevel::Critical), hig_red(ui));
+            assert_eq!(
+                health_level_hig_color(ui, HealthLevel::Critical),
+                hig_red(ui)
+            );
         });
         out.textures_delta.clear();
     }
@@ -9585,7 +9660,10 @@ mod layout_polish_tests {
 
     #[test]
     fn sysinfo_categories_groups_and_export_modes_match_spec() {
-        assert_eq!(SysInfoCategory::default(), SysInfoCategory::HardwareOverview);
+        assert_eq!(
+            SysInfoCategory::default(),
+            SysInfoCategory::HardwareOverview
+        );
         assert_eq!(SysInfoCategory::ALL.len(), 10);
         assert_eq!(SysInfoGroup::Hardware.categories().len(), 5);
         assert_eq!(SysInfoGroup::Network.categories().len(), 2);

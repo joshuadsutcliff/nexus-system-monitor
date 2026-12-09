@@ -451,7 +451,8 @@ impl ProcessTableState {
         if !self.is_tree() {
             return;
         }
-        let mut by_pid: HashMap<i32, &ProcessSnapshot> = HashMap::with_capacity(snap.processes.len());
+        let mut by_pid: HashMap<i32, &ProcessSnapshot> =
+            HashMap::with_capacity(snap.processes.len());
         for p in &snap.processes {
             by_pid.insert(p.key.pid, p);
         }

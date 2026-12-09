@@ -165,7 +165,9 @@ pub fn install_macos_reopen_handler(on_reopen: Box<dyn Fn() + Send + Sync + 'sta
             unsafe {
                 let imp: Imp = mem::transmute::<ReopenFn, Imp>(handle_application_reopen);
                 let _ = ffi::class_addMethod(
-                    (cls as *const AnyClass).cast_mut().cast::<ffi::objc_class>(),
+                    (cls as *const AnyClass)
+                        .cast_mut()
+                        .cast::<ffi::objc_class>(),
                     sel.as_ptr(),
                     Some(imp),
                     c_types.as_ptr(),

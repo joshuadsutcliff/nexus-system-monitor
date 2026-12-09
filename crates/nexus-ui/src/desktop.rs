@@ -550,7 +550,9 @@ impl BenchmarkSubTab {
 
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::OverallScore => "Composite 100-point Nexus baseline across CPU, GPU, and uncached Disk.",
+            Self::OverallScore => {
+                "Composite 100-point Nexus baseline across CPU, GPU, and uncached Disk."
+            }
             Self::Cpu => "SplitMix64 throughput (5s single-core + 5s multi-core).",
             Self::Gpu => "Offscreen Metal / wgpu compute and graphics shader throughput.",
             Self::Disk => "Uncached sequential I/O (F_NOCACHE + F_FULLFSYNC).",
@@ -679,7 +681,9 @@ enum PageFileOp {
     },
     Import,
     /// Export System Info report as UTF-8 `.txt`.
-    SysInfoExport { content: String },
+    SysInfoExport {
+        content: String,
+    },
 }
 
 /// An open native file dialog (rfd) for page export or import. rfd's guidance for windowed
@@ -2465,18 +2469,12 @@ impl GuiApp {
                         let name = final_path
                             .file_name()
                             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        self.platform_cache.sysinfo_export_status = Some((
-                            format!("Exported {name}"),
-                            false,
-                            Instant::now(),
-                        ));
+                        self.platform_cache.sysinfo_export_status =
+                            Some((format!("Exported {name}"), false, Instant::now()));
                     }
                     Err(e) => {
-                        self.platform_cache.sysinfo_export_status = Some((
-                            format!("Export failed: {e}"),
-                            true,
-                            Instant::now(),
-                        ));
+                        self.platform_cache.sysinfo_export_status =
+                            Some((format!("Export failed: {e}"), true, Instant::now()));
                     }
                 }
             }
@@ -2928,7 +2926,10 @@ impl GuiApp {
             pre_sec,
             sec,
             seed_two_points,
-            &snap.hardware_telemetry.soc_power.ane_active_residency_percent,
+            &snap
+                .hardware_telemetry
+                .soc_power
+                .ane_active_residency_percent,
         );
         push_graph_metric(
             &mut self.perf_pkg_watts_history,
@@ -3030,7 +3031,10 @@ impl GuiApp {
             }
         };
 
-        push_spark_f32(&mut self.perf_cpu_sparkline, measured_opt(&snap.system.cpu_percent));
+        push_spark_f32(
+            &mut self.perf_cpu_sparkline,
+            measured_opt(&snap.system.cpu_percent),
+        );
         push_spark_f32(
             &mut self.perf_mem_sparkline,
             measured_opt(&snap.system.mem_used_percent),
@@ -3053,8 +3057,13 @@ impl GuiApp {
             &mut self.perf_gpu_sparkline,
             measured_opt(&snap.system.gpu_utilization_percent),
         );
-        let npu_val = measured_opt(&snap.hardware_telemetry.soc_power.ane_active_residency_percent)
-            .or_else(|| measured_opt(&snap.hardware_telemetry.soc_power.ane_watts));
+        let npu_val = measured_opt(
+            &snap
+                .hardware_telemetry
+                .soc_power
+                .ane_active_residency_percent,
+        )
+        .or_else(|| measured_opt(&snap.hardware_telemetry.soc_power.ane_watts));
         push_spark_f32(&mut self.perf_npu_sparkline, npu_val);
         push_spark_f32(
             &mut self.perf_energy_sparkline,
@@ -3332,7 +3341,11 @@ impl GuiApp {
             let win_bg = if let Some(bg) = self.app.theme.display_mode.window_background_srgb() {
                 srgb_rgba_to_color32(bg)
             } else {
-                let alpha = if meta.is_glass_enabled { glass_alpha } else { 255 };
+                let alpha = if meta.is_glass_enabled {
+                    glass_alpha
+                } else {
+                    255
+                };
                 let bg = self.app.theme.apply_display_saturation(meta.window_bg_srgb);
                 Color32::from_rgba_unmultiplied(
                     (bg[0] * 255.0) as u8,
@@ -3612,28 +3625,26 @@ impl GuiApp {
             .min_size(222.0)
             .show(ui, |ui| {
                 egui::Panel::bottom("nexus_sidebar_footer")
-                    .frame(
-                        egui::Frame::NONE
-                            .fill(Color32::TRANSPARENT)
-                            .inner_margin(egui::Margin {
-                                left: 0,
-                                right: 0,
-                                top: SPACE_SM as i8,
-                                bottom: 0,
-                            }),
-                    )
+                    .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(
+                        egui::Margin {
+                            left: 0,
+                            right: 0,
+                            top: SPACE_SM as i8,
+                            bottom: 0,
+                        },
+                    ))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = SPACE_XS;
                             let settings_selected =
                                 self.active_view == GuiView::Dest(Destination::Settings);
-                            let settings_btn = egui::Button::new(
-                                RichText::new("Settings").color(if settings_selected {
+                            let settings_btn = egui::Button::new(RichText::new("Settings").color(
+                                if settings_selected {
                                     accent
                                 } else {
                                     ui.visuals().text_color()
-                                }),
-                            )
+                                },
+                            ))
                             .selected(settings_selected);
                             if ui
                                 .add(settings_btn)
@@ -3754,11 +3765,8 @@ impl GuiApp {
                 .primary()
                 .copied()
                 .or(self.app.process_table.selected_key);
-            let dossier = sel_key.and_then(|k| {
-                self.app
-                    .process_table
-                    .inspect_process(&self.snapshot, k)
-            });
+            let dossier =
+                sel_key.and_then(|k| self.app.process_table.inspect_process(&self.snapshot, k));
             egui::Panel::right("nexus_process_inspector")
                 .resizable(true)
                 .default_size(340.0)
@@ -5691,12 +5699,7 @@ impl GuiApp {
         }
     }
 
-    fn draw_summary_cpu_overview(
-        &mut self,
-        ui: &mut egui::Ui,
-        inner_h: f32,
-        accent: Color32,
-    ) {
+    fn draw_summary_cpu_overview(&mut self, ui: &mut egui::Ui, inner_h: f32, accent: Color32) {
         let mut open_cpu = false;
         hig_card(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -5789,12 +5792,7 @@ impl GuiApp {
         }
     }
 
-    fn draw_summary_top_cpu_processes(
-        &mut self,
-        ui: &mut egui::Ui,
-        inner_h: f32,
-        accent: Color32,
-    ) {
+    fn draw_summary_top_cpu_processes(&mut self, ui: &mut egui::Ui, inner_h: f32, accent: Color32) {
         let mut jump_target: Option<ProcessKey> = None;
         let mut inspect_target: Option<ProcessKey> = None;
         let mut throttle_target: Option<(ProcessKey, String)> = None;
@@ -6176,16 +6174,13 @@ impl GuiApp {
         let mut clicked: Option<SummaryTileTarget> = None;
 
         // Gather metrics up front so closures have clean immutable data.
-        let n_down = sum_measured_metrics(
-            self.snapshot.networks.iter().map(|n| &n.rx_bytes_per_sec),
-        )
-        .unwrap_or(0.0)
-            * 8.0
-            / 1_000_000.0;
-        let n_up = sum_measured_metrics(
-            self.snapshot.networks.iter().map(|n| &n.tx_bytes_per_sec),
-        )
-        .unwrap_or(0.0)
+        let n_down =
+            sum_measured_metrics(self.snapshot.networks.iter().map(|n| &n.rx_bytes_per_sec))
+                .unwrap_or(0.0)
+                * 8.0
+                / 1_000_000.0;
+        let n_up = sum_measured_metrics(self.snapshot.networks.iter().map(|n| &n.tx_bytes_per_sec))
+            .unwrap_or(0.0)
             * 8.0
             / 1_000_000.0;
         let net_kpi = format!("Down {n_down:.1} · Up {n_up:.1} Mbps");
@@ -6196,16 +6191,14 @@ impl GuiApp {
             .unwrap_or("IP unavailable");
         let net_detail = format!("{ip_lbl} · {} ifaces", self.snapshot.networks.len());
 
-        let d_read = sum_measured_metrics(
-            self.snapshot.disks.iter().map(|d| &d.read_bytes_per_sec),
-        )
-        .unwrap_or(0.0)
-            / (1024.0 * 1024.0);
-        let d_write = sum_measured_metrics(
-            self.snapshot.disks.iter().map(|d| &d.write_bytes_per_sec),
-        )
-        .unwrap_or(0.0)
-            / (1024.0 * 1024.0);
+        let d_read =
+            sum_measured_metrics(self.snapshot.disks.iter().map(|d| &d.read_bytes_per_sec))
+                .unwrap_or(0.0)
+                / (1024.0 * 1024.0);
+        let d_write =
+            sum_measured_metrics(self.snapshot.disks.iter().map(|d| &d.write_bytes_per_sec))
+                .unwrap_or(0.0)
+                / (1024.0 * 1024.0);
         let disk_kpi = format!("R {d_read:.1} · W {d_write:.1} MB/s");
         let (vol_total_b, vol_used_b, vol_avail_b) = if let Some(root_v) = self
             .platform_cache
@@ -6245,7 +6238,11 @@ impl GuiApp {
 
         let health = self.health_report();
         let health_col = health_level_hig_color(ui, health.overall_level);
-        let health_kpi = format!("{:.0}/100 · {}", health.overall_score, health.overall_level.as_str());
+        let health_kpi = format!(
+            "{:.0}/100 · {}",
+            health.overall_score,
+            health.overall_level.as_str()
+        );
         let health_detail = format!(
             "Pressure: {} · Die: {}",
             self.snapshot
@@ -6722,7 +6719,12 @@ impl GuiApp {
                     ui.add_space(SPACE_XS);
                     let gfx_series = [
                         ("GPU %", hig_green(ui), "%", &self.perf_gpu_history),
-                        ("Package W", hig_amber(ui), " W", &self.perf_pkg_watts_history),
+                        (
+                            "Package W",
+                            hig_amber(ui),
+                            " W",
+                            &self.perf_pkg_watts_history,
+                        ),
                     ];
                     draw_multi_series_history_canvas_with_units(
                         ui,
@@ -8662,28 +8664,24 @@ impl GuiApp {
             });
         }
 
-        let disk_read_mbs = sum_measured_metrics(
-            self.snapshot.disks.iter().map(|d| &d.read_bytes_per_sec),
-        )
-        .map(|b| b / (1024.0 * 1024.0));
-        let disk_write_mbs = sum_measured_metrics(
-            self.snapshot.disks.iter().map(|d| &d.write_bytes_per_sec),
-        )
-        .map(|b| b / (1024.0 * 1024.0));
+        let disk_read_mbs =
+            sum_measured_metrics(self.snapshot.disks.iter().map(|d| &d.read_bytes_per_sec))
+                .map(|b| b / (1024.0 * 1024.0));
+        let disk_write_mbs =
+            sum_measured_metrics(self.snapshot.disks.iter().map(|d| &d.write_bytes_per_sec))
+                .map(|b| b / (1024.0 * 1024.0));
         let disk_total_str = match (disk_read_mbs, disk_write_mbs) {
             (Some(r), Some(w)) => format!("{:.1} MB/s", r + w),
             (Some(r), None) => format!("{r:.1} MB/s"),
             (None, Some(w)) => format!("{w:.1} MB/s"),
             (None, None) => "N/A".to_string(),
         };
-        let net_down_mbps = sum_measured_metrics(
-            self.snapshot.networks.iter().map(|n| &n.rx_bytes_per_sec),
-        )
-        .map(|b| b * 8.0 / 1_000_000.0);
-        let net_up_mbps = sum_measured_metrics(
-            self.snapshot.networks.iter().map(|n| &n.tx_bytes_per_sec),
-        )
-        .map(|b| b * 8.0 / 1_000_000.0);
+        let net_down_mbps =
+            sum_measured_metrics(self.snapshot.networks.iter().map(|n| &n.rx_bytes_per_sec))
+                .map(|b| b * 8.0 / 1_000_000.0);
+        let net_up_mbps =
+            sum_measured_metrics(self.snapshot.networks.iter().map(|n| &n.tx_bytes_per_sec))
+                .map(|b| b * 8.0 / 1_000_000.0);
         let net_total_str = match (net_down_mbps, net_up_mbps) {
             (Some(d), Some(u)) => {
                 let total = d + u;
@@ -8722,7 +8720,10 @@ impl GuiApp {
                                     let selected = self.perf_subtab == tab;
                                     let (headline, tab_col, spark, scale_100) = match tab {
                                         PerfSubTab::Cpu => (
-                                            self.snapshot.system.cpu_percent.format_with_unit(1, "%"),
+                                            self.snapshot
+                                                .system
+                                                .cpu_percent
+                                                .format_with_unit(1, "%"),
                                             accent,
                                             &self.perf_cpu_sparkline,
                                             true,
@@ -8730,7 +8731,9 @@ impl GuiApp {
                                         PerfSubTab::Memory => (
                                             format!(
                                                 "{} ({})",
-                                                format_metric_bytes(&self.snapshot.system.mem_used_bytes),
+                                                format_metric_bytes(
+                                                    &self.snapshot.system.mem_used_bytes
+                                                ),
                                                 self.snapshot
                                                     .system
                                                     .mem_used_percent
@@ -8762,19 +8765,27 @@ impl GuiApp {
                                             true,
                                         ),
                                         PerfSubTab::Npu => {
-                                            let (npu_txt, npu_scale) = match sp.ane_active_residency_percent.reading {
-                                                MetricReading::Measured { .. } => (
-                                                    sp.ane_active_residency_percent.format_with_unit(1, "%"),
-                                                    true,
-                                                ),
-                                                _ => match sp.ane_watts.reading {
-                                                    MetricReading::Measured { .. } => {
-                                                        (sp.ane_watts.format_with_unit(2, "W"), false)
-                                                    }
-                                                    _ => ("Unavailable".to_string(), true),
-                                                },
-                                            };
-                                            (npu_txt, hig_blue(ui), &self.perf_npu_sparkline, npu_scale)
+                                            let (npu_txt, npu_scale) =
+                                                match sp.ane_active_residency_percent.reading {
+                                                    MetricReading::Measured { .. } => (
+                                                        sp.ane_active_residency_percent
+                                                            .format_with_unit(1, "%"),
+                                                        true,
+                                                    ),
+                                                    _ => match sp.ane_watts.reading {
+                                                        MetricReading::Measured { .. } => (
+                                                            sp.ane_watts.format_with_unit(2, "W"),
+                                                            false,
+                                                        ),
+                                                        _ => ("Unavailable".to_string(), true),
+                                                    },
+                                                };
+                                            (
+                                                npu_txt,
+                                                hig_blue(ui),
+                                                &self.perf_npu_sparkline,
+                                                npu_scale,
+                                            )
                                         }
                                         PerfSubTab::Energy => (
                                             sp.package_watts.format_with_unit(1, "W"),
@@ -8856,11 +8867,15 @@ impl GuiApp {
                                                         }),
                                                 );
                                                 ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Center),
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
                                                     |ui| {
                                                         ui.label(
                                                             RichText::new(&headline)
-                                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                                .font(FontId::proportional(
+                                                                    TEXT_CAPTION,
+                                                                ))
                                                                 .strong()
                                                                 .color(tab_col),
                                                         );
@@ -8984,7 +8999,11 @@ impl GuiApp {
                             &format!(
                                 "User: {}",
                                 latest_user.map_or_else(
-                                    || self.snapshot.system.cpu_user_percent.format_with_unit(1, "%"),
+                                    || self
+                                        .snapshot
+                                        .system
+                                        .cpu_user_percent
+                                        .format_with_unit(1, "%"),
                                     |v| format!("{v:.1}%")
                                 )
                             ),
@@ -8995,7 +9014,11 @@ impl GuiApp {
                             &format!(
                                 "System: {}",
                                 latest_sys.map_or_else(
-                                    || self.snapshot.system.cpu_kernel_percent.format_with_unit(1, "%"),
+                                    || self
+                                        .snapshot
+                                        .system
+                                        .cpu_kernel_percent
+                                        .format_with_unit(1, "%"),
                                     |v| format!("{v:.1}%")
                                 )
                             ),
@@ -9020,8 +9043,16 @@ impl GuiApp {
                     ui.add_space(SPACE_SM);
                     let cpu_series = [
                         ("Total CPU", accent, &self.app.cpu_history),
-                        ("User", Color32::from_rgb(10, 132, 255), &self.perf_cpu_user_history),
-                        ("System", Color32::from_rgb(255, 69, 58), &self.perf_cpu_sys_history),
+                        (
+                            "User",
+                            Color32::from_rgb(10, 132, 255),
+                            &self.perf_cpu_user_history,
+                        ),
+                        (
+                            "System",
+                            Color32::from_rgb(255, 69, 58),
+                            &self.perf_cpu_sys_history,
+                        ),
                     ];
                     draw_multi_series_history_canvas(
                         ui,
@@ -9095,12 +9126,18 @@ impl GuiApp {
                         } else {
                             hig_status_pill(
                                 ui,
-                                &format!("{} Performance", self.snapshot.system.performance_core_count),
+                                &format!(
+                                    "{} Performance",
+                                    self.snapshot.system.performance_core_count
+                                ),
                                 hig_blue(ui),
                             );
                             hig_status_pill(
                                 ui,
-                                &format!("{} Efficiency", self.snapshot.system.efficiency_core_count),
+                                &format!(
+                                    "{} Efficiency",
+                                    self.snapshot.system.efficiency_core_count
+                                ),
                                 hig_green(ui),
                             );
                         }
@@ -9110,7 +9147,8 @@ impl GuiApp {
                                 &format!(
                                     "P-Cluster: {} ({})",
                                     sp.p_cluster_mhz.format_with_unit(0, "MHz"),
-                                    sp.p_cluster_active_residency_percent.format_with_unit(1, "%")
+                                    sp.p_cluster_active_residency_percent
+                                        .format_with_unit(1, "%")
                                 ),
                                 hig_blue(ui),
                             );
@@ -9119,7 +9157,8 @@ impl GuiApp {
                                 &format!(
                                     "E-Cluster: {} ({})",
                                     sp.e_cluster_mhz.format_with_unit(0, "MHz"),
-                                    sp.e_cluster_active_residency_percent.format_with_unit(1, "%")
+                                    sp.e_cluster_active_residency_percent
+                                        .format_with_unit(1, "%")
                                 ),
                                 hig_green(ui),
                             );
@@ -9138,8 +9177,12 @@ impl GuiApp {
                             .show(ui, |ui| {
                                 for (idx, core) in self.snapshot.system.cores.iter().enumerate() {
                                     let (cluster_tag, cluster_col) = match core.class {
-                                        LogicalProcessorClass::Efficiency => ("Efficiency", hig_green(ui)),
-                                        LogicalProcessorClass::Performance => ("Performance", hig_blue(ui)),
+                                        LogicalProcessorClass::Efficiency => {
+                                            ("Efficiency", hig_green(ui))
+                                        }
+                                        LogicalProcessorClass::Performance => {
+                                            ("Performance", hig_blue(ui))
+                                        }
                                         LogicalProcessorClass::Unknown => ("Core", hig_gray(ui)),
                                     };
                                     let pct_opt = measured_opt(&core.total_percent);
@@ -9175,7 +9218,9 @@ impl GuiApp {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
                                                         RichText::new(&pct_text)
-                                                            .font(FontId::proportional(TEXT_SECTION))
+                                                            .font(FontId::proportional(
+                                                                TEXT_SECTION,
+                                                            ))
                                                             .strong()
                                                             .color(val_col),
                                                     );
@@ -9187,12 +9232,21 @@ impl GuiApp {
                                                     hig_status_pill(ui, badge, cluster_col);
                                                 });
                                                 ui.add_space(SPACE_XS);
-                                                draw_hig_progress_bar(ui, 126.0, 6.0, pct_frac, val_col);
-                                                if let Some(spark) =
-                                                    self.perf_core_sparklines.get(core.core_index as usize)
+                                                draw_hig_progress_bar(
+                                                    ui, 126.0, 6.0, pct_frac, val_col,
+                                                );
+                                                if let Some(spark) = self
+                                                    .perf_core_sparklines
+                                                    .get(core.core_index as usize)
                                                 {
                                                     ui.add_space(SPACE_XS);
-                                                    draw_inline_sparkline(ui, spark, true, "", cluster_col);
+                                                    draw_inline_sparkline(
+                                                        ui,
+                                                        spark,
+                                                        true,
+                                                        "",
+                                                        cluster_col,
+                                                    );
                                                 }
                                             });
                                         });
@@ -9245,7 +9299,10 @@ impl GuiApp {
                             &format!(
                                 "Used: {} ({})",
                                 format_metric_bytes(&self.snapshot.system.mem_used_bytes),
-                                self.snapshot.system.mem_used_percent.format_with_unit(1, "%")
+                                self.snapshot
+                                    .system
+                                    .mem_used_percent
+                                    .format_with_unit(1, "%")
                             ),
                             hig_blue(ui),
                         );
@@ -9307,11 +9364,36 @@ impl GuiApp {
                         accent,
                     );
                     let rows = [
-                        ("Active / App Memory", format_bytes(active_b as u64), active_b / total_b, hig_blue(ui)),
-                        ("Wired (Kernel / Unpageable)", format_bytes(wired_b as u64), wired_b / total_b, hig_amber(ui)),
-                        ("Compressed", format_bytes(comp_b as u64), comp_b / total_b, hig_purple(ui)),
-                        ("Cached Files", format_bytes(cached_b as u64), cached_b / total_b, hig_green(ui)),
-                        ("Free Pages", format_bytes(free_b as u64), free_b / total_b, hig_gray(ui)),
+                        (
+                            "Active / App Memory",
+                            format_bytes(active_b as u64),
+                            active_b / total_b,
+                            hig_blue(ui),
+                        ),
+                        (
+                            "Wired (Kernel / Unpageable)",
+                            format_bytes(wired_b as u64),
+                            wired_b / total_b,
+                            hig_amber(ui),
+                        ),
+                        (
+                            "Compressed",
+                            format_bytes(comp_b as u64),
+                            comp_b / total_b,
+                            hig_purple(ui),
+                        ),
+                        (
+                            "Cached Files",
+                            format_bytes(cached_b as u64),
+                            cached_b / total_b,
+                            hig_green(ui),
+                        ),
+                        (
+                            "Free Pages",
+                            format_bytes(free_b as u64),
+                            free_b / total_b,
+                            hig_gray(ui),
+                        ),
                     ];
                     egui::Grid::new("perf_mem_breakdown_grid")
                         .num_columns(4)
@@ -9327,7 +9409,13 @@ impl GuiApp {
                                 ui.label(name);
                                 ui.label(RichText::new(val).strong());
                                 ui.label(format!("{:.1}%", (frac * 100.0).clamp(0.0, 100.0)));
-                                draw_hig_progress_bar(ui, 130.0, 7.0, frac.clamp(0.0, 1.0) as f32, col);
+                                draw_hig_progress_bar(
+                                    ui,
+                                    130.0,
+                                    7.0,
+                                    frac.clamp(0.0, 1.0) as f32,
+                                    col,
+                                );
                                 ui.end_row();
                             }
                             ui.label("Swap Used / Total");
@@ -9336,10 +9424,18 @@ impl GuiApp {
                                 format_metric_bytes(&self.snapshot.system.swap_used_bytes),
                                 format_metric_bytes(&self.snapshot.system.swap_total_bytes)
                             ));
-                            ui.label(self.snapshot.system.swap_used_percent.format_with_unit(1, "%"));
+                            ui.label(
+                                self.snapshot
+                                    .system
+                                    .swap_used_percent
+                                    .format_with_unit(1, "%"),
+                            );
                             ui.label(format!(
                                 "Pressure: {}",
-                                self.snapshot.system.system_pressure_percent.format_with_unit(1, "%")
+                                self.snapshot
+                                    .system
+                                    .system_pressure_percent
+                                    .format_with_unit(1, "%")
                             ));
                             ui.end_row();
                         });
@@ -9347,13 +9443,17 @@ impl GuiApp {
             }
 
             PerfSubTab::Disks => {
-                let prov_badge = self.snapshot.disks.first().map_or("IOKit BlockStorage", |d| {
-                    provenance_badge_label(
-                        &self.snapshot,
-                        d.read_bytes_per_sec.provenance.source,
-                        "IOKit BlockStorage",
-                    )
-                });
+                let prov_badge = self
+                    .snapshot
+                    .disks
+                    .first()
+                    .map_or("IOKit BlockStorage", |d| {
+                        provenance_badge_label(
+                            &self.snapshot,
+                            d.read_bytes_per_sec.provenance.source,
+                            "IOKit BlockStorage",
+                        )
+                    });
                 let header_card = hig_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     hig_card_header_with_pill(
@@ -9437,8 +9537,14 @@ impl GuiApp {
                                         ui.end_row();
                                         for d in &self.snapshot.disks {
                                             ui.label(RichText::new(d.bsd_name.as_str()).strong());
-                                            ui.label(format!("{}/s", format_metric_bytes(&d.read_bytes_per_sec)));
-                                            ui.label(format!("{}/s", format_metric_bytes(&d.write_bytes_per_sec)));
+                                            ui.label(format!(
+                                                "{}/s",
+                                                format_metric_bytes(&d.read_bytes_per_sec)
+                                            ));
+                                            ui.label(format!(
+                                                "{}/s",
+                                                format_metric_bytes(&d.write_bytes_per_sec)
+                                            ));
                                             ui.label(format!(
                                                 "{} / {}",
                                                 format_metric_bytes(&d.read_bytes_total),
@@ -9472,16 +9578,25 @@ impl GuiApp {
                                         ui.label(RichText::new("Free / Total").strong());
                                         ui.end_row();
                                         for dev in &self.storage_inspector {
-                                            ui.label(format!("{} [{}]", dev.model_name, dev.bsd_name));
+                                            ui.label(format!(
+                                                "{} [{}]",
+                                                dev.model_name, dev.bsd_name
+                                            ));
                                             ui.label(dev.protocol.as_str());
-                                            let smart_col = if dev.smart_status.eq_ignore_ascii_case("verified")
+                                            let smart_col = if dev
+                                                .smart_status
+                                                .eq_ignore_ascii_case("verified")
                                                 || dev.smart_status.eq_ignore_ascii_case("ok")
                                             {
                                                 hig_green(ui)
                                             } else {
                                                 hig_gray(ui)
                                             };
-                                            hig_status_pill(ui, dev.smart_status.as_str(), smart_col);
+                                            hig_status_pill(
+                                                ui,
+                                                dev.smart_status.as_str(),
+                                                smart_col,
+                                            );
                                             ui.label(dev.mount_point.as_deref().unwrap_or("-"));
                                             ui.label(format!(
                                                 "{} / {}",
@@ -9508,13 +9623,17 @@ impl GuiApp {
             }
 
             PerfSubTab::Network => {
-                let prov_badge = self.snapshot.networks.first().map_or("sysctl / if_data", |n| {
-                    provenance_badge_label(
-                        &self.snapshot,
-                        n.rx_bytes_per_sec.provenance.source,
-                        "sysctl / if_data",
-                    )
-                });
+                let prov_badge = self
+                    .snapshot
+                    .networks
+                    .first()
+                    .map_or("sysctl / if_data", |n| {
+                        provenance_badge_label(
+                            &self.snapshot,
+                            n.rx_bytes_per_sec.provenance.source,
+                            "sysctl / if_data",
+                        )
+                    });
                 let primary_ip = self
                     .platform_cache
                     .primary_ip
@@ -9615,7 +9734,9 @@ impl GuiApp {
                                         for net in &self.snapshot.networks {
                                             let ip_display = if net.interface.starts_with("lo") {
                                                 "127.0.0.1"
-                                            } else if first_active_iface == Some(net.interface.as_str()) {
+                                            } else if first_active_iface
+                                                == Some(net.interface.as_str())
+                                            {
                                                 self.platform_cache
                                                     .primary_ip
                                                     .as_deref()
@@ -9623,10 +9744,18 @@ impl GuiApp {
                                             } else {
                                                 "-"
                                             };
-                                            ui.label(RichText::new(net.interface.as_str()).strong());
+                                            ui.label(
+                                                RichText::new(net.interface.as_str()).strong(),
+                                            );
                                             ui.label(ip_display);
-                                            ui.label(format!("{}/s", format_metric_bytes(&net.rx_bytes_per_sec)));
-                                            ui.label(format!("{}/s", format_metric_bytes(&net.tx_bytes_per_sec)));
+                                            ui.label(format!(
+                                                "{}/s",
+                                                format_metric_bytes(&net.rx_bytes_per_sec)
+                                            ));
+                                            ui.label(format!(
+                                                "{}/s",
+                                                format_metric_bytes(&net.tx_bytes_per_sec)
+                                            ));
                                             ui.label(format_metric_bytes(&net.rx_bytes_total));
                                             ui.label(format_metric_bytes(&net.tx_bytes_total));
                                             ui.end_row();
@@ -9640,11 +9769,20 @@ impl GuiApp {
             PerfSubTab::Gpu => {
                 let prov_badge = provenance_badge_label(
                     &self.snapshot,
-                    self.snapshot.system.gpu_utilization_percent.provenance.source,
+                    self.snapshot
+                        .system
+                        .gpu_utilization_percent
+                        .provenance
+                        .source,
                     "IOReport GPU",
                 );
                 let gpu_cores_str = hw.gpu_cores.map_or_else(
-                    || self.snapshot.system.gpu_core_count.format_with_unit(0, " cores"),
+                    || {
+                        self.snapshot
+                            .system
+                            .gpu_core_count
+                            .format_with_unit(0, " cores")
+                    },
                     |c| format!("{c} cores"),
                 );
                 let header_card = hig_card(ui, |ui| {
@@ -9690,7 +9828,12 @@ impl GuiApp {
                     ui.add_space(SPACE_SM);
                     let gpu_series = [
                         ("GPU Active %", hig_purple(ui), "%", &self.perf_gpu_history),
-                        ("GPU Power", hig_amber(ui), " W", &self.perf_gpu_watts_history),
+                        (
+                            "GPU Power",
+                            hig_amber(ui),
+                            " W",
+                            &self.perf_gpu_watts_history,
+                        ),
                     ];
                     draw_multi_series_history_canvas_with_units(
                         ui,
@@ -9730,7 +9873,9 @@ impl GuiApp {
                         .spacing([18.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Adapter Model");
-                            ui.label(RichText::new(self.snapshot.system.gpu_model.as_str()).strong());
+                            ui.label(
+                                RichText::new(self.snapshot.system.gpu_model.as_str()).strong(),
+                            );
                             ui.end_row();
                             ui.label("Shader / Execution Cores");
                             ui.label(&gpu_cores_str);
@@ -9743,9 +9888,15 @@ impl GuiApp {
                             ));
                             ui.end_row();
                             ui.label("Telemetry Source");
-                            ui.label(self.snapshot.source_name(
-                                self.snapshot.system.gpu_utilization_percent.provenance.source,
-                            ));
+                            ui.label(
+                                self.snapshot.source_name(
+                                    self.snapshot
+                                        .system
+                                        .gpu_utilization_percent
+                                        .provenance
+                                        .source,
+                                ),
+                            );
                             ui.end_row();
                         });
                     if !sp.media_blocks.is_empty() {
@@ -9814,7 +9965,12 @@ impl GuiApp {
                     ui.add_space(SPACE_SM);
                     let npu_series = [
                         ("ANE Residency %", hig_blue(ui), "%", &self.perf_npu_history),
-                        ("ANE Power", hig_amber(ui), " W", &self.perf_ane_watts_history),
+                        (
+                            "ANE Power",
+                            hig_amber(ui),
+                            " W",
+                            &self.perf_ane_watts_history,
+                        ),
                     ];
                     draw_multi_series_history_canvas_with_units(
                         ui,
@@ -9966,10 +10122,28 @@ impl GuiApp {
                     draw_power_rail_row(ui, "CPU Rail", &sp.cpu_watts, max_rail_w, hig_blue(ui));
                     draw_power_rail_row(ui, "GPU Rail", &sp.gpu_watts, max_rail_w, hig_green(ui));
                     if plat.is_macos() {
-                        draw_power_rail_row(ui, "ANE Rail", &sp.ane_watts, max_rail_w, hig_amber(ui));
+                        draw_power_rail_row(
+                            ui,
+                            "ANE Rail",
+                            &sp.ane_watts,
+                            max_rail_w,
+                            hig_amber(ui),
+                        );
                     }
-                    draw_power_rail_row(ui, "DRAM Rail", &sp.dram_watts, max_rail_w, hig_purple(ui));
-                    draw_power_rail_row(ui, "Package Total", &sp.package_watts, max_rail_w, hig_red(ui));
+                    draw_power_rail_row(
+                        ui,
+                        "DRAM Rail",
+                        &sp.dram_watts,
+                        max_rail_w,
+                        hig_purple(ui),
+                    );
+                    draw_power_rail_row(
+                        ui,
+                        "Package Total",
+                        &sp.package_watts,
+                        max_rail_w,
+                        hig_red(ui),
+                    );
                     draw_power_rail_row(
                         ui,
                         "System Power In",
@@ -9982,12 +10156,18 @@ impl GuiApp {
                         ui.horizontal_wrapped(|ui| {
                             hig_status_pill(
                                 ui,
-                                &format!("P-Cluster: {}", sp.p_cluster_mhz.format_with_unit(0, "MHz")),
+                                &format!(
+                                    "P-Cluster: {}",
+                                    sp.p_cluster_mhz.format_with_unit(0, "MHz")
+                                ),
                                 hig_blue(ui),
                             );
                             hig_status_pill(
                                 ui,
-                                &format!("E-Cluster: {}", sp.e_cluster_mhz.format_with_unit(0, "MHz")),
+                                &format!(
+                                    "E-Cluster: {}",
+                                    sp.e_cluster_mhz.format_with_unit(0, "MHz")
+                                ),
                                 hig_green(ui),
                             );
                             hig_status_pill(
@@ -10085,8 +10265,10 @@ impl GuiApp {
                     );
                     if th.sensors.is_empty() {
                         ui.label(
-                            RichText::new("No individual SMC/thermal sensors reported in this snapshot.")
-                                .color(ui.visuals().weak_text_color()),
+                            RichText::new(
+                                "No individual SMC/thermal sensors reported in this snapshot.",
+                            )
+                            .color(ui.visuals().weak_text_color()),
                         );
                     } else {
                         egui::Grid::new("perf_thermal_sensors_grid")
@@ -10103,7 +10285,12 @@ impl GuiApp {
                                         || sensor.name.to_ascii_lowercase().contains("rpm");
                                     ui.label(sensor.name.as_str());
                                     if is_fan {
-                                        ui.label(RichText::new(sensor.celsius.format_with_unit(0, " RPM")).strong());
+                                        ui.label(
+                                            RichText::new(
+                                                sensor.celsius.format_with_unit(0, " RPM"),
+                                            )
+                                            .strong(),
+                                        );
                                         hig_status_pill(ui, "Fan", hig_blue(ui));
                                     } else {
                                         let v = measured_opt(&sensor.celsius);
@@ -10113,7 +10300,10 @@ impl GuiApp {
                                             Some(_) => ("Nominal", hig_green(ui)),
                                             None => ("N/A", hig_gray(ui)),
                                         };
-                                        ui.label(RichText::new(sensor.celsius.format_with_unit(1, "°C")).strong());
+                                        ui.label(
+                                            RichText::new(sensor.celsius.format_with_unit(1, "°C"))
+                                                .strong(),
+                                        );
                                         hig_status_pill(ui, lbl, col);
                                     }
                                     ui.end_row();
@@ -10611,12 +10801,9 @@ impl GuiApp {
                             ui.end_row();
 
                             for row in rows.iter().take(visible_limit) {
-                                let is_sel = self
-                                    .app
-                                    .process_table
-                                    .selection
-                                    .contains(&row.snapshot.key)
-                                    || self.selected_pid == Some(row.snapshot.key.pid);
+                                let is_sel =
+                                    self.app.process_table.selection.contains(&row.snapshot.key)
+                                        || self.selected_pid == Some(row.snapshot.key.pid);
                                 let name_color = if row.exited_wash.is_some() {
                                     hig_red(ui)
                                 } else if row.rank_glow_rgba.is_some() {
@@ -15375,17 +15562,17 @@ fn stepped_control_fill(base: Color32, is_dark: bool) -> Color32 {
         ((f32::from(a) * (1.0 - t) + b * t).round().clamp(0.0, 255.0)) as u8
     };
     let alpha = if base.a() < 200 { 220 } else { base.a() };
-    Color32::from_rgba_unmultiplied(lerp(base.r(), tr), lerp(base.g(), tg), lerp(base.b(), tb), alpha)
+    Color32::from_rgba_unmultiplied(
+        lerp(base.r(), tr),
+        lerp(base.g(), tg),
+        lerp(base.b(), tb),
+        alpha,
+    )
 }
 
 fn draw_legend_item(ui: &mut egui::Ui, color: Color32, text: &str, font: FontId) {
     let galley = egui::WidgetText::from(RichText::new(text).font(font.clone()).color(color))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            font,
-        );
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, font);
     let dot_col_w = 12.0_f32;
     let size = Vec2::new(dot_col_w + galley.size().x, galley.size().y.max(14.0));
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -15393,7 +15580,10 @@ fn draw_legend_item(ui: &mut egui::Ui, color: Color32, text: &str, font: FontId)
         ui.painter()
             .circle_filled(egui::pos2(rect.left() + 4.0, rect.center().y), 3.5, color);
         ui.painter().galley(
-            egui::pos2(rect.left() + dot_col_w, rect.center().y - galley.size().y * 0.5),
+            egui::pos2(
+                rect.left() + dot_col_w,
+                rect.center().y - galley.size().y * 0.5,
+            ),
             galley,
             color,
         );
@@ -15443,14 +15633,23 @@ fn draw_responsive_bar_row(
     let bar_top = row_rect.center().y - bar_height * 0.5;
     let bar_rect = egui::Rect::from_min_max(
         egui::pos2(bar_left, bar_top),
-        egui::pos2((bar_left + bar_w).min(row_rect.right() - val_w - gap), bar_top + bar_height),
+        egui::pos2(
+            (bar_left + bar_w).min(row_rect.right() - val_w - gap),
+            bar_top + bar_height,
+        ),
     );
     let mut bar_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(bar_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    draw_hig_progress_bar(&mut bar_ui, bar_rect.width(), bar_height, frac.clamp(0.0, 1.0), bar_color);
+    draw_hig_progress_bar(
+        &mut bar_ui,
+        bar_rect.width(),
+        bar_height,
+        frac.clamp(0.0, 1.0),
+        bar_color,
+    );
 
     let mut val_rt = RichText::new(value_text);
     if caption_font {
@@ -15460,7 +15659,10 @@ fn draw_responsive_bar_row(
         val_rt = val_rt.color(c);
     }
     let val_rect = egui::Rect::from_min_max(
-        egui::pos2((row_rect.right() - val_w).max(bar_rect.right() + gap), row_rect.top()),
+        egui::pos2(
+            (row_rect.right() - val_w).max(bar_rect.right() + gap),
+            row_rect.top(),
+        ),
         row_rect.max,
     );
     let mut val_ui = ui.new_child(
@@ -16619,10 +16821,7 @@ fn draw_chrome_controls(
                     (PopoutMode::Normal, "Normal"),
                     (PopoutMode::Desktop, "Desktop"),
                 ] {
-                    if ui
-                        .selectable_label(theme.popout_mode == pm, lbl)
-                        .clicked()
-                    {
+                    if ui.selectable_label(theme.popout_mode == pm, lbl).clicked() {
                         theme.popout_mode = pm;
                         dirty = true;
                     }
@@ -16838,10 +17037,7 @@ fn top_cpu_indices(processes: &[ProcessSnapshot], limit: usize) -> Vec<usize> {
 }
 
 #[cfg(test)]
-fn rank_top_cpu_processes(
-    processes: &[ProcessSnapshot],
-    limit: usize,
-) -> Vec<&ProcessSnapshot> {
+fn rank_top_cpu_processes(processes: &[ProcessSnapshot], limit: usize) -> Vec<&ProcessSnapshot> {
     top_cpu_indices(processes, limit)
         .into_iter()
         .map(|idx| &processes[idx])
@@ -17103,8 +17299,11 @@ mod menu_target_tests {
 
         let mut snap = SystemSnapshot::new_empty(1, 100);
         for i in 1..=80 {
-            snap.processes
-                .push(mk_proc(i, if i == 75 { 80.0 } else { 1.0 }, (100 - i) as f64));
+            snap.processes.push(mk_proc(
+                i,
+                if i == 75 { 80.0 } else { 1.0 },
+                (100 - i) as f64,
+            ));
         }
         let mut table = crate::views::ProcessTableState::new();
         let rows = table.build_rows(&snap);
@@ -17172,10 +17371,7 @@ mod menu_target_tests {
         assert_eq!(BenchmarkSubTab::default(), BenchmarkSubTab::OverallScore);
         assert_eq!(BenchmarkSubTab::ALL.len(), 5);
         assert_eq!(BenchmarkSubTab::OverallScore.suites().len(), 4);
-        assert_eq!(
-            BenchmarkSubTab::Cpu.suites(),
-            vec![BenchmarkCategory::CPU]
-        );
+        assert_eq!(BenchmarkSubTab::Cpu.suites(), vec![BenchmarkCategory::CPU]);
         assert_eq!(
             BenchmarkSubTab::Internet.category(),
             Some(BenchmarkCategory::Internet)
