@@ -191,10 +191,10 @@ jobs:
             $names = Get-ChildItem -Force -Name $p | Where-Object { $_ -ne ".nexus-portable" }
             [IO.File]::WriteAllText((Join-Path (Resolve-Path $p) ".nexus-portable"), (($names -join "`n") + "`n"))
           }
-          Compress-Archive -LiteralPath (Get-ChildItem -Force dist/stage/win-x64-ui).FullName   -DestinationPath "dist/out/NexusMonitor-Windows-Portable-$v.zip" -Force
-          Compress-Archive -LiteralPath (Get-ChildItem -Force dist/stage/win-arm64-ui).FullName -DestinationPath "dist/out/NexusMonitor-Windows-ARM-Portable-$v.zip" -Force
-          Compress-Archive -Path dist/stage/win-x64-cli/*  -DestinationPath "dist/out/NexusCLI-Windows-$v.zip" -Force
-          Compress-Archive -Path dist/stage/win-arm64-cli/* -DestinationPath "dist/out/NexusCLI-Windows-ARM-$v.zip" -Force
+          Compress-Archive -LiteralPath (Get-ChildItem -Force dist/stage/win-x64-ui).FullName   -DestinationPath "dist/out/Nexus-Windows-Portable-$v.zip" -Force
+          Compress-Archive -LiteralPath (Get-ChildItem -Force dist/stage/win-arm64-ui).FullName -DestinationPath "dist/out/Nexus-Windows-ARM-Portable-$v.zip" -Force
+          Compress-Archive -Path dist/stage/win-x64-cli/*  -DestinationPath "dist/out/Nexus-Windows-CLI-$v.zip" -Force
+          Compress-Archive -Path dist/stage/win-arm64-cli/* -DestinationPath "dist/out/Nexus-Windows-ARM-CLI-$v.zip" -Force
 
       - name: Build installers (Inno Setup)
         shell: pwsh
@@ -215,14 +215,14 @@ jobs:
             "/DPublishDir=..\..\dist\stage\win-x64-ui" `
             "/DCliPublishDir=..\..\dist\stage\win-x64-cli" `
             /DOutputDir=..\..\dist\out `
-            "/DOutputFilename=NexusMonitor-Windows-Installer-$v"
+            "/DOutputFilename=Nexus-Windows-Installer-$v"
           if ($LASTEXITCODE -ne 0) { throw "iscc failed (x64) with exit code $LASTEXITCODE" }
           & $isccPath installer\windows\NexusMonitor.iss `
             /DAppVersion=$v "/DAppVersionNumeric=$numeric" /DAppArch=arm64 `
             "/DPublishDir=..\..\dist\stage\win-arm64-ui" `
             "/DCliPublishDir=..\..\dist\stage\win-arm64-cli" `
             /DOutputDir=..\..\dist\out `
-            "/DOutputFilename=NexusMonitor-Windows-ARM-Installer-$v"
+            "/DOutputFilename=Nexus-Windows-ARM-Installer-$v"
           if ($LASTEXITCODE -ne 0) { throw "iscc failed (arm64) with exit code $LASTEXITCODE" }
 
       - name: Sign Windows installers (Authenticode)
@@ -235,8 +235,8 @@ jobs:
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending | Select-Object -First 1
           $installers = @(
-            "dist/out/NexusMonitor-Windows-Installer-$v.exe",
-            "dist/out/NexusMonitor-Windows-ARM-Installer-$v.exe"
+            "dist/out/Nexus-Windows-Installer-$v.exe",
+            "dist/out/Nexus-Windows-ARM-Installer-$v.exe"
           )
           foreach ($target in $installers) {
             & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD `
@@ -394,8 +394,8 @@ jobs:
           bash installer/macos/create-app-bundle.sh --package-from-stage osx-arm64 "$V" dist/out dist/cli-arm64/nexus target/aarch64-apple-darwin/release
           bash installer/macos/create-app-bundle.sh --package-from-stage osx-x64   "$V" dist/out dist/cli-x64/nexus   target/x86_64-apple-darwin/release
 
-          tar -czf "dist/out/NexusCLI-MacOS-arm64-${V}.tar.gz" -C dist/cli-arm64 .
-          tar -czf "dist/out/NexusCLI-MacOS-Intel-${V}.tar.gz" -C dist/cli-x64 .
+          tar -czf "dist/out/Nexus-Mac-Apple-Silicon-CLI-${V}.tar.gz" -C dist/cli-arm64 .
+          tar -czf "dist/out/Nexus-Mac-Intel-CLI-${V}.tar.gz" -C dist/cli-x64 .
 
       # Sign the DMG container itself (spctl -t open needs it). Done here, not in
       # create-app-bundle.sh, because CODESIGN_IDENTITY is exported to the job
@@ -405,7 +405,7 @@ jobs:
         run: |
           set -euo pipefail
           V="${{ steps.ver.outputs.VERSION }}"
-          for DMG in "dist/out/NexusMonitor-MacOS-arm64-${V}.dmg" "dist/out/NexusMonitor-MacOS-Intel-${V}.dmg"; do
+          for DMG in "dist/out/Nexus-Mac-Apple-Silicon-${V}.dmg" "dist/out/Nexus-Mac-Intel-${V}.dmg"; do
             codesign --force --sign "$CODESIGN_IDENTITY" --timestamp "$DMG"
           done
 
@@ -414,7 +414,7 @@ jobs:
         run: |
           set -euo pipefail
           V="${{ steps.ver.outputs.VERSION }}"
-          for DMG in "dist/out/NexusMonitor-MacOS-arm64-${V}.dmg" "dist/out/NexusMonitor-MacOS-Intel-${V}.dmg"; do
+          for DMG in "dist/out/Nexus-Mac-Apple-Silicon-${V}.dmg" "dist/out/Nexus-Mac-Intel-${V}.dmg"; do
             bash installer/macos/notarize.sh "$DMG" \
               --apple-id "$APPLE_ID" \
               --team-id "$APPLE_TEAM_ID" \
@@ -541,9 +541,9 @@ jobs:
           # The in-app updater touches only entries named here (never other files in the folder).
           ls -A dist/stage/linux-x64-ui > "$RUNNER_TEMP/portable-manifest"
           cp "$RUNNER_TEMP/portable-manifest" dist/stage/linux-x64-ui/.nexus-portable
-          tar -czf "dist/out/NexusMonitor-Linux-Portable-${V}.tar.gz" -C dist/stage/linux-x64-ui .
+          tar -czf "dist/out/Nexus-Linux-Portable-${V}.tar.gz" -C dist/stage/linux-x64-ui .
           rm -f dist/stage/linux-x64-ui/.nexus-portable
-          tar -czf "dist/out/NexusCLI-Linux-${V}.tar.gz"              -C dist/stage/linux-x64-cli .
+          tar -czf "dist/out/Nexus-Linux-CLI-${V}.tar.gz"      -C dist/stage/linux-x64-cli .
 
           bash installer/linux/create-appimage.sh "$V" dist/out dist/stage/linux-x64-ui
           bash installer/linux/create-deb.sh      "$V" dist/out dist/stage/linux-x64-cli dist/stage/linux-x64-ui
@@ -623,9 +623,9 @@ jobs:
           # The in-app updater touches only entries named here (never other files in the folder).
           ls -A dist/stage/linux-arm64-ui > "$RUNNER_TEMP/portable-manifest"
           cp "$RUNNER_TEMP/portable-manifest" dist/stage/linux-arm64-ui/.nexus-portable
-          tar -czf "dist/out/NexusMonitor-Linux-ARM-Portable-${V}.tar.gz" -C dist/stage/linux-arm64-ui .
+          tar -czf "dist/out/Nexus-Linux-ARM-Portable-${V}.tar.gz" -C dist/stage/linux-arm64-ui .
           rm -f dist/stage/linux-arm64-ui/.nexus-portable
-          tar -czf "dist/out/NexusCLI-Linux-ARM-${V}.tar.gz"              -C dist/stage/linux-arm64-cli .
+          tar -czf "dist/out/Nexus-Linux-ARM-CLI-${V}.tar.gz"      -C dist/stage/linux-arm64-cli .
 
       - name: Upload Linux ARM64 artifacts
         uses: actions/upload-artifact@v4

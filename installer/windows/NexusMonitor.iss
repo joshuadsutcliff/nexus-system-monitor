@@ -21,9 +21,9 @@
 #endif
 #ifndef OutputFilename
   #if AppArch == "arm64"
-    #define OutputFilename "NexusMonitor-Windows-ARM-Installer-" + AppVersion
+    #define OutputFilename "Nexus-Windows-ARM-Installer-" + AppVersion
   #else
-    #define OutputFilename "NexusMonitor-Windows-Installer-" + AppVersion
+    #define OutputFilename "Nexus-Windows-Installer-" + AppVersion
   #endif
 #endif
 

@@ -175,22 +175,22 @@ Nexus ships builds for Windows and Linux in every [release](https://github.com/j
 
 ## Install
 
-Download from the [latest release](https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest). The 0.10.0 file names are:
+Download from the [latest release](https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest). Release file names follow this layout (replace `<version>` with the release number):
 
 | Platform | App | Portable | CLI only |
 | :--- | :--- | :--- | :--- |
-| macOS, Apple Silicon | `NexusMonitor-MacOS-0.10.0.dmg` | `NexusMonitor-MacOS-Portable-0.10.0.tar.gz` | `NexusCLI-MacOS-0.10.0.tar.gz` |
-| macOS, Intel | `NexusMonitor-MacOS-Intel-0.10.0.dmg` | `NexusMonitor-MacOS-Intel-Portable-0.10.0.tar.gz` | `NexusCLI-MacOS-Intel-0.10.0.tar.gz` |
-| Windows x64 | `NexusMonitor-Windows-Installer-0.10.0.exe` | `NexusMonitor-Windows-Portable-0.10.0.zip` | `NexusCLI-Windows-0.10.0.zip` |
-| Windows ARM64 | `NexusMonitor-Windows-ARM-Installer-0.10.0.exe` | `NexusMonitor-Windows-ARM-Portable-0.10.0.zip` | `NexusCLI-Windows-ARM-0.10.0.zip` |
-| Linux x64 | `NexusMonitor-Linux-0.10.0.AppImage`, `NexusMonitor-Linux-0.10.0.deb` | `NexusMonitor-Linux-Portable-0.10.0.tar.gz` | `NexusCLI-Linux-0.10.0.tar.gz` |
-| Linux ARM64 | | `NexusMonitor-Linux-ARM-Portable-0.10.0.tar.gz` | `NexusCLI-Linux-ARM-0.10.0.tar.gz` |
+| macOS, Apple Silicon | `Nexus-Mac-Apple-Silicon-<version>.dmg` | `Nexus-Mac-Apple-Silicon-Portable-<version>.tar.gz` | `Nexus-Mac-Apple-Silicon-CLI-<version>.tar.gz` |
+| macOS, Intel | `Nexus-Mac-Intel-<version>.dmg` | `Nexus-Mac-Intel-Portable-<version>.tar.gz` | `Nexus-Mac-Intel-CLI-<version>.tar.gz` |
+| Windows x64 | `Nexus-Windows-Installer-<version>.exe` | `Nexus-Windows-Portable-<version>.zip` | `Nexus-Windows-CLI-<version>.zip` |
+| Windows ARM64 | `Nexus-Windows-ARM-Installer-<version>.exe` | `Nexus-Windows-ARM-Portable-<version>.zip` | `Nexus-Windows-ARM-CLI-<version>.zip` |
+| Linux x64 | `Nexus-Linux-<version>.AppImage`, `Nexus-Linux-<version>.deb` | `Nexus-Linux-Portable-<version>.tar.gz` | `Nexus-Linux-CLI-<version>.tar.gz` |
+| Linux ARM64 | | `Nexus-Linux-ARM-Portable-<version>.tar.gz` | `Nexus-Linux-ARM-CLI-<version>.tar.gz` |
 
 **macOS:** the app is signed with a Developer ID and notarized by Apple. Open the DMG and drag the app to Applications.
 
 **Windows:** the installers are **not code-signed**. Windows SmartScreen shows a warning when you run one. Click **More info**, then **Run anyway**. The release also has a minisign `.minisig` signature file for each Windows installer and portable zip.
 
-**Linux:** for the AppImage, run `chmod +x NexusMonitor-Linux-0.10.0.AppImage` and then start it. On Debian or Ubuntu, you can run `sudo apt install ./NexusMonitor-Linux-0.10.0.deb`.
+**Linux:** for the AppImage, run `chmod +x Nexus-Linux-<version>.AppImage` and then start it. On Debian or Ubuntu, you can run `sudo apt install ./Nexus-Linux-<version>.deb`.
 
 ### Build from source
 

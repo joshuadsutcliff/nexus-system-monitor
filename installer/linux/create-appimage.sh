@@ -11,7 +11,7 @@ OUTDIR="${2:-dist}"
 PUBLISH_DIR="${3:-dist/stage/linux-x64-ui}"
 
 APPDIR="${OUTDIR}/NexusMonitor.AppDir"
-APPIMAGE_OUT="${OUTDIR}/NexusMonitor-Linux-${VERSION}.AppImage"
+APPIMAGE_OUT="${OUTDIR}/Nexus-Linux-${VERSION}.AppImage"
 APPIMAGETOOL_URL="https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
 APPIMAGETOOL="${OUTDIR}/appimagetool-x86_64.AppImage"
 

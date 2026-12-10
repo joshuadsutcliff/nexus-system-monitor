@@ -13,7 +13,7 @@ PUBLISH_DIR="${4:-dist/stage/linux-x64-ui}"
 
 PKG_NAME="nexus-monitor"
 PKG_DIR="${OUTDIR}/${PKG_NAME}_${VERSION}_amd64"
-DEB_OUT="${OUTDIR}/NexusMonitor-Linux-${VERSION}.deb"
+DEB_OUT="${OUTDIR}/Nexus-Linux-${VERSION}.deb"
 INSTALL_DIR="${PKG_DIR}/usr/lib/nexus-monitor"
 CLI_INSTALL_DIR="${INSTALL_DIR}/cli"
 

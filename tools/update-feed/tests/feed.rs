@@ -9,12 +9,12 @@ fn setup(tag: &str) -> (std::path::PathBuf, minisign::KeyPair, Config) {
     let out = root.join("out");
     fs::create_dir_all(&assets).unwrap();
     fs::write(
-        assets.join("NexusMonitor-Linux-9.9.9.AppImage"),
+        assets.join("Nexus-Linux-9.9.9.AppImage"),
         b"appimage bytes",
     )
     .unwrap();
     fs::write(
-        assets.join("NexusMonitor-Windows-Portable-9.9.9.zip"),
+        assets.join("Nexus-Windows-Portable-9.9.9.zip"),
         b"zip bytes",
     )
     .unwrap();
@@ -47,16 +47,16 @@ fn feed_round_trips_and_verifies() {
     let a = &feed.assets["linux-x86_64-appimage"];
     assert_eq!(
         a.url,
-        "https://example.test/dl/NexusMonitor-Linux-9.9.9.AppImage"
+        "https://example.test/dl/Nexus-Linux-9.9.9.AppImage"
     );
     assert_eq!(a.size, 14);
     assert!(!feed.assets.contains_key("macos-aarch64-app"));
 
     // Per-asset .minisig verifies with minisign-verify.
-    let data = fs::read(cfg.assets_dir.join("NexusMonitor-Linux-9.9.9.AppImage")).unwrap();
+    let data = fs::read(cfg.assets_dir.join("Nexus-Linux-9.9.9.AppImage")).unwrap();
     let sig_file = fs::read_to_string(
         cfg.out_dir
-            .join("NexusMonitor-Linux-9.9.9.AppImage.minisig"),
+            .join("Nexus-Linux-9.9.9.AppImage.minisig"),
     )
     .unwrap();
     assert_eq!(sig_file, a.minisig);
@@ -106,7 +106,7 @@ fn excluded_keys_are_dropped_but_others_stay() {
     // The excluded asset file itself is untouched in the assets dir.
     assert!(
         cfg.assets_dir
-            .join("NexusMonitor-Windows-Portable-9.9.9.zip")
+            .join("Nexus-Windows-Portable-9.9.9.zip")
             .is_file()
     );
     let _ = fs::remove_dir_all(root);
@@ -142,7 +142,7 @@ fn no_published_key_is_a_v090_portable_key() {
         update_feed::ASSET_MAP
             .iter()
             .any(|(k, tmpl)| *k == "macos-aarch64-app"
-                && *tmpl == "NexusMonitor-MacOS-arm64-Portable-{v}.tar.gz")
+                && *tmpl == "Nexus-Mac-Apple-Silicon-Portable-{v}.tar.gz")
     );
 }
 

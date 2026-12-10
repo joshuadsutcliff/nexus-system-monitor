@@ -52,11 +52,11 @@ RELEASE_DIR="${5:-}"
 
 case "${RID}" in
   osx-arm64)
-    OS_LABEL="MacOS-arm64"
+    OS_LABEL="Mac-Apple-Silicon"
     DEFAULT_RELEASE_DIR="target/aarch64-apple-darwin/release"
     ;;
   osx-x64)
-    OS_LABEL="MacOS-Intel"
+    OS_LABEL="Mac-Intel"
     DEFAULT_RELEASE_DIR="target/x86_64-apple-darwin/release"
     ;;
   *)
@@ -77,7 +77,7 @@ if [[ -z "${CLI_BINARY}" && -f "${RELEASE_DIR}/nexus" ]]; then
   CLI_BINARY="${RELEASE_DIR}/nexus"
 fi
 
-APP_NAME="NexusMonitor"
+APP_NAME="Nexus"
 BUNDLE_NAME="Nexus System Monitor.app"
 
 DMG_NAME="${APP_NAME}-${OS_LABEL}-${VERSION}.dmg"

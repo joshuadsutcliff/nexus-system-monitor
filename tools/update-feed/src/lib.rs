@@ -40,36 +40,36 @@ pub struct Config {
 pub const ASSET_MAP: &[(&str, &str)] = &[
     (
         "windows-x86_64-installer",
-        "NexusMonitor-Windows-Installer-{v}.exe",
+        "Nexus-Windows-Installer-{v}.exe",
     ),
     (
         "windows-aarch64-installer",
-        "NexusMonitor-Windows-ARM-Installer-{v}.exe",
+        "Nexus-Windows-ARM-Installer-{v}.exe",
     ),
     (
         "windows-x86_64-portable2",
-        "NexusMonitor-Windows-Portable-{v}.zip",
+        "Nexus-Windows-Portable-{v}.zip",
     ),
     (
         "windows-aarch64-portable2",
-        "NexusMonitor-Windows-ARM-Portable-{v}.zip",
+        "Nexus-Windows-ARM-Portable-{v}.zip",
     ),
     (
         "macos-aarch64-app",
-        "NexusMonitor-MacOS-arm64-Portable-{v}.tar.gz",
+        "Nexus-Mac-Apple-Silicon-Portable-{v}.tar.gz",
     ),
     (
         "macos-x86_64-app",
-        "NexusMonitor-MacOS-Intel-Portable-{v}.tar.gz",
+        "Nexus-Mac-Intel-Portable-{v}.tar.gz",
     ),
-    ("linux-x86_64-appimage", "NexusMonitor-Linux-{v}.AppImage"),
+    ("linux-x86_64-appimage", "Nexus-Linux-{v}.AppImage"),
     (
         "linux-x86_64-portable2",
-        "NexusMonitor-Linux-Portable-{v}.tar.gz",
+        "Nexus-Linux-Portable-{v}.tar.gz",
     ),
     (
         "linux-aarch64-portable2",
-        "NexusMonitor-Linux-ARM-Portable-{v}.tar.gz",
+        "Nexus-Linux-ARM-Portable-{v}.tar.gz",
     ),
 ];
 
