@@ -2,6 +2,14 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.11.1] - 2026-12-10
+
+### Changed
+- **Release packaging:** Simplified release filenames to plain-English `Nexus-*` names (`Nexus-Mac-Apple-Silicon-0.11.1.dmg`, `Nexus-Windows-Installer-0.11.1.exe`, `Nexus-Linux-0.11.1.AppImage`, with `-Portable-` and `-CLI-` sorted below installers).
+- **macOS DMG layout:** Removed the top-level `nexus` CLI symlink and `INSTALL-CLI.txt` from the DMG root so users only see `Nexus System Monitor.app` and `Applications`. The `nexus` CLI binary remains inside the app bundle and in the CLI archives.
+
+**Full Changelog**: https://github.com/joshuadsutcliff/nexus-system-monitor/compare/v0.11.0...v0.11.1
+
 ## [v0.11.0] - 2026-12-09
 
 ### Highlights
