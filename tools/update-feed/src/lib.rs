@@ -46,10 +46,7 @@ pub const ASSET_MAP: &[(&str, &str)] = &[
         "windows-aarch64-installer",
         "Nexus-Windows-ARM-Installer-{v}.exe",
     ),
-    (
-        "windows-x86_64-portable2",
-        "Nexus-Windows-Portable-{v}.zip",
-    ),
+    ("windows-x86_64-portable2", "Nexus-Windows-Portable-{v}.zip"),
     (
         "windows-aarch64-portable2",
         "Nexus-Windows-ARM-Portable-{v}.zip",
@@ -58,15 +55,9 @@ pub const ASSET_MAP: &[(&str, &str)] = &[
         "macos-aarch64-app",
         "Nexus-Mac-Apple-Silicon-Portable-{v}.tar.gz",
     ),
-    (
-        "macos-x86_64-app",
-        "Nexus-Mac-Intel-Portable-{v}.tar.gz",
-    ),
+    ("macos-x86_64-app", "Nexus-Mac-Intel-Portable-{v}.tar.gz"),
     ("linux-x86_64-appimage", "Nexus-Linux-{v}.AppImage"),
-    (
-        "linux-x86_64-portable2",
-        "Nexus-Linux-Portable-{v}.tar.gz",
-    ),
+    ("linux-x86_64-portable2", "Nexus-Linux-Portable-{v}.tar.gz"),
     (
         "linux-aarch64-portable2",
         "Nexus-Linux-ARM-Portable-{v}.tar.gz",

@@ -8,11 +8,7 @@ fn setup(tag: &str) -> (std::path::PathBuf, minisign::KeyPair, Config) {
     let assets = root.join("assets");
     let out = root.join("out");
     fs::create_dir_all(&assets).unwrap();
-    fs::write(
-        assets.join("Nexus-Linux-9.9.9.AppImage"),
-        b"appimage bytes",
-    )
-    .unwrap();
+    fs::write(assets.join("Nexus-Linux-9.9.9.AppImage"), b"appimage bytes").unwrap();
     fs::write(
         assets.join("Nexus-Windows-Portable-9.9.9.zip"),
         b"zip bytes",
@@ -45,20 +41,14 @@ fn feed_round_trips_and_verifies() {
     assert_eq!(feed.version, "9.9.9");
     assert_eq!(feed.notes, "test notes");
     let a = &feed.assets["linux-x86_64-appimage"];
-    assert_eq!(
-        a.url,
-        "https://example.test/dl/Nexus-Linux-9.9.9.AppImage"
-    );
+    assert_eq!(a.url, "https://example.test/dl/Nexus-Linux-9.9.9.AppImage");
     assert_eq!(a.size, 14);
     assert!(!feed.assets.contains_key("macos-aarch64-app"));
 
     // Per-asset .minisig verifies with minisign-verify.
     let data = fs::read(cfg.assets_dir.join("Nexus-Linux-9.9.9.AppImage")).unwrap();
-    let sig_file = fs::read_to_string(
-        cfg.out_dir
-            .join("Nexus-Linux-9.9.9.AppImage.minisig"),
-    )
-    .unwrap();
+    let sig_file =
+        fs::read_to_string(cfg.out_dir.join("Nexus-Linux-9.9.9.AppImage.minisig")).unwrap();
     assert_eq!(sig_file, a.minisig);
     let vpk = minisign_verify::PublicKey::from_base64(&pk).unwrap();
     let vsig = minisign_verify::Signature::decode(&sig_file).unwrap();
