@@ -2,6 +2,19 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.11.0] - 2026-12-09
+
+### Highlights
+- **macOS collector & IOReport:** Improved cluster clock noise filtering, measured MHz deduplication, energy channel resolution, and macOS app bundle integration.
+- **Core cadence & health:** Refined collector cadence and health reporting in `nexus-core`.
+- **Desktop UI & themes:** Polished desktop views, faces, preferences, process details, theme tokens, and in-app updater UI.
+- **Docs & repository:** Refreshed README and screenshots, and added `SECURITY.md` and `CONTRIBUTING.md`.
+
+### Fixed
+- **Cross-platform CI:** Fixed non-macOS compilation of `nexus-collectors-macos` IOReport helpers and tests on Linux and Windows.
+
+**Full Changelog**: https://github.com/joshuadsutcliff/nexus-system-monitor/compare/v0.10.0...v0.11.0
+
 ## [v0.10.0] - 2026-11-23
 
 ### Highlights

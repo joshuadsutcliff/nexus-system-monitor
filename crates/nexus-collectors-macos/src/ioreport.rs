@@ -2,7 +2,7 @@
 use crate::ffi::{
     CfGuard, array_get, array_len, cfstring_to_string, dict_get_array, make_cfstring,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use compact_str::CompactString;
 #[cfg(target_os = "macos")]
 use core_foundation_sys::dictionary::{CFDictionaryRef, CFMutableDictionaryRef};
@@ -10,8 +10,10 @@ use core_foundation_sys::dictionary::{CFDictionaryRef, CFMutableDictionaryRef};
 use core_foundation_sys::string::CFStringRef;
 #[cfg(target_os = "macos")]
 use libloading::{Library, Symbol};
+#[cfg(any(target_os = "macos", test))]
+use nexus_core::ClusterClockMetric;
 #[cfg(target_os = "macos")]
-use nexus_core::{ClusterClockMetric, MediaEngineBlockMetric, SocPowerMetrics};
+use nexus_core::{MediaEngineBlockMetric, SocPowerMetrics};
 use nexus_core::{Metric, MetricProvenance, MetricQuality, SourceId, UnavailableReason, UnitTag};
 use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
@@ -951,11 +953,13 @@ fn is_excluded_cpu_energy_channel(up: &str) -> bool {
     up.ends_with("_SRAM") || up.contains("DTL") || up.ends_with("CPM")
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_excluded_cluster_clock_channel(name: &str) -> bool {
     let up = name.trim().to_ascii_uppercase();
     up.ends_with("_TRIG") || is_excluded_cpu_energy_channel(&up)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn upsert_cluster_clock(cluster_clocks: &mut Vec<ClusterClockMetric>, entry: ClusterClockMetric) {
     let new_measured = matches!(
         entry.effective_mhz.reading,
