@@ -857,6 +857,7 @@ struct GuiApp {
     painter: Painter,
     target_format: wgpu::TextureFormat,
     tokio_rt: tokio::runtime::Runtime,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     event_proxy: EventLoopProxy<UserEvent>,
 
     tray: Option<TrayMenuState>,
