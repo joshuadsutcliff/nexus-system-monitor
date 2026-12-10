@@ -1,3 +1,5 @@
+#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+
 #[cfg(target_os = "macos")]
 use crate::ffi::{
     CfGuard, array_get, array_len, cfstring_to_string, dict_get_array, make_cfstring,
