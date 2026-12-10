@@ -424,7 +424,9 @@ jobs:
 
             MNT="$(mktemp -d)"
             hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
-            test -L "$MNT/nexus"
+            test ! -e "$MNT/nexus"
+            test ! -e "$MNT/INSTALL-CLI.txt"
+            test -x "$MNT/Nexus System Monitor.app/Contents/MacOS/nexus"
             xcrun stapler validate "$MNT/Nexus System Monitor.app"
             test ! -e "$MNT/Nexus System Monitor.app/Contents/MacOS/nexus-cli"
             test ! -e "$MNT/Nexus System Monitor.app/Contents/Resources/nexus-icon.icns"

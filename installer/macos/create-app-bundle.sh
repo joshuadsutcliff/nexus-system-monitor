@@ -162,25 +162,6 @@ package_from_stage() {
   mkdir -p "${DMG_STAGING}"
   ditto "${APP_DEST}" "${DMG_STAGING}/${BUNDLE_NAME}"
 
-  if [[ -x "${APP_DEST}/Contents/MacOS/nexus" ]]; then
-    ln -s "${BUNDLE_NAME}/Contents/MacOS/nexus" "${DMG_STAGING}/nexus"
-    cat > "${DMG_STAGING}/INSTALL-CLI.txt" << 'EOF'
-Nexus System Monitor — CLI installation
-========================================
-
-This disk image includes the "nexus" command-line tool alongside the app.
-
-To install it on your PATH, open Terminal, cd into this mounted volume,
-and run:
-
-    sudo mkdir -p /usr/local/bin && sudo cp nexus /usr/local/bin/nexus
-
-Then verify it is available:
-
-    nexus --version
-EOF
-  fi
-
   if command -v create-dmg >/dev/null 2>&1; then
     create-dmg \
       --volname "Nexus System Monitor ${VERSION}" \
