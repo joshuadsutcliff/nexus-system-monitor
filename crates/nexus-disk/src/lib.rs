@@ -512,6 +512,78 @@ pub fn scan_directory_streaming(
     tx: std::sync::mpsc::Sender<DiskScanUpdate>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> DiskScanReport {
+    let (report, folder_count, total_bytes_by_cat, total_count_by_cat, omissions) =
+        scan_directory_streaming_inner(
+            root,
+            max_depth,
+            volume_used_bytes,
+            volume_total_bytes,
+            &tx,
+            cancel,
+        );
+
+    let _ = tx.send(DiskScanUpdate {
+        root: root.to_path_buf(),
+        scanned_bytes: report.total_bytes,
+        volume_used_bytes,
+        volume_total_bytes,
+        file_count: report.total_files,
+        dir_count: folder_count,
+        category_bytes: total_bytes_by_cat,
+        category_counts: total_count_by_cat,
+        omissions,
+        report: Some(report.clone()),
+        is_complete: true,
+    });
+
+    report
+}
+
+/// Streams progressive `DiskScanUpdate` batches every 50 ms while scanning `root`
+/// and moves the final `DiskScanReport` directly into `tx` without cloning it.
+pub fn scan_directory_streaming_into_channel(
+    root: &Path,
+    max_depth: usize,
+    volume_used_bytes: u64,
+    volume_total_bytes: u64,
+    tx: std::sync::mpsc::Sender<DiskScanUpdate>,
+    cancel: &std::sync::atomic::AtomicBool,
+) {
+    let (report, folder_count, total_bytes_by_cat, total_count_by_cat, omissions) =
+        scan_directory_streaming_inner(
+            root,
+            max_depth,
+            volume_used_bytes,
+            volume_total_bytes,
+            &tx,
+            cancel,
+        );
+
+    let scanned_bytes = report.total_bytes;
+    let file_count = report.total_files;
+    let _ = tx.send(DiskScanUpdate {
+        root: root.to_path_buf(),
+        scanned_bytes,
+        volume_used_bytes,
+        volume_total_bytes,
+        file_count,
+        dir_count: folder_count,
+        category_bytes: total_bytes_by_cat,
+        category_counts: total_count_by_cat,
+        omissions,
+        report: Some(report),
+        is_complete: true,
+    });
+}
+
+fn scan_directory_streaming_inner(
+    root: &Path,
+    max_depth: usize,
+    volume_used_bytes: u64,
+    volume_total_bytes: u64,
+    tx: &std::sync::mpsc::Sender<DiskScanUpdate>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (DiskScanReport, u64, [u64; 7], [u64; 7], DiskScanOmissions) {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -594,12 +666,15 @@ pub fn scan_directory_streaming(
     }
 
     root_children.sort_by_key(|a| std::cmp::Reverse(a.size));
+    root_children.shrink_to_fit();
     let total_bytes: u64 = total_bytes_by_cat.iter().sum();
     let total_files: u64 = total_count_by_cat.iter().sum();
     all_files.sort_by_key(|a| std::cmp::Reverse(a.size));
     all_files.truncate(50);
+    all_files.shrink_to_fit();
     all_dirs.sort_by_key(|a| std::cmp::Reverse(a.size));
     all_dirs.truncate(50);
+    all_dirs.shrink_to_fit();
 
     let mut categories = Vec::with_capacity(7);
     for cat in DiskCategory::ALL {
@@ -617,6 +692,7 @@ pub fn scan_directory_streaming(
             share_fraction,
         });
     }
+    categories.shrink_to_fit();
 
     let root_name = root
         .file_name()
@@ -643,21 +719,13 @@ pub fn scan_directory_streaming(
         largest_files: all_files,
     };
 
-    let _ = tx.send(DiskScanUpdate {
-        root: root.to_path_buf(),
-        scanned_bytes: total_bytes,
-        volume_used_bytes,
-        volume_total_bytes,
-        file_count: total_files,
-        dir_count: folder_count,
-        category_bytes: total_bytes_by_cat,
-        category_counts: total_count_by_cat,
+    (
+        report,
+        folder_count,
+        total_bytes_by_cat,
+        total_count_by_cat,
         omissions,
-        report: Some(report.clone()),
-        is_complete: true,
-    });
-
-    report
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -975,15 +1043,18 @@ pub fn scan_directory_parallel(root: &Path, max_depth: usize) -> DiskScanReport 
     }
 
     root_children.sort_by_key(|a| std::cmp::Reverse(a.size));
+    root_children.shrink_to_fit();
 
     let total_bytes: u64 = total_bytes_by_cat.iter().sum();
     let total_files: u64 = total_count_by_cat.iter().sum();
 
     all_files.sort_by_key(|a| std::cmp::Reverse(a.size));
     all_files.truncate(50);
+    all_files.shrink_to_fit();
 
     all_dirs.sort_by_key(|a| std::cmp::Reverse(a.size));
     all_dirs.truncate(50);
+    all_dirs.shrink_to_fit();
 
     let mut categories = Vec::with_capacity(7);
     for cat in DiskCategory::ALL {
@@ -1001,6 +1072,7 @@ pub fn scan_directory_parallel(root: &Path, max_depth: usize) -> DiskScanReport 
             share_fraction,
         });
     }
+    categories.shrink_to_fit();
 
     let root_name = root
         .file_name()
@@ -1742,5 +1814,55 @@ mod tests {
     fn unsafe_free_is_non_root() -> bool {
         // Check if HOME exists and is not /var/root
         std::env::var("USER").map(|u| u != "root").unwrap_or(true)
+    }
+
+    #[test]
+    fn scan_directory_streaming_into_channel_delivers_shrunk_report_without_clone() {
+        use std::sync::atomic::AtomicBool;
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "nexus_stream_into_channel_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let sub = tmp_root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..70 {
+            let p = if i % 2 == 0 {
+                tmp_root.join(format!("file_{i:02}.bin"))
+            } else {
+                sub.join(format!("file_{i:02}.txt"))
+            };
+            std::fs::write(p, vec![1u8; 64 + i]).unwrap();
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        scan_directory_streaming_into_channel(&tmp_root, 3, 500, 1000, tx, &cancel);
+
+        let updates: Vec<_> = rx.try_iter().collect();
+        let final_upd = updates.last().expect("final streaming update");
+        assert!(final_upd.is_complete);
+        let report = final_upd
+            .report
+            .as_ref()
+            .expect("final update must move report into channel");
+        assert_eq!(report.total_files, 70);
+        assert_eq!(report.largest_files.len(), 50);
+        assert_eq!(
+            report.largest_files.capacity(),
+            report.largest_files.len()
+        );
+        assert_eq!(
+            report.top_directories.capacity(),
+            report.top_directories.len()
+        );
+        assert_eq!(report.categories.capacity(), report.categories.len());
+        assert_eq!(
+            report.root_node.children.capacity(),
+            report.root_node.children.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

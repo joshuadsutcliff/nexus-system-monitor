@@ -6,6 +6,7 @@ pub mod desktop;
 pub mod desktop_views;
 pub mod faces;
 pub mod ipc;
+pub mod liquid;
 pub mod pages;
 pub mod prefs;
 pub mod process_details;
@@ -50,16 +51,16 @@ pub use prefs::{
     UserPreferences, app_support_dir, clamp_text_size_percent, default_telemetry_db_path,
 };
 pub use shaders::{
-    GpuDiskBlob, GpuDiskUniforms, GpuTunnelSegment, GpuTunnelUniforms, SHADER_BENCHMARK_WGSL,
-    SHADER_DISK_SPACE_WGSL, SHADER_VECTOR_TUNNEL_WGSL, ShaderError, validate_all_embedded_shaders,
-    validate_wgsl_shader,
+    GpuDiskBlob, GpuDiskUniforms, GpuNexusGlassUniforms, GpuTunnelSegment, GpuTunnelUniforms,
+    SHADER_BENCHMARK_WGSL, SHADER_DISK_SPACE_WGSL, SHADER_NEXUSGLASS_WGSL,
+    SHADER_VECTOR_TUNNEL_WGSL, ShaderError, validate_all_embedded_shaders, validate_wgsl_shader,
 };
 pub use theme::{
     CrystalGlassPreset, ResolvedPopoutView, ThemeEngine, ThemePresetMetadata,
     VFD_LIGHT_INSTRUMENT_FACE_SRGB, VFD_LIGHT_UNLIT_SEGMENT_SRGB, VFD_SEGMENT_STYLE_TABLE,
-    VfdLitAppearance, WallpaperLuminanceAnalyzer, hsv_to_rgb, parse_hex_rgba, rgb_to_hex,
-    rgb_to_hsv, vfd_dark_unlit_segment_srgb, vfd_positional_lit_srgb, vfd_positional_step,
-    vfd_positional_unlit_srgb,
+    VfdLitAppearance, WallpaperLuminanceAnalyzer, glass_bar_wash, glass_washes, hsv_to_rgb,
+    parse_hex_rgba, rgb_to_hex, rgb_to_hsv, vfd_dark_unlit_segment_srgb, vfd_positional_lit_srgb,
+    vfd_positional_step, vfd_positional_unlit_srgb,
 };
 pub use views::{
     Destination, ExitedRowWashStyle, PerfSubTab, ProcessGroupingMode, ProcessInspectorDossier,
@@ -167,8 +168,8 @@ mod tests {
     };
 
     #[test]
-    fn all_three_wgsl_shaders_parse_and_validate_via_naga() {
-        validate_all_embedded_shaders().expect("all 3 WGSL shaders must pass naga validation");
+    fn all_four_wgsl_shaders_parse_and_validate_via_naga() {
+        validate_all_embedded_shaders().expect("all 4 WGSL shaders must pass naga validation");
     }
 
     #[test]

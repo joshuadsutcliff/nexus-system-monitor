@@ -840,6 +840,32 @@ fn fill_primary_rgba(fill: Option<&SurfaceFill>, fallback: [f32; 4]) -> [f32; 4]
     }
 }
 
+/// Window and card surface wash alphas over live glass for `surface_wash` (`0..=100`).
+/// Matches RustyFiles `rf-app/src/theme.rs`: at 50 (default) dark `(0.18, 0.22)` / light `(0.20, 0.35)`;
+/// at 0 `(0.0, 0.0)`; at 100 dark `(0.40, 0.45)` / light `(0.30, 0.50)`.
+pub fn glass_washes(is_dark: bool, surface_wash: u8) -> (f32, f32) {
+    let ((w50, c50), (w100, c100)) = if is_dark {
+        ((0.18, 0.22), (0.40, 0.45))
+    } else {
+        ((0.20, 0.35), (0.30, 0.50))
+    };
+    let v = f32::from(surface_wash.min(100));
+    let lerp = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
+    if v <= 50.0 {
+        let t = v / 50.0;
+        (lerp(0.0, w50, t), lerp(0.0, c50, t))
+    } else {
+        let t = (v - 50.0) / 50.0;
+        (lerp(w50, w100, t), lerp(c50, c100, t))
+    }
+}
+
+/// Sidebar / bar surface wash alpha over live glass (`0.40` at 0, `0.55` at 50, `0.70` at 100)
+/// so navigation labels stay crisp against bright desktop backgrounds.
+pub fn glass_bar_wash(_is_dark: bool, surface_wash: u8) -> f32 {
+    0.40 + 0.30 * f32::from(surface_wash.min(100)) / 100.0
+}
+
 /// Unified `ThemeEngine` combining 7 `DisplayMode` phosphor palettes, 4 `VfdTextColor`s,
 /// 16-step positional VFD ramp, 19 Crystal-Glass presets + custom preset import/export +
 /// BT.601 luminance analyzer, `cosmic-text` font database (`Michroma-Regular.ttf` + `LED Dot-Matrix.ttf`),
@@ -850,6 +876,13 @@ pub struct ThemeEngine {
     pub glass_preset: CrystalGlassPreset,
     pub custom_preset: Option<ThemePresetMetadata>,
     pub use_crystal_glass_backdrop: bool,
+    pub nexusglass_frost: u8,
+    pub nexusglass_tint: u8,
+    pub nexusglass_refraction: u8,
+    pub nexusglass_saturation: u8,
+    pub nexusglass_surface_wash: u8,
+    pub nexusglass_freeze_behind: bool,
+    pub glass_backend: nexus_glass::GlassBackendKind,
     pub display_saturation: f32,
     pub visual_bloom: bool,
     pub visual_bloom_level: u32,
@@ -878,6 +911,7 @@ impl Default for ThemeEngine {
 impl ThemeEngine {
     pub fn new() -> Self {
         let skins = load_standalone_skins(None).unwrap_or_default();
+        let ng = nexus_glass::NexusGlassParams::default();
 
         Self {
             display_mode: DisplayMode::Color,
@@ -885,6 +919,13 @@ impl ThemeEngine {
             glass_preset: CrystalGlassPreset::CrystalGlass,
             custom_preset: None,
             use_crystal_glass_backdrop: true,
+            nexusglass_frost: ng.frost,
+            nexusglass_tint: ng.tint,
+            nexusglass_refraction: ng.refraction,
+            nexusglass_saturation: ng.saturation,
+            nexusglass_surface_wash: ng.surface_wash,
+            nexusglass_freeze_behind: ng.freeze_behind,
+            glass_backend: nexus_glass::GlassBackendKind::Solid,
             display_saturation: 1.0,
             visual_bloom: true,
             visual_bloom_level: 7,
@@ -903,6 +944,28 @@ impl ThemeEngine {
             font_system: std::sync::OnceLock::new(),
             kde_user_scheme: std::sync::OnceLock::new(),
         }
+    }
+
+    pub fn reset_nexusglass(&mut self) {
+        let ng = nexus_glass::NexusGlassParams::default();
+        self.nexusglass_frost = ng.frost;
+        self.nexusglass_tint = ng.tint;
+        self.nexusglass_refraction = ng.refraction;
+        self.nexusglass_saturation = ng.saturation;
+        self.nexusglass_surface_wash = ng.surface_wash;
+        self.nexusglass_freeze_behind = ng.freeze_behind;
+    }
+
+    pub fn nexusglass_params(&self) -> nexus_glass::NexusGlassParams {
+        nexus_glass::NexusGlassParams {
+            frost: self.nexusglass_frost,
+            tint: self.nexusglass_tint,
+            refraction: self.nexusglass_refraction,
+            saturation: self.nexusglass_saturation,
+            surface_wash: self.nexusglass_surface_wash,
+            freeze_behind: self.nexusglass_freeze_behind,
+        }
+        .clamped()
     }
 
     /// Lazily initializes the standalone `cosmic-text` font database on first access.
@@ -1145,5 +1208,49 @@ impl ThemeEngine {
                 channel_colors: HashMap::new(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_washes_match_rustyfiles_curves() {
+        assert_eq!(glass_washes(true, 0), (0.0, 0.0));
+        assert_eq!(glass_washes(false, 0), (0.0, 0.0));
+
+        let (dw50, dc50) = glass_washes(true, 50);
+        assert!((dw50 - 0.18).abs() < 1e-6 && (dc50 - 0.22).abs() < 1e-6);
+        let (lw50, lc50) = glass_washes(false, 50);
+        assert!((lw50 - 0.20).abs() < 1e-6 && (lc50 - 0.35).abs() < 1e-6);
+
+        let (dw100, dc100) = glass_washes(true, 100);
+        assert!((dw100 - 0.40).abs() < 1e-6 && (dc100 - 0.45).abs() < 1e-6);
+        let (lw100, lc100) = glass_washes(false, 100);
+        assert!((lw100 - 0.30).abs() < 1e-6 && (lc100 - 0.50).abs() < 1e-6);
+
+        assert!((glass_bar_wash(true, 0) - 0.40).abs() < 1e-6);
+        assert!((glass_bar_wash(true, 50) - 0.55).abs() < 1e-6);
+        assert!((glass_bar_wash(false, 100) - 0.70).abs() < 1e-6);
+    }
+
+    #[test]
+    fn theme_engine_reset_nexusglass_restores_defaults() {
+        let mut theme = ThemeEngine::new();
+        theme.nexusglass_frost = 90;
+        theme.nexusglass_tint = 10;
+        theme.nexusglass_refraction = 5;
+        theme.nexusglass_saturation = 99;
+        theme.nexusglass_surface_wash = 85;
+        theme.nexusglass_freeze_behind = true;
+
+        theme.reset_nexusglass();
+        assert_eq!(theme.nexusglass_frost, 52);
+        assert_eq!(theme.nexusglass_tint, 50);
+        assert_eq!(theme.nexusglass_refraction, 67);
+        assert_eq!(theme.nexusglass_saturation, 62);
+        assert_eq!(theme.nexusglass_surface_wash, 50);
+        assert!(!theme.nexusglass_freeze_behind);
     }
 }

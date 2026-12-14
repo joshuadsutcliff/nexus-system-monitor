@@ -2,6 +2,12 @@ use crate::faces::{
     AgeToXMapper, ColumnDisplayStyle, CompressedHistoryGraph, TableColumnConfig,
     VfdSegmentedMeterState, default_app_columns, default_process_columns,
 };
+use crate::liquid::{
+    CONTENT_MAX_W, NAV_RAIL_W, NAV_ROW_H, NAV_STRIP_W, SettingsIcon, consume_row_highlight,
+    draw_hairline, draw_settings_icon, hairline_color, liquid_slider, liquid_toggle, nav_is_strip,
+    set_row_highlight, settings_expander_card, settings_group_card, settings_group_header,
+    settings_item_row,
+};
 use crate::prefs::default_telemetry_db_path;
 use crate::theme::spacing::{
     SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, TEXT_TITLE,
@@ -14,7 +20,8 @@ use crate::theme::{
 use crate::views::Destination;
 use compact_str::CompactString;
 use egui::{
-    Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2,
+    Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Vec2,
 };
 use nexus_automation::{
     AlertNotification, AutoBalanceService, IdleThrottleService, PerformanceProfileService,
@@ -1564,6 +1571,7 @@ pub struct ConnectionTrafficRecord {
     pub prev_rx: u64,
     pub prev_tx: u64,
     pub last_sampled_at: Instant,
+    pub last_seen_at: Instant,
     pub history_bps: VecDeque<f64>,
 }
 
@@ -2152,7 +2160,10 @@ impl PlatformDataCache {
     }
 
     pub fn record_traffic(&mut self, conns: &[NetworkConnectionEntry]) {
-        let now = Instant::now();
+        self.record_traffic_at(conns, Instant::now());
+    }
+
+    pub fn record_traffic_at(&mut self, conns: &[NetworkConnectionEntry], now: Instant) {
         for c in conns {
             let Some(rx) = c.rx_bytes else { continue };
             let tx = c.tx_bytes.unwrap_or(0);
@@ -2171,9 +2182,13 @@ impl PlatformDataCache {
                         prev_rx: rx,
                         prev_tx: tx,
                         last_sampled_at: now,
+                        last_seen_at: now,
                         history_bps: VecDeque::with_capacity(60),
                     });
-            let dt = now.duration_since(entry.last_sampled_at).as_secs_f64();
+            entry.last_seen_at = now;
+            let dt = now
+                .saturating_duration_since(entry.last_sampled_at)
+                .as_secs_f64();
             if dt >= 0.05 {
                 let d_rx = rx.saturating_sub(entry.prev_rx);
                 let d_tx = tx.saturating_sub(entry.prev_tx);
@@ -2187,6 +2202,33 @@ impl PlatformDataCache {
                 entry.last_sampled_at = now;
             }
         }
+        self.prune_connection_traffic_at(now);
+    }
+
+    fn prune_connection_traffic_at(&mut self, now: Instant) {
+        const CONNECTION_TRAFFIC_TTL: Duration = Duration::from_secs(30);
+        const CONNECTION_TRAFFIC_MAX_ENTRIES: usize = 2048;
+
+        self.connection_traffic
+            .retain(|_, rec| now.saturating_duration_since(rec.last_seen_at) <= CONNECTION_TRAFFIC_TTL);
+
+        if self.connection_traffic.len() > CONNECTION_TRAFFIC_MAX_ENTRIES {
+            let mut entries: Vec<(Instant, String)> = self
+                .connection_traffic
+                .iter()
+                .map(|(k, rec)| (rec.last_seen_at, k.clone()))
+                .collect();
+            entries.sort_by_key(|(seen, _)| *seen);
+            let to_remove = self.connection_traffic.len() - CONNECTION_TRAFFIC_MAX_ENTRIES;
+            for (_, key) in entries.into_iter().take(to_remove) {
+                self.connection_traffic.remove(&key);
+            }
+        }
+
+        let len = self.connection_traffic.len();
+        if self.connection_traffic.capacity() > len.saturating_mul(4).max(512) {
+            self.connection_traffic.shrink_to_fit();
+        }
     }
 
     pub fn poll_async_workers(&mut self) {
@@ -2197,6 +2239,17 @@ impl PlatformDataCache {
             .take()
         {
             self.installed_apps = apps;
+            let live_paths: std::collections::HashSet<&str> = self
+                .installed_apps
+                .iter()
+                .map(|a| a.path.as_str())
+                .collect();
+            self.app_live_usage
+                .retain(|path, _| live_paths.contains(path.as_str()));
+            if self.app_live_usage.capacity() > self.app_live_usage.len().saturating_mul(4).max(128)
+            {
+                self.app_live_usage.shrink_to_fit();
+            }
             self.apps_loading = false;
             // On macOS, measure .app bundle sizes asynchronously. On Windows, rely on O(1) registry
             // EstimatedSize without walking C:\Program Files.
@@ -2308,6 +2361,44 @@ impl PlatformDataCache {
             }
             _ => {}
         }
+    }
+
+    /// Clears and shrinks only reloadable view caches while preserving user filters,
+    /// columns, selections, hardware info, and dismissed banners.
+    pub fn evict_reloadable_view_caches(&mut self) {
+        self.services.clear();
+        self.services.shrink_to_fit();
+        self.startup_items.clear();
+        self.startup_items.shrink_to_fit();
+        self.connections.clear();
+        self.connections.shrink_to_fit();
+        self.users.clear();
+        self.users.shrink_to_fit();
+        self.volumes.clear();
+        self.volumes.shrink_to_fit();
+        if !self.apps_loading {
+            self.installed_apps.clear();
+            self.installed_apps.shrink_to_fit();
+        }
+        if !self.drivers_loading {
+            self.drivers.clear();
+            self.drivers.shrink_to_fit();
+        }
+        self.selected_app_related.clear();
+        self.selected_app_related.shrink_to_fit();
+        if !self.wifi_scanning {
+            self.wifi_report = None;
+        }
+        if !self.lan_scanning {
+            self.lan_report = None;
+        }
+        self.health_trend_points.clear();
+        self.health_trend_points.shrink_to_fit();
+        self.health_trend_loaded_at = None;
+        self.app_live_usage.clear();
+        self.app_live_usage.shrink_to_fit();
+        self.process_sparklines.clear();
+        self.process_sparklines.shrink_to_fit();
     }
 }
 
@@ -6851,6 +6942,463 @@ impl SettingsTab {
             Self::RemoteAndUpdates => "Remote & Updates",
         }
     }
+
+    const fn icon(self) -> SettingsIcon {
+        match self {
+            Self::Appearance => SettingsIcon::Appearance,
+            Self::PopoutAndDisplay => SettingsIcon::Popout,
+            Self::AutomationAndAlerts => SettingsIcon::Automation,
+            Self::RemoteAndUpdates => SettingsIcon::Remote,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSearchEntry {
+    pub row_id: &'static str,
+    pub tab: SettingsTab,
+    pub section: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub keywords: &'static str,
+    pub icon: SettingsIcon,
+    pub expander_id: Option<&'static str>,
+}
+
+pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
+    // Appearance -> NexusGlass
+    SettingsSearchEntry {
+        row_id: "hg.backdrop",
+        tab: SettingsTab::Appearance,
+        section: "NexusGlass",
+        title: "NexusGlass Backdrop",
+        subtitle: "Translucent window glass with live edge refraction and surface tint.",
+        keywords: "nexusglass hyperglass crystal glass backdrop translucency blur",
+        icon: SettingsIcon::Sparkles,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "hg.frost",
+        tab: SettingsTab::Appearance,
+        section: "NexusGlass",
+        title: "Frost",
+        subtitle: "Blur strength of the backdrop behind the window.",
+        keywords: "frost blur sigma nexusglass hyperglass",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "hg.tint",
+        tab: SettingsTab::Appearance,
+        section: "NexusGlass",
+        title: "Tint",
+        subtitle: "Theme tint strength and dark dimming over the glass.",
+        keywords: "tint dim dark light nexusglass hyperglass",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "hg.refraction",
+        tab: SettingsTab::Appearance,
+        section: "NexusGlass",
+        title: "Edge refraction",
+        subtitle: "How strongly the curved window edges bend the backdrop.",
+        keywords: "refraction bevel rim bend nexusglass hyperglass",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "hg.saturation",
+        tab: SettingsTab::Appearance,
+        section: "NexusGlass",
+        title: "Color saturation",
+        subtitle: "Richness of colors seen through the glass.",
+        keywords: "saturation color vibrancy nexusglass hyperglass",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "hg.surface_wash",
+        tab: SettingsTab::Appearance,
+        section: "NexusGlass",
+        title: "Surface wash",
+        subtitle: "Veil opacity of Nexus panels and cards over the glass.",
+        keywords: "surface wash opacity veil panel card nexusglass hyperglass",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "hg.freeze",
+        tab: SettingsTab::Appearance,
+        section: "NexusGlass",
+        title: "Freeze glass while not in front",
+        subtitle: "Hold the last backdrop frame when the window is in the background.",
+        keywords: "freeze background focus pause nexusglass hyperglass",
+        icon: SettingsIcon::Clock,
+        expander_id: None,
+    },
+    // Appearance -> Theme & Visual Effects
+    SettingsSearchEntry {
+        row_id: "app.bloom",
+        tab: SettingsTab::Appearance,
+        section: "Theme & Visual Effects",
+        title: "Visual Bloom (VFD Phosphor & Trace Glow)",
+        subtitle: "Phosphor glow on VFD meters and trace highlights.",
+        keywords: "bloom glow phosphor vfd",
+        icon: SettingsIcon::Bloom,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "app.bloom_level",
+        tab: SettingsTab::Appearance,
+        section: "Theme & Visual Effects",
+        title: "Bloom Level",
+        subtitle: "Intensity of phosphor and trace bloom (1 to 11).",
+        keywords: "bloom level intensity",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "app.saturation",
+        tab: SettingsTab::Appearance,
+        section: "Theme & Visual Effects",
+        title: "Display Saturation",
+        subtitle: "Global color saturation multiplier across the UI.",
+        keywords: "display saturation color",
+        icon: SettingsIcon::Saturation,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "app.curves",
+        tab: SettingsTab::Appearance,
+        section: "Theme & Visual Effects",
+        title: "Smooth Graph Curves (Cubic Bezier)",
+        subtitle: "Render telemetry charts with cubic Bezier curves.",
+        keywords: "graph curves bezier smooth",
+        icon: SettingsIcon::Curve,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "app.hf_visuals",
+        tab: SettingsTab::Appearance,
+        section: "Theme & Visual Effects",
+        title: "High-Frequency Visuals (60 Hz Frame Pacing)",
+        subtitle: "Smooth 60 Hz meter ballistics and animations.",
+        keywords: "high frequency 60hz frame pacing animations",
+        icon: SettingsIcon::Speed,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "app.smooth_scroll",
+        tab: SettingsTab::Appearance,
+        section: "Theme & Visual Effects",
+        title: "Smooth 60 Hz graph scrolling",
+        subtitle: "Continuously animates time-series graphs between 1 Hz updates.",
+        keywords: "smooth scroll 60hz time series graph",
+        icon: SettingsIcon::Curve,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "app.density",
+        tab: SettingsTab::Appearance,
+        section: "Theme & Visual Effects",
+        title: "Density",
+        subtitle: "Spacing of cards, tables and page margins.",
+        keywords: "density compact comfortable spacing margin",
+        icon: SettingsIcon::Density,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "app.presets",
+        tab: SettingsTab::Appearance,
+        section: "Theme & Visual Effects",
+        title: "Curated Theme Presets",
+        subtitle: "Choose from 23 built-in Crystal-Glass and KDE theme presets.",
+        keywords: "theme presets dracula nord solarized kde crystal",
+        icon: SettingsIcon::Appearance,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "app.studio",
+        tab: SettingsTab::Appearance,
+        section: "Custom Theme Studio",
+        title: "Custom Theme Studio (HSV Wheel & JSON)",
+        subtitle: "Customize colors with the HSV wheel or import/export preset JSON.",
+        keywords: "hsv color wheel custom theme json import export",
+        icon: SettingsIcon::ThemeStudio,
+        expander_id: Some("theme_studio"),
+    },
+    // Popout & Display
+    SettingsSearchEntry {
+        row_id: "pop.display_mode",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Display & Telemetry Cadence",
+        title: "Display Mode",
+        subtitle: "Use full-color palette, monochrome, or phosphor tint.",
+        keywords: "display mode color mono tint green amber blue red purple",
+        icon: SettingsIcon::Popout,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "pop.vfd_color",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Display & Telemetry Cadence",
+        title: "VFD Color",
+        subtitle: "Set VFD instrument phosphor color.",
+        keywords: "vfd phosphor auto amber green cyan",
+        icon: SettingsIcon::Bloom,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "pop.refresh_rate",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Display & Telemetry Cadence",
+        title: "Refresh Rate",
+        subtitle: "Telemetry sampling cadence (4Hz, 2Hz, 1Hz, 0.5Hz).",
+        keywords: "refresh rate polling cadence hz interval",
+        icon: SettingsIcon::Speed,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "pop.gaming_mode",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Display & Telemetry Cadence",
+        title: "Gaming Mode",
+        subtitle: "Pause background shaders and throttle background hogs.",
+        keywords: "gaming mode throttle fps",
+        icon: SettingsIcon::Speed,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "pop.window",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Popout Mini-Monitor",
+        title: "Popout Window",
+        subtitle: "Open or close the floating .nexusskin desktop mini-monitor.",
+        keywords: "popout mini monitor floating window",
+        icon: SettingsIcon::Popout,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "pop.skin",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Popout Mini-Monitor",
+        title: "Popout Skin",
+        subtitle: "Select .nexusskin faceplate style.",
+        keywords: "popout skin console traces winamp media player",
+        icon: SettingsIcon::Appearance,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "pop.opacity",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Popout Mini-Monitor",
+        title: "Popout Opacity",
+        subtitle: "Transparency of the floating mini-monitor.",
+        keywords: "popout opacity transparency",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "pop.hover_opaque",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Popout Mini-Monitor",
+        title: "Full Opacity on Hover",
+        subtitle: "Make the floating mini-monitor fully opaque when hovered.",
+        keywords: "popout hover opacity",
+        icon: SettingsIcon::Popout,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "pop.reset_pos",
+        tab: SettingsTab::PopoutAndDisplay,
+        section: "Popout Mini-Monitor",
+        title: "Default Placement",
+        subtitle: "Move the floating mini-monitor back to its default screen position.",
+        keywords: "reset popout position placement",
+        icon: SettingsIcon::Popout,
+        expander_id: None,
+    },
+    // Automation & Alerts
+    SettingsSearchEntry {
+        row_id: "auto.quiet_hours",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Quiet Hours & Automation",
+        title: "Quiet Hours Window",
+        subtitle: "Suppress notifications during configured quiet hours.",
+        keywords: "quiet hours schedule suppress notifications",
+        icon: SettingsIcon::Clock,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.quiet_times",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Quiet Hours & Automation",
+        title: "Window (Start / End HH:MM)",
+        subtitle: "Start and end timestamps for Quiet Hours.",
+        keywords: "quiet hours start end time hh:mm",
+        icon: SettingsIcon::Clock,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.autobalance",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Quiet Hours & Automation",
+        title: "Auto-Balance High-CPU (>80% CPU to nice +10)",
+        subtitle: "Automatically renice sustained high-CPU processes.",
+        keywords: "autobalance cpu nice priority throttle",
+        icon: SettingsIcon::Automation,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.idle_throttle",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Quiet Hours & Automation",
+        title: "Throttle Idle Background (nice +19)",
+        subtitle: "Lower scheduling priority for idle background tasks.",
+        keywords: "idle throttle background nice priority",
+        icon: SettingsIcon::Automation,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.alert_cpu",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Alert Thresholds & Webhook",
+        title: "CPU Alert %",
+        subtitle: "Trigger warning alert when CPU exceeds threshold.",
+        keywords: "cpu alert threshold warning",
+        icon: SettingsIcon::Alert,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.alert_mem",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Alert Thresholds & Webhook",
+        title: "Memory Alert %",
+        subtitle: "Trigger warning alert when memory exceeds threshold.",
+        keywords: "memory ram alert threshold",
+        icon: SettingsIcon::Alert,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.alert_temp",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Alert Thresholds & Webhook",
+        title: "Thermal Alert C",
+        subtitle: "Trigger warning alert when temperature exceeds threshold.",
+        keywords: "thermal temperature celsius alert threshold",
+        icon: SettingsIcon::Alert,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.alert_disk",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Alert Thresholds & Webhook",
+        title: "Disk Alert %",
+        subtitle: "Trigger warning alert when disk usage exceeds threshold.",
+        keywords: "disk storage alert threshold",
+        icon: SettingsIcon::Alert,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.webhook",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Alert Thresholds & Webhook",
+        title: "Webhook URL",
+        subtitle: "Optional outbound webhook URL for alert delivery.",
+        keywords: "webhook url http alert notification",
+        icon: SettingsIcon::Alert,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.watchdog",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Watchdog Rules",
+        title: "Watchdog Rules",
+        subtitle: "Create persistent process patterns that adjust priority or alert.",
+        keywords: "watchdog rules process pattern cpu",
+        icon: SettingsIcon::Shield,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "auto.confirmations",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Safety & Confirmations",
+        title: "Process Action Confirmations",
+        subtitle: "Restore confirmation prompts for Quit, Force Quit, Suspend, Resume.",
+        keywords: "confirmations safety reset prompts",
+        icon: SettingsIcon::Shield,
+        expander_id: None,
+    },
+    // Remote & Updates
+    SettingsSearchEntry {
+        row_id: "rem.server",
+        tab: SettingsTab::RemoteAndUpdates,
+        section: "Companion Remote Server",
+        title: "Encrypted Telemetry Server",
+        subtitle: "Start or stop the ChaCha20-Poly1305 encrypted companion server.",
+        keywords: "remote server encrypted chacha20 telemetry",
+        icon: SettingsIcon::Remote,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "rem.cgnat",
+        tab: SettingsTab::RemoteAndUpdates,
+        section: "Companion Remote Server",
+        title: "Allow Tailscale / CGNAT peers (100.64.0.0/10)",
+        subtitle: "Permit companion connections from Tailscale CGNAT addresses.",
+        keywords: "tailscale cgnat peers remote",
+        icon: SettingsIcon::Remote,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "rem.bonjour",
+        tab: SettingsTab::RemoteAndUpdates,
+        section: "Companion Remote Server",
+        title: "Advertise via Bonjour (dns-sd -R)",
+        subtitle: "Broadcast companion server availability on local network.",
+        keywords: "bonjour mdns dns-sd advertise",
+        icon: SettingsIcon::Remote,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "rem.updates",
+        tab: SettingsTab::RemoteAndUpdates,
+        section: "Updates",
+        title: "Updates",
+        subtitle: "Manage automatic release checks and manually check for updates.",
+        keywords: "updates release check version download",
+        icon: SettingsIcon::Update,
+        expander_id: None,
+    },
+];
+
+pub fn search_settings_entries(query: &str) -> Vec<&'static SettingsSearchEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    SETTINGS_SEARCH_CATALOG
+        .iter()
+        .filter(|entry| {
+            let title = entry.title.to_ascii_lowercase();
+            let sub = entry.subtitle.to_ascii_lowercase();
+            let kw = entry.keywords.to_ascii_lowercase();
+            let sec = entry.section.to_ascii_lowercase();
+            let tab = entry.tab.label().to_ascii_lowercase();
+            tokens.iter().all(|tok| {
+                title.contains(tok)
+                    || sub.contains(tok)
+                    || kw.contains(tok)
+                    || sec.contains(tok)
+                    || tab.contains(tok)
+            })
+        })
+        .collect()
 }
 
 /// Centers a single readable column up to `max_width` inside the available width.
@@ -7057,6 +7605,127 @@ pub fn draw_colors_themes_button(
     changed
 }
 
+fn draw_settings_search_input(ui: &mut egui::Ui, query: &mut String, width: f32) {
+    ui.horizontal(|ui| {
+        ui.set_max_width(width);
+        let edit_w = if query.is_empty() {
+            width
+        } else {
+            (width - 26.0).max(80.0)
+        };
+        ui.add(
+            egui::TextEdit::singleline(query)
+                .desired_width(edit_w)
+                .hint_text("Search settings..."),
+        );
+        if !query.is_empty()
+            && ui
+                .add_sized(Vec2::new(22.0, 22.0), egui::Button::new("×"))
+                .on_hover_text("Clear search")
+                .clicked()
+        {
+            query.clear();
+        }
+    });
+}
+
+fn draw_settings_nav_row(
+    ui: &mut egui::Ui,
+    tab: SettingsTab,
+    selected: bool,
+    is_strip: bool,
+    is_glass: bool,
+    accent: Color32,
+) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, NAV_ROW_H), egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let dark = ui.visuals().dark_mode;
+        let fill = if selected {
+            if is_glass {
+                if dark {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+                }
+            } else if dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+            } else {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+            }
+        } else if resp.hovered() {
+            if dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+            } else {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 10)
+            }
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            let stroke = if selected && is_glass {
+                Stroke::new(
+                    1.0,
+                    if dark {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 56)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 180)
+                    },
+                )
+            } else {
+                Stroke::NONE
+            };
+            painter.rect(
+                rect,
+                CornerRadius::same(7),
+                fill,
+                stroke,
+                StrokeKind::Inside,
+            );
+        }
+        if selected {
+            let bar = Rect::from_min_size(
+                Pos2::new(rect.left() + 3.0, rect.center().y - 9.0),
+                Vec2::new(3.0, 18.0),
+            );
+            painter.rect_filled(bar, CornerRadius::same(2), accent);
+        }
+
+        let fg = if selected {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        let icon_center = if is_strip {
+            rect.center()
+        } else {
+            Pos2::new(rect.left() + 20.0, rect.center().y)
+        };
+        let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(16.0));
+        draw_settings_icon(painter, icon_rect, tab.icon(), if selected { accent } else { fg });
+
+        if !is_strip {
+            let text_pos = Pos2::new(rect.left() + 36.0, rect.center().y);
+            painter.text(
+                text_pos,
+                egui::Align2::LEFT_CENTER,
+                tab.label(),
+                FontId::proportional(TEXT_BODY),
+                fg,
+            );
+        }
+    }
+    if is_strip {
+        resp.on_hover_text(tab.label())
+    } else {
+        resp
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_settings_view(
     ui: &mut egui::Ui,
@@ -7085,163 +7754,672 @@ pub fn draw_settings_view(
     updates: &mut dyn FnMut(&mut egui::Ui),
 ) -> bool {
     let mut dirty = false;
+    let is_glass = theme.use_crystal_glass_backdrop;
+    let ctx = ui.ctx().clone();
 
-    centered_settings_column(ui, 640.0, |ui| {
-        hig_view_header(
-            ui,
-            "Settings",
-            "Customize appearance, popout display, automation rules, alerts, and remote updates.",
-            accent,
-        );
-        egui::Frame::new()
-            .fill(ui.visuals().faint_bg_color)
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(3))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    for tab in SettingsTab::ALL {
-                        if ui
-                            .selectable_label(*active_tab == tab, tab.label())
-                            .clicked()
-                        {
-                            *active_tab = tab;
-                        }
-                    }
-                });
-            });
-        ui.add_space(SPACE_SM);
-    });
+    let search_id = egui::Id::unique("nexus_settings_search_query");
+    let studio_open_id = egui::Id::unique("nexus_settings_studio_open");
+    let mut search_query = ctx.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+    let mut studio_open = ctx.data_mut(|d| d.get_temp::<bool>(studio_open_id).unwrap_or(false));
 
-    egui::ScrollArea::vertical()
-        .id_salt("settings_view_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            centered_settings_column(ui, 640.0, |ui| match *active_tab {
-                SettingsTab::Appearance => {
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let lum = theme.luminance_analyzer.current_luminance;
-                        let floor = theme.luminance_analyzer.current_opacity_floor;
-                        hig_card_header(
-                            ui,
-                            &format!(
-                                "Theme & Visual Effects ({} Presets)",
-                                CrystalGlassPreset::ALL.len()
-                            ),
-                            &format!(
-                                "Wallpaper luminance {:.3} · Adaptive glass floor {:.2}",
-                                lum, floor
-                            ),
+    let avail_w = ui.available_width();
+    let is_strip = nav_is_strip(avail_w);
+    let rail_w = if is_strip { NAV_STRIP_W } else { NAV_RAIL_W };
+    let avail_h = ui.available_height().max(320.0);
+
+    ui.horizontal_top(|ui| {
+        // Left Navigation Rail (224 px wide, collapsing to 58 px icon strip below 680 px)
+        ui.allocate_ui_with_layout(
+            Vec2::new(rail_w, avail_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_width(rail_w);
+                ui.set_max_width(rail_w);
+                if !is_strip {
+                    ui.label(
+                        RichText::new("Settings")
+                            .font(FontId::proportional(TEXT_TITLE))
+                            .strong()
+                            .color(ui.visuals().strong_text_color()),
+                    );
+                    ui.add_space(SPACE_SM);
+                    draw_settings_search_input(ui, &mut search_query, rail_w - 4.0);
+                    ui.add_space(SPACE_SM);
+                } else {
+                    let (ic_rect, ic_resp) =
+                        ui.allocate_exact_size(Vec2::new(rail_w, 32.0), Sense::hover());
+                    if ui.is_rect_visible(ic_rect) {
+                        draw_settings_icon(
+                            ui.painter(),
+                            Rect::from_center_size(ic_rect.center(), Vec2::splat(16.0)),
+                            SettingsIcon::Appearance,
                             accent,
                         );
-                        settings_row(ui, "Crystal-Glass Backdrop", |ui| {
-                            if ui
-                                .checkbox(&mut theme.use_crystal_glass_backdrop, "")
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Visual Bloom (VFD Phosphor & Trace Glow)", |ui| {
-                            if ui.checkbox(&mut theme.visual_bloom, "").changed() {
-                                dirty = true;
-                            }
-                        });
-                        if theme.visual_bloom {
-                            settings_row(ui, "Bloom Level", |ui| {
-                                if ui
-                                    .add(egui::Slider::new(&mut theme.visual_bloom_level, 1..=11))
-                                    .changed()
-                                {
-                                    dirty = true;
-                                }
-                            });
-                        }
-                        settings_row(ui, "Display Saturation", |ui| {
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut theme.display_saturation, 0.0..=1.5)
-                                        .fixed_decimals(2),
-                                )
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Smooth Graph Curves (Cubic Bezier)", |ui| {
-                            if ui.checkbox(&mut theme.smooth_graph_curves, "").changed() {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "High-Frequency Visuals (60 Hz Frame Pacing)", |ui| {
-                            if ui.checkbox(&mut theme.high_frequency_visuals, "").changed() {
-                                dirty = true;
-                            }
-                        });
-                        settings_row_with_subtitle(
-                            ui,
-                            "Smooth 60 Hz graph scrolling",
-                            "Continuously animates time-series graphs between 1 Hz updates (off by default to save CPU).",
-                            |ui| {
-                                if ui.checkbox(&mut theme.smooth_graph_scrolling, "").changed() {
-                                    dirty = true;
-                                }
-                            },
-                        );
-                        settings_row(ui, "Density", |ui| {
-                            for d in crate::theme::Density::ALL {
-                                if ui
-                                    .selectable_label(theme.density == d, d.label())
-                                    .on_hover_text(
-                                        "Spacing of cards, tables and page margins. Text sizes do not change.",
-                                    )
-                                    .clicked()
-                                    && theme.density != d
-                                {
-                                    theme.density = d;
-                                    dirty = true;
-                                }
-                            }
-                        });
-                        ui.add_space(SPACE_XS);
-                        ui.separator();
-                        ui.add_space(SPACE_XS);
-                        ui.label(RichText::new("Curated Theme Presets").strong());
-                        if draw_curated_theme_presets_list(
-                            ui,
-                            "presets_list",
-                            185.0,
-                            theme,
-                            color_wheel,
-                        ) {
-                            dirty = true;
-                        }
-                    });
+                    }
+                    let _ = ic_resp.on_hover_text("Settings");
+                    ui.add_space(SPACE_XS);
+                }
 
+                for tab in SettingsTab::ALL {
+                    let selected = search_query.trim().is_empty() && *active_tab == tab;
+                    if draw_settings_nav_row(ui, tab, selected, is_strip, is_glass, accent)
+                        .clicked()
+                    {
+                        *active_tab = tab;
+                        search_query.clear();
+                    }
+                    ui.add_space(2.0);
+                }
+            },
+        );
+
+        // 1 px vertical hairline divider between rail and content column
+        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, avail_h), Sense::hover());
+        if ui.is_rect_visible(sep_rect) {
+            let col = hairline_color(ui);
+            ui.painter()
+                .line_segment([sep_rect.center_top(), sep_rect.center_bottom()], Stroke::new(1.0, col));
+        }
+        ui.add_space(SPACE_MD);
+
+        // Right Content Column (max_w = 880 px, scrollable)
+        let content_avail = ui.available_width().max(260.0);
+        let col_w = content_avail.min(CONTENT_MAX_W);
+        ui.allocate_ui_with_layout(
+            Vec2::new(content_avail, avail_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                if is_strip {
+                    ui.set_max_width(col_w);
+                    draw_settings_search_input(ui, &mut search_query, col_w.min(360.0));
                     ui.add_space(SPACE_SM);
+                }
 
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        egui::CollapsingHeader::new("Custom Theme Studio (HSV Wheel & JSON)")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                if draw_hsv_color_wheel(
-                                    ui,
-                                    theme,
-                                    color_wheel,
-                                    saved_custom_presets,
-                                    preset_json_buf,
-                                    status_out,
-                                    accent,
-                                ) {
-                                    dirty = true;
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_view_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(col_w);
+                        ui.set_max_width(col_w);
+
+                        let trimmed = search_query.trim();
+                        if !trimmed.is_empty() {
+                            let matches = search_settings_entries(trimmed);
+                            ui.label(
+                                RichText::new(format!("Search results for \"{trimmed}\""))
+                                    .font(FontId::proportional(TEXT_SECTION))
+                                    .strong()
+                                    .color(ui.visuals().strong_text_color()),
+                            );
+                            ui.add_space(SPACE_SM);
+
+                            if matches.is_empty() {
+                                settings_group_card(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("No matching settings found.")
+                                            .font(FontId::proportional(TEXT_BODY))
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                });
+                            } else {
+                                for tab in SettingsTab::ALL {
+                                    let group: Vec<&SettingsSearchEntry> = matches
+                                        .iter()
+                                        .copied()
+                                        .filter(|e| e.tab == tab)
+                                        .collect();
+                                    if group.is_empty() {
+                                        continue;
+                                    }
+                                    settings_group_card(ui, |ui| {
+                                        settings_group_header(
+                                            ui,
+                                            tab.icon(),
+                                            tab.label(),
+                                            &format!("{} matching setting(s)", group.len()),
+                                            accent,
+                                            |_| {},
+                                        );
+                                        for (idx, entry) in group.iter().enumerate() {
+                                            if idx > 0 {
+                                                draw_hairline(ui);
+                                            }
+                                            let row_resp = ui
+                                                .horizontal(|ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    ui.set_min_height(48.0);
+                                                    let (ic_r, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(18.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    if ui.is_rect_visible(ic_r) {
+                                                        draw_settings_icon(
+                                                            ui.painter(),
+                                                            ic_r,
+                                                            entry.icon,
+                                                            accent,
+                                                        );
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    let max_text_w =
+                                                        (ui.available_width() - 72.0).max(120.0);
+                                                    ui.vertical(|ui| {
+                                                        ui.set_max_width(max_text_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(entry.title)
+                                                                    .font(FontId::proportional(
+                                                                        TEXT_BODY,
+                                                                    ))
+                                                                    .strong(),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{} · {}",
+                                                                    entry.section, entry.subtitle
+                                                                ))
+                                                                .font(FontId::proportional(
+                                                                    TEXT_CAPTION,
+                                                                ))
+                                                                .color(
+                                                                    ui.visuals().weak_text_color(),
+                                                                ),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    });
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.label(
+                                                                RichText::new("Open →")
+                                                                    .font(FontId::proportional(
+                                                                        TEXT_CAPTION,
+                                                                    ))
+                                                                    .color(accent),
+                                                            );
+                                                        },
+                                                    );
+                                                })
+                                                .response
+                                                .interact(Sense::click());
+                                            if row_resp.hovered() {
+                                                ui.ctx()
+                                                    .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            if row_resp.clicked() {
+                                                *active_tab = entry.tab;
+                                                if entry.expander_id == Some("theme_studio") {
+                                                    studio_open = true;
+                                                }
+                                                set_row_highlight(&ctx, entry.row_id);
+                                                search_query.clear();
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(SPACE_SM);
                                 }
-                                ui.add_space(6.0);
-                                egui::CollapsingHeader::new("Advanced JSON Import / Export")
-                                    .default_open(false)
-                                    .show(ui, |ui| {
+                            }
+                            return;
+                        }
+
+                        match *active_tab {
+                            SettingsTab::Appearance => {
+                                // Dedicated NexusGlass card at the top of Appearance
+                                settings_group_card(ui, |ui| {
+                                    settings_group_header(
+                                        ui,
+                                        SettingsIcon::Sparkles,
+                                        "NexusGlass",
+                                        "Live optical window backdrop. Changes apply immediately.",
+                                        accent,
+                                        |ui| {
+                                            if ui.button("Reset to defaults").clicked() {
+                                                theme.reset_nexusglass();
+                                                dirty = true;
+                                            }
+                                            ui.add_space(SPACE_XS);
+                                            let badge_col = if theme.use_crystal_glass_backdrop {
+                                                hig_blue(ui)
+                                            } else {
+                                                hig_gray(ui)
+                                            };
+                                            hig_status_pill(
+                                                ui,
+                                                theme.glass_backend.label(),
+                                                badge_col,
+                                            );
+                                        },
+                                    );
+
+                                    let (hl, scr) = consume_row_highlight(&ctx, "hg.backdrop");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Sparkles),
+                                        "NexusGlass Backdrop",
+                                        Some("Translucent window glass with live edge refraction and surface tint."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut theme.use_crystal_glass_backdrop,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+
+                                    ui.add_enabled_ui(theme.use_crystal_glass_backdrop, |ui| {
+                                        draw_hairline(ui);
+                                        let (hl, scr) = consume_row_highlight(&ctx, "hg.frost");
+                                        settings_item_row(
+                                            ui,
+                                            Some(SettingsIcon::Sliders),
+                                            "Frost",
+                                            Some("How much the backdrop behind the window blurs."),
+                                            hl,
+                                            scr,
+                                            accent,
+                                            |ui| {
+                                                if liquid_slider(
+                                                    ui,
+                                                    &mut theme.nexusglass_frost,
+                                                    0..=100,
+                                                    "",
+                                                    is_glass,
+                                                )
+                                                .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            },
+                                        );
+
+                                        draw_hairline(ui);
+                                        let (hl, scr) = consume_row_highlight(&ctx, "hg.tint");
+                                        settings_item_row(
+                                            ui,
+                                            Some(SettingsIcon::Sliders),
+                                            "Tint",
+                                            Some("Theme tint strength and dark dimming over the glass."),
+                                            hl,
+                                            scr,
+                                            accent,
+                                            |ui| {
+                                                if liquid_slider(
+                                                    ui,
+                                                    &mut theme.nexusglass_tint,
+                                                    0..=100,
+                                                    "",
+                                                    is_glass,
+                                                )
+                                                .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            },
+                                        );
+
+                                        draw_hairline(ui);
+                                        let (hl, scr) =
+                                            consume_row_highlight(&ctx, "hg.refraction");
+                                        settings_item_row(
+                                            ui,
+                                            Some(SettingsIcon::Sliders),
+                                            "Edge refraction",
+                                            Some("How strongly the curved window edges bend the backdrop."),
+                                            hl,
+                                            scr,
+                                            accent,
+                                            |ui| {
+                                                if liquid_slider(
+                                                    ui,
+                                                    &mut theme.nexusglass_refraction,
+                                                    0..=100,
+                                                    "",
+                                                    is_glass,
+                                                )
+                                                .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            },
+                                        );
+
+                                        draw_hairline(ui);
+                                        let (hl, scr) =
+                                            consume_row_highlight(&ctx, "hg.saturation");
+                                        settings_item_row(
+                                            ui,
+                                            Some(SettingsIcon::Saturation),
+                                            "Color saturation",
+                                            Some("Richness of colors seen through the glass."),
+                                            hl,
+                                            scr,
+                                            accent,
+                                            |ui| {
+                                                if liquid_slider(
+                                                    ui,
+                                                    &mut theme.nexusglass_saturation,
+                                                    0..=100,
+                                                    "",
+                                                    is_glass,
+                                                )
+                                                .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            },
+                                        );
+
+                                        draw_hairline(ui);
+                                        let (hl, scr) =
+                                            consume_row_highlight(&ctx, "hg.surface_wash");
+                                        settings_item_row(
+                                            ui,
+                                            Some(SettingsIcon::Sliders),
+                                            "Surface wash",
+                                            Some("Veil opacity of Nexus panels and cards over the glass."),
+                                            hl,
+                                            scr,
+                                            accent,
+                                            |ui| {
+                                                if liquid_slider(
+                                                    ui,
+                                                    &mut theme.nexusglass_surface_wash,
+                                                    0..=100,
+                                                    "",
+                                                    is_glass,
+                                                )
+                                                .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            },
+                                        );
+
+                                        draw_hairline(ui);
+                                        let (hl, scr) = consume_row_highlight(&ctx, "hg.freeze");
+                                        settings_item_row(
+                                            ui,
+                                            Some(SettingsIcon::Clock),
+                                            "Freeze glass while not in front",
+                                            Some("Hold the last backdrop frame when the window is in the background."),
+                                            hl,
+                                            scr,
+                                            accent,
+                                            |ui| {
+                                                if liquid_toggle(
+                                                    ui,
+                                                    &mut theme.nexusglass_freeze_behind,
+                                                    is_glass,
+                                                )
+                                                .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+
+                                ui.add_space(SPACE_SM);
+
+                                // Theme & Visual Effects card
+                                settings_group_card(ui, |ui| {
+                                    let lum = theme.luminance_analyzer.current_luminance;
+                                    let floor = theme.luminance_analyzer.current_opacity_floor;
+                                    settings_group_header(
+                                        ui,
+                                        SettingsIcon::Appearance,
+                                        &format!(
+                                            "Theme & Visual Effects ({} Presets)",
+                                            CrystalGlassPreset::ALL.len()
+                                        ),
+                                        &format!(
+                                            "Wallpaper luminance {:.3} · Adaptive glass floor {:.2}",
+                                            lum, floor
+                                        ),
+                                        accent,
+                                        |_| {},
+                                    );
+
+                                    let (hl, scr) = consume_row_highlight(&ctx, "app.bloom");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Bloom),
+                                        "Visual Bloom (VFD Phosphor & Trace Glow)",
+                                        Some("Phosphor glow on VFD meters and trace highlights."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(ui, &mut theme.visual_bloom, is_glass)
+                                                .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+
+                                    if theme.visual_bloom {
+                                        draw_hairline(ui);
+                                        let (hl, scr) =
+                                            consume_row_highlight(&ctx, "app.bloom_level");
+                                        settings_item_row(
+                                            ui,
+                                            Some(SettingsIcon::Sliders),
+                                            "Bloom Level",
+                                            Some("Intensity of phosphor and trace bloom (1 to 11)."),
+                                            hl,
+                                            scr,
+                                            accent,
+                                            |ui| {
+                                                if liquid_slider(
+                                                    ui,
+                                                    &mut theme.visual_bloom_level,
+                                                    1..=11,
+                                                    "",
+                                                    is_glass,
+                                                )
+                                                .changed()
+                                                {
+                                                    dirty = true;
+                                                }
+                                            },
+                                        );
+                                    }
+
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "app.saturation");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Saturation),
+                                        "Display Saturation",
+                                        Some("Global color saturation multiplier across the interface."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_slider(
+                                                ui,
+                                                &mut theme.display_saturation,
+                                                0.0..=1.5,
+                                                "",
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "app.curves");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Curve),
+                                        "Smooth Graph Curves (Cubic Bezier)",
+                                        Some("Render telemetry charts with cubic Bezier curves."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut theme.smooth_graph_curves,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "app.hf_visuals");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Speed),
+                                        "High-Frequency Visuals (60 Hz Frame Pacing)",
+                                        Some("Smooth 60 Hz meter ballistics and animations."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut theme.high_frequency_visuals,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+
+                                    draw_hairline(ui);
+                                    let (hl, scr) =
+                                        consume_row_highlight(&ctx, "app.smooth_scroll");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Curve),
+                                        "Smooth 60 Hz graph scrolling",
+                                        Some("Continuously animates time-series graphs between 1 Hz updates (off by default to save CPU)."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut theme.smooth_graph_scrolling,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "app.density");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Density),
+                                        "Density",
+                                        Some("Spacing of cards, tables and page margins. Text sizes do not change."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            for d in crate::theme::Density::ALL {
+                                                if ui
+                                                    .selectable_label(theme.density == d, d.label())
+                                                    .clicked()
+                                                    && theme.density != d
+                                                {
+                                                    theme.density = d;
+                                                    dirty = true;
+                                                }
+                                            }
+                                        },
+                                    );
+
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "app.presets");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Appearance),
+                                        "Curated Theme Presets",
+                                        Some("Select a built-in Crystal-Glass or KDE scheme."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |_| {},
+                                    );
+                                    if draw_curated_theme_presets_list(
+                                        ui,
+                                        "presets_list",
+                                        185.0,
+                                        theme,
+                                        color_wheel,
+                                    ) {
+                                        dirty = true;
+                                    }
+                                });
+
+                                ui.add_space(SPACE_SM);
+
+                                // Collapsible Expander Card: Custom Theme Studio (HSV Wheel & JSON)
+                                let (hl, scr) = consume_row_highlight(&ctx, "app.studio");
+                                if hl > 0.0 {
+                                    studio_open = true;
+                                }
+                                if scr {
+                                    ui.scroll_to_cursor(Some(egui::Align::Center));
+                                }
+                                settings_expander_card(
+                                    ui,
+                                    SettingsIcon::ThemeStudio,
+                                    "Custom Theme Studio (HSV Wheel & JSON)",
+                                    "Fine-tune accent and surface hues or import/export preset JSON.",
+                                    &mut studio_open,
+                                    accent,
+                                    |ui| {
+                                        if draw_hsv_color_wheel(
+                                            ui,
+                                            theme,
+                                            color_wheel,
+                                            saved_custom_presets,
+                                            preset_json_buf,
+                                            status_out,
+                                            accent,
+                                        ) {
+                                            dirty = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        draw_hairline(ui);
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Advanced JSON Import / Export")
+                                                .font(FontId::proportional(TEXT_BODY))
+                                                .strong(),
+                                        );
+                                        ui.add_space(SPACE_XS);
                                         ui.horizontal(|ui| {
                                             if ui.button("Export Preset JSON").clicked()
                                                 && let Ok(j) = theme.export_active_preset_json()
@@ -7270,306 +8448,516 @@ pub fn draw_settings_view(
                                                 }
                                             }
                                         });
+                                        ui.add_space(SPACE_XS);
                                         ui.add(
                                             egui::TextEdit::multiline(preset_json_buf)
                                                 .desired_rows(4)
                                                 .desired_width(f32::INFINITY),
                                         );
-                                    });
-                            });
-                    });
-                }
-                SettingsTab::PopoutAndDisplay => {
-                    popout_display(ui, theme);
-                }
-                SettingsTab::AutomationAndAlerts => {
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Quiet Hours & Background Automation",
-                            "Control automatic background throttling and notification suppression windows.",
-                            accent,
-                        );
-                        settings_row(ui, "Quiet Hours Window", |ui| {
-                            if quiet_hours.is_active() {
-                                hig_status_pill(ui, "Quiet Active", hig_blue(ui));
-                            } else {
-                                hig_status_pill(ui, "Inactive", hig_gray(ui));
-                            }
-                            if ui.checkbox(&mut quiet_hours.enabled, "").changed() {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Window (Start / End HH:MM)", |ui| {
-                            let mut s = quiet_hours.start_hhmm.to_string();
-                            if ui
-                                .add(egui::TextEdit::singleline(&mut s).desired_width(58.0))
-                                .changed()
-                            {
-                                quiet_hours.start_hhmm = CompactString::from(s);
-                                dirty = true;
-                            }
-                            ui.label("to");
-                            let mut e = quiet_hours.end_hhmm.to_string();
-                            if ui
-                                .add(egui::TextEdit::singleline(&mut e).desired_width(58.0))
-                                .changed()
-                            {
-                                quiet_hours.end_hhmm = CompactString::from(e);
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Auto-Balance High-CPU (>80% CPU to nice +10)", |ui| {
-                            if ui.checkbox(&mut autobalance.enabled, "").changed() {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Throttle Idle Background (nice +19)", |ui| {
-                            if ui.checkbox(&mut idle_throttle.enabled, "").changed() {
-                                dirty = true;
-                            }
-                        });
-                    });
-
-                    ui.add_space(SPACE_SM);
-
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Alert Thresholds & Webhook",
-                            "Configure resource warning thresholds and optional outbound alert delivery.",
-                            accent,
-                        );
-                        settings_row(ui, "CPU Alert %", |ui| {
-                            if ui
-                                .add(egui::Slider::new(alerts_cpu_thresh, 20.0..=100.0))
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Memory Alert %", |ui| {
-                            if ui
-                                .add(egui::Slider::new(alerts_mem_thresh, 20.0..=100.0))
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Thermal Alert C", |ui| {
-                            if ui
-                                .add(egui::Slider::new(alerts_temp_thresh, 40.0..=115.0))
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Disk Alert %", |ui| {
-                            if ui
-                                .add(egui::Slider::new(alerts_disk_thresh, 50.0..=99.0))
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                        });
-                        settings_row(ui, "Webhook URL", |ui| {
-                            let w = (ui.available_width() * 0.45).clamp(180.0, 280.0);
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(alerts_webhook_buf)
-                                        .desired_width(w)
-                                        .hint_text("https://hooks.example.com/nexus"),
-                                )
-                                .changed()
-                            {
-                                dirty = true;
-                            }
-                        });
-                        ui.add_space(SPACE_XS);
-                        ui.separator();
-                        ui.add_space(SPACE_XS);
-                        ui.horizontal_wrapped(|ui| {
-                            hig_status_pill(
-                                ui,
-                                &format!("Recent Alerts: {}", runtime_state.recent_alerts.len()),
-                                if runtime_state.recent_alerts.is_empty() {
-                                    hig_green(ui)
-                                } else {
-                                    hig_amber(ui)
-                                },
-                            );
-                            hig_status_pill(
-                                ui,
-                                &format!(
-                                    "Active Rules: {}",
-                                    runtime_state.active_rule_triggers.len()
-                                ),
-                                hig_blue(ui),
-                            );
-                            hig_status_pill(
-                                ui,
-                                &format!(
-                                    "Stored History Rows: {}",
-                                    runtime_state.storage_rows_written
-                                ),
-                                hig_gray(ui),
-                            );
-                        });
-                        if runtime_state.recent_alerts.is_empty() {
-                            ui.add_space(SPACE_XS);
-                            ui.label(
-                                RichText::new("No recent threshold alerts recorded.")
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        } else {
-                            ui.add_space(SPACE_XS);
-                            for al in runtime_state.recent_alerts.iter().rev().take(4) {
-                                ui.label(format!(
-                                    "• {}: {:.1} >= {:.1}{}",
-                                    al.metric_name,
-                                    al.measured_value,
-                                    al.threshold,
-                                    if al.suppressed_by_quiet_hours {
-                                        " (suppressed by Quiet Hours)"
-                                    } else {
-                                        ""
-                                    }
-                                ));
-                            }
-                        }
-                    });
-
-                    ui.add_space(SPACE_SM);
-                    automation_extra(ui);
-                }
-                SettingsTab::RemoteAndUpdates => {
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        let (srv_lbl, srv_col) = if remote_server.is_some() {
-                            ("Active", hig_green(ui))
-                        } else {
-                            ("Stopped", hig_gray(ui))
-                        };
-                        hig_card_header_with_pill(
-                            ui,
-                            "Companion Remote Server",
-                            &format!(
-                                "Bonjour ({BONJOUR_SERVICE_TYPE}, Port {DEFAULT_REMOTE_PORT}) · ChaCha20-Poly1305 encrypted telemetry"
-                            ),
-                            srv_lbl,
-                            srv_col,
-                        );
-                        settings_row(ui, "Encrypted Telemetry Server", |ui| {
-                            if remote_server.is_none() {
-                                if ui.button("Start Remote Server").clicked() {
-                                    match RemoteServerHandle::start(
-                                        tokio_handle,
-                                        RemoteServerConfig {
-                                            port: DEFAULT_REMOTE_PORT,
-                                            allow_cgnat: *remote_allow_cgnat,
-                                            advertise_bonjour: *remote_advertise_bonjour,
-                                        },
-                                    ) {
-                                        Ok(handle) => {
-                                            *remote_server = Some(handle);
-                                            *status_out =
-                                                "Companion remote server started.".to_string();
-                                        }
-                                        Err(err) => {
-                                            *status_out =
-                                                format!("Remote server start failed: {err}");
-                                        }
-                                    }
-                                }
-                            } else if ui.button("Stop Remote Server").clicked() {
-                                if let Some(mut srv) = remote_server.take() {
-                                    srv.stop();
-                                }
-                                *status_out = "Companion remote server stopped.".to_string();
-                            }
-                        });
-                        settings_row(ui, "Allow Tailscale / CGNAT peers (100.64.0.0/10)", |ui| {
-                            if ui.checkbox(remote_allow_cgnat, "").changed()
-                                && let Some(srv) = remote_server
-                                && let Ok(mut st) = srv.status.lock()
-                            {
-                                st.allow_cgnat = *remote_allow_cgnat;
-                            }
-                        });
-                        settings_row(ui, "Advertise via Bonjour (dns-sd -R)", |ui| {
-                            if ui.checkbox(remote_advertise_bonjour, "").changed()
-                                && let Some(srv) = remote_server
-                            {
-                                match srv.set_bonjour_advertising(*remote_advertise_bonjour) {
-                                    Ok(active) => {
-                                        *status_out = if active {
-                                            "Bonjour dns-sd advertising started.".to_string()
-                                        } else {
-                                            "Bonjour dns-sd advertising stopped.".to_string()
-                                        };
-                                    }
-                                    Err(err) => {
-                                        *status_out = format!("Bonjour toggle failed: {err}");
-                                    }
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                        if let Some(srv) = remote_server
-                            && let Ok(st) = srv.status.lock()
-                        {
-                            ui.label(format!(
-                                "Status: {} · Pairing Code: {} · Last SAS: {}",
-                                st.status_message,
-                                st.pairing_code,
-                                st.last_sas_code.as_deref().unwrap_or("None")
-                            ));
-                            if st.connected_peers.is_empty() {
-                                ui.label(
-                                    RichText::new("Connected Peers: None")
-                                        .color(ui.visuals().weak_text_color()),
+                                    },
                                 );
-                            } else {
-                                for peer in &st.connected_peers {
-                                    ui.label(format!(
-                                        "• {} ({}) @ {} [SAS {}]",
-                                        peer.device_name,
-                                        peer.device_id,
-                                        peer.peer_addr,
-                                        peer.sas_code
-                                    ));
-                                }
                             }
-                        } else {
-                            ui.label(
-                                RichText::new(
-                                    "Server stopped. Private RFC1918/link-local policy active with ChaCha20-Poly1305 sealed frames.",
-                                )
-                                .font(FontId::proportional(11.5))
-                                .color(ui.visuals().weak_text_color()),
-                            );
+                            SettingsTab::PopoutAndDisplay => {
+                                popout_display(ui, theme);
+                            }
+                            SettingsTab::AutomationAndAlerts => {
+                                settings_group_card(ui, |ui| {
+                                    settings_group_header(
+                                        ui,
+                                        SettingsIcon::Clock,
+                                        "Quiet Hours & Background Automation",
+                                        "Control automatic background throttling and notification suppression windows.",
+                                        accent,
+                                        |ui| {
+                                            if quiet_hours.is_active() {
+                                                hig_status_pill(ui, "Quiet Active", hig_blue(ui));
+                                            } else {
+                                                hig_status_pill(ui, "Inactive", hig_gray(ui));
+                                            }
+                                        },
+                                    );
+                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.quiet_hours");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Clock),
+                                        "Quiet Hours Window",
+                                        Some("Suppress non-critical alerts during configured hours."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut quiet_hours.enabled,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.quiet_times");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Clock),
+                                        "Window (Start / End HH:MM)",
+                                        Some("24-hour local time window for Quiet Hours."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            let mut s = quiet_hours.start_hhmm.to_string();
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut s)
+                                                        .desired_width(58.0),
+                                                )
+                                                .changed()
+                                            {
+                                                quiet_hours.start_hhmm = CompactString::from(s);
+                                                dirty = true;
+                                            }
+                                            ui.label("to");
+                                            let mut e = quiet_hours.end_hhmm.to_string();
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut e)
+                                                        .desired_width(58.0),
+                                                )
+                                                .changed()
+                                            {
+                                                quiet_hours.end_hhmm = CompactString::from(e);
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.autobalance");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Automation),
+                                        "Auto-Balance High-CPU (>80% CPU to nice +10)",
+                                        Some("Automatically lower priority of sustained high-CPU processes."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut autobalance.enabled,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) =
+                                        consume_row_highlight(&ctx, "auto.idle_throttle");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Automation),
+                                        "Throttle Idle Background (nice +19)",
+                                        Some("Lower scheduling priority for idle background tasks."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut idle_throttle.enabled,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(SPACE_SM);
+
+                                settings_group_card(ui, |ui| {
+                                    settings_group_header(
+                                        ui,
+                                        SettingsIcon::Alert,
+                                        "Alert Thresholds & Webhook",
+                                        "Configure resource warning thresholds and optional outbound alert delivery.",
+                                        accent,
+                                        |_| {},
+                                    );
+                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.alert_cpu");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Alert),
+                                        "CPU Alert %",
+                                        Some("Trigger alert when system CPU exceeds threshold."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_slider(
+                                                ui,
+                                                alerts_cpu_thresh,
+                                                20.0..=100.0,
+                                                "%",
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.alert_mem");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Alert),
+                                        "Memory Alert %",
+                                        Some("Trigger alert when physical memory exceeds threshold."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_slider(
+                                                ui,
+                                                alerts_mem_thresh,
+                                                20.0..=100.0,
+                                                "%",
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.alert_temp");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Alert),
+                                        "Thermal Alert C",
+                                        Some("Trigger alert when sensor temperature exceeds threshold."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_slider(
+                                                ui,
+                                                alerts_temp_thresh,
+                                                40.0..=115.0,
+                                                "°C",
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.alert_disk");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Alert),
+                                        "Disk Alert %",
+                                        Some("Trigger alert when disk usage exceeds threshold."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_slider(
+                                                ui,
+                                                alerts_disk_thresh,
+                                                50.0..=99.0,
+                                                "%",
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.webhook");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Remote),
+                                        "Webhook URL",
+                                        Some("Optional HTTP endpoint for alert delivery."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            let w = (ui.available_width() - 8.0).clamp(120.0, 260.0);
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(alerts_webhook_buf)
+                                                        .desired_width(w)
+                                                        .hint_text("https://hooks.example.com/nexus"),
+                                                )
+                                                .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    ui.add_space(SPACE_XS);
+                                    draw_hairline(ui);
+                                    ui.add_space(SPACE_XS);
+                                    ui.horizontal_wrapped(|ui| {
+                                        hig_status_pill(
+                                            ui,
+                                            &format!(
+                                                "Recent Alerts: {}",
+                                                runtime_state.recent_alerts.len()
+                                            ),
+                                            if runtime_state.recent_alerts.is_empty() {
+                                                hig_green(ui)
+                                            } else {
+                                                hig_amber(ui)
+                                            },
+                                        );
+                                        hig_status_pill(
+                                            ui,
+                                            &format!(
+                                                "Active Rules: {}",
+                                                runtime_state.active_rule_triggers.len()
+                                            ),
+                                            hig_blue(ui),
+                                        );
+                                        hig_status_pill(
+                                            ui,
+                                            &format!(
+                                                "Stored History Rows: {}",
+                                                runtime_state.storage_rows_written
+                                            ),
+                                            hig_gray(ui),
+                                        );
+                                    });
+                                    if runtime_state.recent_alerts.is_empty() {
+                                        ui.add_space(SPACE_XS);
+                                        ui.label(
+                                            RichText::new("No recent threshold alerts recorded.")
+                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                    } else {
+                                        ui.add_space(SPACE_XS);
+                                        for al in runtime_state.recent_alerts.iter().rev().take(4) {
+                                            ui.label(format!(
+                                                "• {}: {:.1} >= {:.1}{}",
+                                                al.metric_name,
+                                                al.measured_value,
+                                                al.threshold,
+                                                if al.suppressed_by_quiet_hours {
+                                                    " (suppressed by Quiet Hours)"
+                                                } else {
+                                                    ""
+                                                }
+                                            ));
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(SPACE_SM);
+                                automation_extra(ui);
+                            }
+                            SettingsTab::RemoteAndUpdates => {
+                                settings_group_card(ui, |ui| {
+                                    let (srv_lbl, srv_col) = if remote_server.is_some() {
+                                        ("Active", hig_green(ui))
+                                    } else {
+                                        ("Stopped", hig_gray(ui))
+                                    };
+                                    settings_group_header(
+                                        ui,
+                                        SettingsIcon::Remote,
+                                        "Companion Remote Server",
+                                        &format!(
+                                            "Bonjour ({BONJOUR_SERVICE_TYPE}, Port {DEFAULT_REMOTE_PORT}) · ChaCha20-Poly1305 encrypted telemetry"
+                                        ),
+                                        accent,
+                                        |ui| {
+                                            hig_status_pill(ui, srv_lbl, srv_col);
+                                        },
+                                    );
+                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.server");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Remote),
+                                        "Encrypted Telemetry Server",
+                                        Some("Start or stop the encrypted companion endpoint."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if remote_server.is_none() {
+                                                if ui.button("Start Remote Server").clicked() {
+                                                    match RemoteServerHandle::start(
+                                                        tokio_handle,
+                                                        RemoteServerConfig {
+                                                            port: DEFAULT_REMOTE_PORT,
+                                                            allow_cgnat: *remote_allow_cgnat,
+                                                            advertise_bonjour: *remote_advertise_bonjour,
+                                                        },
+                                                    ) {
+                                                        Ok(handle) => {
+                                                            *remote_server = Some(handle);
+                                                            *status_out = "Companion remote server started."
+                                                                .to_string();
+                                                        }
+                                                        Err(err) => {
+                                                            *status_out = format!(
+                                                                "Remote server start failed: {err}"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            } else if ui.button("Stop Remote Server").clicked() {
+                                                if let Some(mut srv) = remote_server.take() {
+                                                    srv.stop();
+                                                }
+                                                *status_out =
+                                                    "Companion remote server stopped.".to_string();
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.cgnat");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Shield),
+                                        "Allow Tailscale / CGNAT peers (100.64.0.0/10)",
+                                        Some("Permit connections from Tailscale CGNAT addresses."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(ui, remote_allow_cgnat, is_glass)
+                                                .changed()
+                                                && let Some(srv) = remote_server
+                                                && let Ok(mut st) = srv.status.lock()
+                                            {
+                                                st.allow_cgnat = *remote_allow_cgnat;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.bonjour");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Remote),
+                                        "Advertise via Bonjour (dns-sd -R)",
+                                        Some("Broadcast companion server availability on local network."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                remote_advertise_bonjour,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                                && let Some(srv) = remote_server
+                                            {
+                                                match srv.set_bonjour_advertising(
+                                                    *remote_advertise_bonjour,
+                                                ) {
+                                                    Ok(active) => {
+                                                        *status_out = if active {
+                                                            "Bonjour dns-sd advertising started."
+                                                                .to_string()
+                                                        } else {
+                                                            "Bonjour dns-sd advertising stopped."
+                                                                .to_string()
+                                                        };
+                                                    }
+                                                    Err(err) => {
+                                                        *status_out = format!(
+                                                            "Bonjour toggle failed: {err}"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    );
+                                    ui.add_space(4.0);
+                                    if let Some(srv) = remote_server
+                                        && let Ok(st) = srv.status.lock()
+                                    {
+                                        ui.label(format!(
+                                            "Status: {} · Pairing Code: {} · Last SAS: {}",
+                                            st.status_message,
+                                            st.pairing_code,
+                                            st.last_sas_code.as_deref().unwrap_or("None")
+                                        ));
+                                        if st.connected_peers.is_empty() {
+                                            ui.label(
+                                                RichText::new("Connected Peers: None")
+                                                    .color(ui.visuals().weak_text_color()),
+                                            );
+                                        } else {
+                                            for peer in &st.connected_peers {
+                                                ui.label(format!(
+                                                    "• {} ({}) @ {} [SAS {}]",
+                                                    peer.device_name,
+                                                    peer.device_id,
+                                                    peer.peer_addr,
+                                                    peer.sas_code
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(
+                                                "Server stopped. Private RFC1918/link-local policy active with ChaCha20-Poly1305 sealed frames.",
+                                            )
+                                            .font(FontId::proportional(11.5))
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    }
+                                });
+
+                                ui.add_space(SPACE_SM);
+
+                                settings_group_card(ui, |ui| {
+                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.updates");
+                                    if scr {
+                                        ui.scroll_to_cursor(Some(egui::Align::Center));
+                                    }
+                                    let _ = hl;
+                                    settings_group_header(
+                                        ui,
+                                        SettingsIcon::Update,
+                                        "Updates",
+                                        "Manage automatic release checks and manually check for updates.",
+                                        accent,
+                                        |_| {},
+                                    );
+                                    updates(ui);
+                                });
+                            }
                         }
+                        ui.add_space(12.0);
                     });
+            },
+        );
+    });
 
-                    ui.add_space(SPACE_SM);
-
-                    hig_card(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        hig_card_header(
-                            ui,
-                            "Updates",
-                            "Manage automatic release checks and manually check for updates.",
-                            accent,
-                        );
-                        updates(ui);
-                    });
-                }
-            });
-            ui.add_space(12.0);
-        });
+    ctx.data_mut(|d| {
+        d.insert_temp(search_id, search_query);
+        d.insert_temp(studio_open_id, studio_open);
+    });
 
     dirty
 }
@@ -7618,7 +9006,7 @@ pub fn draw_disk_top_entries_list(
 pub fn draw_disk_space_extra_tabs(
     ui: &mut egui::Ui,
     tab: DiskSubTab,
-    disk_report: &DiskScanReport,
+    disk_report: &Arc<DiskScanReport>,
     treemap_rects: &mut Vec<TreemapRect>,
     treemap_last_size: &mut Option<Vec2>,
     duplicate_groups: &Arc<Mutex<Vec<DuplicateGroup>>>,
@@ -7761,10 +9149,10 @@ pub fn draw_disk_space_extra_tabs(
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Run 2-Pass SHA-256 Duplicate Scan").clicked() && !*dup_scanning {
                         *dup_scanning = true;
-                        let root_clone = disk_report.root_node.clone();
+                        let report_arc = Arc::clone(disk_report);
                         let slot = Arc::clone(duplicate_groups);
                         std::thread::spawn(move || {
-                            let res = find_duplicates(&root_clone);
+                            let res = find_duplicates(&report_arc.root_node);
                             *slot.lock().unwrap_or_else(|e| e.into_inner()) = res;
                         });
                     }
@@ -9727,5 +11115,371 @@ mod layout_polish_tests {
         assert!(diag_body.contains("=== HEALTH & BOTTLENECK DIAGNOSTICS ==="));
         assert!(diag_body.contains("Coherence Contract:"));
         assert!(diag_body.contains("=== SENSOR PROVENANCE ==="));
+    }
+
+    #[test]
+    fn connection_traffic_evicts_after_30s_ttl_and_caps_at_2048() {
+        let mk_conn = |port: u16, rx: u64| NetworkConnectionEntry {
+            protocol: nexus_core::ConnectionProtocol::Tcp4,
+            local_address: CompactString::from("127.0.0.1"),
+            local_port: port,
+            remote_address: CompactString::from("10.0.0.1"),
+            remote_port: 443,
+            state: TcpState::Established,
+            pid: Some(100),
+            process_key: None,
+            process_name: CompactString::from("test"),
+            rx_bytes: Some(rx),
+            tx_bytes: Some(0),
+        };
+
+        let mut cache = PlatformDataCache::default();
+        let t0 = Instant::now();
+        cache.record_traffic_at(&[mk_conn(1000, 100), mk_conn(1001, 200)], t0);
+        assert_eq!(cache.connection_traffic.len(), 2);
+
+        // Keep port 1000 fresh even within < 50 ms sample gate; let port 1001 expire past 30s.
+        let t1 = t0 + Duration::from_secs(20);
+        cache.record_traffic_at(&[mk_conn(1000, 150)], t1);
+        let t2 = t1 + Duration::from_millis(10); // dt < 0.05s from t1 sample
+        cache.record_traffic_at(&[mk_conn(1000, 160)], t2);
+        let t3 = t0 + Duration::from_secs(31);
+        cache.record_traffic_at(&[mk_conn(1002, 300)], t3);
+
+        assert!(
+            cache.connection_traffic.contains_key("TCP4:127.0.0.1:1000->10.0.0.1:443"),
+            "port 1000 refreshed at t2 should still be within 30s at t3"
+        );
+        assert!(
+            !cache.connection_traffic.contains_key("TCP4:127.0.0.1:1001->10.0.0.1:443"),
+            "port 1001 unseen for 31s should be evicted"
+        );
+
+        // Now verify 2048 cap evicts oldest `last_seen_at` entries.
+        let t4 = t3 + Duration::from_secs(1);
+        let first_batch: Vec<NetworkConnectionEntry> =
+            (2000..3500).map(|p| mk_conn(p, p as u64)).collect();
+        cache.record_traffic_at(&first_batch, t4);
+
+        let t5 = t4 + Duration::from_secs(1);
+        let second_batch: Vec<NetworkConnectionEntry> =
+            (4000..4700).map(|p| mk_conn(p, p as u64)).collect();
+        cache.record_traffic_at(&second_batch, t5);
+
+        assert_eq!(cache.connection_traffic.len(), 2048);
+        assert!(
+            !cache.connection_traffic.contains_key("TCP4:127.0.0.1:1000->10.0.0.1:443"),
+            "oldest entry from t2 should be evicted when exceeding 2048"
+        );
+        assert!(
+            cache.connection_traffic.contains_key("TCP4:127.0.0.1:4699->10.0.0.1:443"),
+            "newest entries from t5 should be retained"
+        );
+    }
+
+    #[test]
+    fn evict_reloadable_view_caches_clears_caches_and_preserves_user_state() {
+        static HW: SystemHardwareSummary = SystemHardwareSummary {
+            hostname: CompactString::const_new("sigmamini"),
+            os_name: CompactString::const_new("macOS"),
+            os_version: CompactString::const_new("26.0"),
+            architecture: CompactString::const_new("arm64"),
+            chip_model: CompactString::const_new("Apple M6 Pro"),
+            physical_cores: 12,
+            logical_cores: 12,
+            p_cores: 6,
+            e_cores: 6,
+            perf_levels: Vec::new(),
+            l2_cache_kb: 16384,
+            l3_cache_kb: 0,
+            total_ram_bytes: 32 * 1024 * 1024 * 1024,
+            gpu_model: CompactString::const_new("Apple M6 Pro"),
+            gpu_cores: Some(20),
+            firmware_version: CompactString::const_new("Mac16,1"),
+        };
+
+        let mut cache = PlatformDataCache {
+            hardware: Some(&HW),
+            service_filter: "ssh".to_string(),
+            startup_filter: "agent".to_string(),
+            connection_filter: "443".to_string(),
+            apps_filter: "xcode".to_string(),
+            drivers_filter: "nvme".to_string(),
+            selected_app_idx: Some(0),
+            banner_dismissed_connections: true,
+            banner_dismissed_wifi: true,
+            banner_dismissed_disk_fda: true,
+            banner_dismissed_drivers: true,
+            ..Default::default()
+        };
+        cache.service_selection.click(
+            &"svc.a".to_string(),
+            crate::selection::ClickMods::default(),
+            &["svc.a".to_string()],
+        );
+        let saved_proc_cols = cache.process_columns.clone();
+        let saved_app_cols = cache.app_columns.clone();
+
+        cache.services.push(ServiceEntry {
+            name: CompactString::from("svc.a"),
+            display_name: CompactString::from("svc.a"),
+            description: CompactString::new(""),
+            state: ServiceState::Running,
+            start_type: ServiceStartType::Automatic,
+            pid: Some(1),
+            binary_path: CompactString::new(""),
+            user_account: CompactString::new(""),
+        });
+        cache.startup_items.push(StartupItem {
+            name: CompactString::from("item"),
+            command: CompactString::from("/bin/true"),
+            publisher: CompactString::new(""),
+            location: CompactString::new(""),
+            is_enabled: true,
+            run_at_load: true,
+            item_type: StartupItemType::LaunchAgent,
+            user_writable: true,
+        });
+        cache.connections.push(NetworkConnectionEntry {
+            protocol: nexus_core::ConnectionProtocol::Tcp4,
+            local_address: CompactString::from("127.0.0.1"),
+            local_port: 80,
+            remote_address: CompactString::from("0.0.0.0"),
+            remote_port: 0,
+            state: TcpState::Listen,
+            pid: None,
+            process_key: None,
+            process_name: CompactString::new(""),
+            rx_bytes: None,
+            tx_bytes: None,
+        });
+        cache.users.push(UserSessionEntry {
+            username: CompactString::from("josh"),
+            tty: CompactString::from("ttys000"),
+            host: CompactString::new(""),
+            login_time: CompactString::new(""),
+            state: CompactString::from("active"),
+            pid: Some(42),
+        });
+        let prov = nexus_core::MetricProvenance {
+            source: nexus_core::SourceId(1),
+            unit_tag: None,
+            sampled_at_ns: 100,
+            window_ns: 100,
+            quality: nexus_core::MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        cache.volumes.push(VolumeSpaceSummary {
+            mount_point: CompactString::from("/"),
+            filesystem: CompactString::from("apfs"),
+            total_bytes: Metric::unavailable(nexus_core::UnavailableReason::Unsupported, prov),
+            used_bytes: Metric::unavailable(nexus_core::UnavailableReason::Unsupported, prov),
+            available_bytes: Metric::unavailable(nexus_core::UnavailableReason::Unsupported, prov),
+            used_percent: Metric::unavailable(nexus_core::UnavailableReason::Unsupported, prov),
+        });
+        cache.installed_apps.push(InstalledAppEntry {
+            name: CompactString::from("App"),
+            version: CompactString::from("1.0"),
+            bundle_id: CompactString::from("com.example.app"),
+            path: CompactString::from("/Applications/App.app"),
+            size_bytes: Some(1024),
+        });
+        cache.drivers.push(DriverEntry {
+            index: 0,
+            name: CompactString::from("drv"),
+            version: CompactString::from("1.0"),
+            loaded: true,
+            address: CompactString::new(""),
+            size_bytes: 0,
+            kind: DriverKind::KernelExtension,
+            scope: DriverScope::AppleSystem,
+            state: DriverState::Loaded,
+            uuid: None,
+            dependencies: Vec::new(),
+            bundle_path: None,
+        });
+        cache.selected_app_related.push((
+            RelatedFileEntry {
+                path: CompactString::from("/tmp/x"),
+                category: CompactString::from("Cache"),
+                size_bytes: 64,
+            },
+            true,
+        ));
+        cache.wifi_report = Some(WirelessScanReport {
+            interface: CompactString::from("en0"),
+            connected_ssid: None,
+            networks: Vec::new(),
+            notes: CompactString::new(""),
+        });
+        cache.lan_report = Some(LanRadarReport {
+            subnet: CompactString::from("192.168.1.0/24"),
+            scanner_backend: CompactString::from("arp"),
+            elapsed_ms: 1,
+            hosts: Vec::new(),
+            notes: CompactString::new(""),
+        });
+        cache.health_trend_points.push((100, 95.0, 10.0, 20.0));
+        cache.health_trend_loaded_at = Some(Instant::now());
+        cache
+            .app_live_usage
+            .insert(CompactString::from("/Applications/App.app"), AppLiveUsage::default());
+        cache.process_sparklines.insert(
+            ProcessKey {
+                pid: 1,
+                creation_token_us: 1,
+                uid: None,
+            },
+            ProcessSparklineHistory::default(),
+        );
+
+        // In-flight scans/loads must not be clobbered.
+        cache.apps_loading = true;
+        cache.drivers_loading = true;
+        cache.wifi_scanning = true;
+        cache.lan_scanning = true;
+        cache.evict_reloadable_view_caches();
+        assert_eq!(cache.installed_apps.len(), 1);
+        assert_eq!(cache.drivers.len(), 1);
+        assert!(cache.wifi_report.is_some());
+        assert!(cache.lan_report.is_some());
+        assert!(cache.services.is_empty());
+
+        // Idle caches clear completely while preserving user state.
+        cache.apps_loading = false;
+        cache.drivers_loading = false;
+        cache.wifi_scanning = false;
+        cache.lan_scanning = false;
+        cache.evict_reloadable_view_caches();
+
+        assert!(cache.services.is_empty());
+        assert!(cache.startup_items.is_empty());
+        assert!(cache.connections.is_empty());
+        assert!(cache.users.is_empty());
+        assert!(cache.volumes.is_empty());
+        assert!(cache.installed_apps.is_empty());
+        assert!(cache.drivers.is_empty());
+        assert!(cache.selected_app_related.is_empty());
+        assert!(cache.wifi_report.is_none());
+        assert!(cache.lan_report.is_none());
+        assert!(cache.health_trend_points.is_empty());
+        assert!(cache.health_trend_loaded_at.is_none());
+        assert!(cache.app_live_usage.is_empty());
+        assert!(cache.process_sparklines.is_empty());
+
+        assert_eq!(cache.service_filter, "ssh");
+        assert_eq!(cache.startup_filter, "agent");
+        assert_eq!(cache.connection_filter, "443");
+        assert_eq!(cache.apps_filter, "xcode");
+        assert_eq!(cache.drivers_filter, "nvme");
+        assert!(cache.service_selection.contains(&"svc.a".to_string()));
+        assert_eq!(cache.selected_app_idx, Some(0));
+        assert!(cache.hardware.is_some());
+        assert!(cache.banner_dismissed_connections);
+        assert!(cache.banner_dismissed_wifi);
+        assert!(cache.banner_dismissed_disk_fda);
+        assert!(cache.banner_dismissed_drivers);
+        assert_eq!(cache.process_columns, saved_proc_cols);
+        assert_eq!(cache.app_columns, saved_app_cols);
+    }
+
+    #[test]
+    fn settings_search_matches_across_all_four_tabs() {
+        let frost = search_settings_entries("frost");
+        assert!(frost.iter().any(|e| e.tab == SettingsTab::Appearance && e.row_id == "hg.frost"));
+
+        let popout = search_settings_entries("popout opacity");
+        assert!(
+            popout
+                .iter()
+                .any(|e| e.tab == SettingsTab::PopoutAndDisplay && e.row_id == "pop.opacity")
+        );
+
+        let quiet = search_settings_entries("quiet");
+        assert!(
+            quiet
+                .iter()
+                .any(|e| e.tab == SettingsTab::AutomationAndAlerts && e.row_id == "auto.quiet_hours")
+        );
+
+        let bonjour = search_settings_entries("bonjour");
+        assert!(
+            bonjour
+                .iter()
+                .any(|e| e.tab == SettingsTab::RemoteAndUpdates && e.row_id == "rem.bonjour")
+        );
+
+        assert!(search_settings_entries("   ").is_empty());
+        assert!(search_settings_entries("nonexistent-xyzzy-setting").is_empty());
+    }
+
+    #[test]
+    fn draw_settings_view_renders_wide_and_narrow_strip_layouts() {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mut active_tab = SettingsTab::Appearance;
+        let mut theme = ThemeEngine::new();
+        let mut wheel = ColorWheelState::new();
+        let mut custom_presets = Vec::new();
+        let mut preset_json = String::new();
+        let mut quiet_hours = QuietHoursService::default();
+        let mut autobalance = AutoBalanceService::default();
+        let mut idle_throttle = IdleThrottleService::default();
+        let mut cpu_t = 95.0;
+        let mut mem_t = 90.0;
+        let mut temp_t = 105.0;
+        let mut disk_t = 95.0;
+        let mut webhook = String::new();
+        let runtime_state = AutomationRuntimeState::default();
+        let mut remote_srv = None;
+        let mut allow_cgnat = false;
+        let mut adv_bonjour = false;
+        let mut status = String::new();
+
+        for width in [960.0_f32, 600.0_f32] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(0.1),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(width, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = draw_settings_view(
+                        ui,
+                        &mut active_tab,
+                        &mut theme,
+                        &mut wheel,
+                        &mut custom_presets,
+                        &mut preset_json,
+                        &mut quiet_hours,
+                        &mut autobalance,
+                        &mut idle_throttle,
+                        &mut cpu_t,
+                        &mut mem_t,
+                        &mut temp_t,
+                        &mut disk_t,
+                        &mut webhook,
+                        &runtime_state,
+                        &mut remote_srv,
+                        &mut allow_cgnat,
+                        &mut adv_bonjour,
+                        rt.handle(),
+                        &mut status,
+                        Color32::from_rgb(10, 132, 255),
+                        &mut |_, _| {},
+                        &mut |_| {},
+                        &mut |_| {},
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
     }
 }

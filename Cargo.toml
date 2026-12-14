@@ -7,6 +7,7 @@ members = [
     "crates/nexus-collectors-windows",
     "crates/nexus-disk",
     "crates/nexus-automation",
+    "crates/nexus-glass",
     "crates/nexus-ui",
     "crates/nexus-cli",
     "crates/nexus-update",
@@ -46,6 +47,7 @@ egui-wgpu = { version = "0.37", features = ["winit"] }
 egui-winit = { version = "0.37" }
 png = "0.18"
 tray-icon = "0.26"
+raw-window-handle = "0.6"
 # Native open and save dialogs for page export and import (Edit Page spec, decision 4).
 # Pinned. Linux uses the XDG Desktop Portal backend (native KDE or GNOME dialog, zenity
 # fallback, no GTK headers at build time); `wayland` lets the portal parent the dialog to
@@ -57,6 +59,7 @@ nexus-collectors-linux = { path = "crates/nexus-collectors-linux" }
 nexus-collectors-windows = { path = "crates/nexus-collectors-windows" }
 nexus-disk = { path = "crates/nexus-disk" }
 nexus-automation = { path = "crates/nexus-automation" }
+nexus-glass = { path = "crates/nexus-glass" }
 nexus-ui = { path = "crates/nexus-ui" }
 
 [profile.release]

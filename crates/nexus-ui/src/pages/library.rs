@@ -181,6 +181,11 @@ impl PageLibrary {
         self.pages.get(id)
     }
 
+    /// Iterates over every saved page in the library.
+    pub fn pages(&self) -> impl Iterator<Item = &Page> {
+        self.pages.values()
+    }
+
     /// The saved copy of `id`, else of the Dashboard page (always loaded), else an empty page.
     pub fn page_or_dashboard(&self, id: &PageId) -> &Page {
         self.pages

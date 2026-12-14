@@ -14,7 +14,7 @@ use crate::desktop_views::{
     format_metric_bytes, format_unix_timestamp_utc, health_level_hig_color, hig_amber, hig_blue,
     hig_card, hig_card_header, hig_card_header_with_pill, hig_columns_2_equal,
     hig_columns_2_equal_idx, hig_gray, hig_green, hig_purple, hig_red, hig_status_pill,
-    hig_view_header, metric_mib, open_macos_privacy_pane, provenance_badge_label, settings_row,
+    hig_view_header, metric_mib, open_macos_privacy_pane, provenance_badge_label,
     srgb_rgba_to_color32, srgb_to_color32, trigger_wireless_scans,
 };
 use crate::faces::{
@@ -30,9 +30,10 @@ use crate::prefs::{
     UserPreferences, app_support_dir, clamp_text_size_percent, default_telemetry_db_path,
 };
 use crate::shaders::{
-    GpuDiskBlob, GpuDiskUniforms, GpuTunnelUniforms, SHADER_BENCHMARK_WGSL, SHADER_DISK_SPACE_WGSL,
-    SHADER_VECTOR_TUNNEL_WGSL,
+    GpuDiskBlob, GpuDiskUniforms, GpuNexusGlassUniforms, GpuTunnelUniforms, SHADER_BENCHMARK_WGSL,
+    SHADER_DISK_SPACE_WGSL, SHADER_NEXUSGLASS_WGSL, SHADER_VECTOR_TUNNEL_WGSL,
 };
+use raw_window_handle::HasWindowHandle;
 use crate::theme::spacing::{
     ROW_HEIGHT, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION,
     TEXT_TITLE,
@@ -70,7 +71,7 @@ use nexus_disk::{
     DiskSnapshotStore, DuplicateGroup, MAX_TRACE_BYTES, MetricsHistoryStore, NexusTracePlayer,
     NexusTraceRecorder, SnapshotDatabase, SnapshotDiffer, TreemapRect,
     default_benchmark_history_path, default_disk_snapshots_db_path, default_traces_dir,
-    entry_at_normalized, run_disk_benchmark, scan_directory_streaming,
+    entry_at_normalized, run_disk_benchmark, scan_directory_streaming_into_channel,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -135,6 +136,11 @@ fn default_wgpu_configuration() -> egui_wgpu::WgpuConfiguration {
         #[cfg(target_os = "windows")]
         {
             create_new.instance_descriptor.backends = wgpu::Backends::DX12;
+            create_new
+                .instance_descriptor
+                .backend_options
+                .dx12
+                .presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
         }
         #[cfg(target_os = "windows")]
         pin_dx12_fxc(create_new);
@@ -177,6 +183,19 @@ struct CustomGpuPipelines {
     tunnel_seg_buf: wgpu::Buffer,
     tunnel_uniform_buf: wgpu::Buffer,
     tunnel_seg_count: u32,
+    nexusglass_bind_layout: wgpu::BindGroupLayout,
+    nexusglass_pipeline: wgpu::RenderPipeline,
+    nexusglass_down_pipeline: wgpu::RenderPipeline,
+    nexusglass_bind_group: wgpu::BindGroup,
+    nexusglass_uniform_buf: wgpu::Buffer,
+    nexusglass_backdrop_tex: wgpu::Texture,
+    nexusglass_sampler: wgpu::Sampler,
+    nexusglass_tex_size: (u32, u32),
+    nexusglass_mip_count: u32,
+    nexusglass_down_uniform_bufs: Vec<wgpu::Buffer>,
+    nexusglass_mip_views: Vec<wgpu::TextureView>,
+    nexusglass_down_bind_groups: Vec<wgpu::BindGroup>,
+    nexusglass_uploaded_rev: u64,
 }
 
 impl CustomGpuPipelines {
@@ -354,6 +373,155 @@ impl CustomGpuPipelines {
             ],
         });
 
+        let nexusglass_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nexus_nexusglass_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_NEXUSGLASS_WGSL.into()),
+        });
+        let nexusglass_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("nexus_nexusglass_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let nexusglass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nexus_nexusglass_pl"),
+            bind_group_layouts: &[Some(&nexusglass_bind_layout)],
+            immediate_size: 0,
+        });
+        let nexusglass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nexus_nexusglass_rp"),
+            layout: Some(&nexusglass_layout),
+            vertex: wgpu::VertexState {
+                module: &nexusglass_shader,
+                entry_point: Some("nexusglassVertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &nexusglass_shader,
+                entry_point: Some("nexusglassFragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let nexusglass_down_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nexus_nexusglass_down_pl"),
+                bind_group_layouts: &[Some(&nexusglass_bind_layout)],
+                immediate_size: 0,
+            });
+        let nexusglass_down_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("nexus_nexusglass_down_rp"),
+                layout: Some(&nexusglass_down_layout),
+                vertex: wgpu::VertexState {
+                    module: &nexusglass_shader,
+                    entry_point: Some("nexusglassVertex"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &nexusglass_shader,
+                    entry_point: Some("nexusglassDown"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Bgra8Unorm,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let nexusglass_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nexus_nexusglass_uniforms"),
+            size: 112,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let nexusglass_backdrop_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nexus_nexusglass_backdrop_dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let nexusglass_backdrop_view =
+            nexusglass_backdrop_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let nexusglass_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nexus_nexusglass_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let nexusglass_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nexus_nexusglass_bg"),
+            layout: &nexusglass_bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: nexusglass_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&nexusglass_backdrop_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&nexusglass_sampler),
+                },
+            ],
+        });
+
         Self {
             format,
             disk_pipeline,
@@ -365,6 +533,19 @@ impl CustomGpuPipelines {
             tunnel_seg_buf,
             tunnel_uniform_buf,
             tunnel_seg_count: 144,
+            nexusglass_bind_layout,
+            nexusglass_pipeline,
+            nexusglass_down_pipeline,
+            nexusglass_bind_group,
+            nexusglass_uniform_buf,
+            nexusglass_backdrop_tex,
+            nexusglass_sampler,
+            nexusglass_tex_size: (0, 0),
+            nexusglass_mip_count: 1,
+            nexusglass_down_uniform_bufs: Vec::new(),
+            nexusglass_mip_views: Vec::new(),
+            nexusglass_down_bind_groups: Vec::new(),
+            nexusglass_uploaded_rev: 0,
         }
     }
 }
@@ -463,6 +644,215 @@ impl CallbackTrait for WgslPaintCallback {
                 render_pass.draw(0..6, 0..pipes.tunnel_seg_count);
             }
         }
+    }
+}
+
+struct NexusGlassPaintCallback {
+    format: wgpu::TextureFormat,
+    uniforms: GpuNexusGlassUniforms,
+    backdrop: Option<Arc<nexus_glass::BackdropFrame>>,
+}
+
+impl CallbackTrait for NexusGlassPaintCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let needs_init = match resources.get::<CustomGpuPipelines>() {
+            Some(p) => p.format != self.format,
+            None => true,
+        };
+        if needs_init {
+            resources.insert(CustomGpuPipelines::new(device, self.format));
+        }
+        let Some(pipes) = resources.get_mut::<CustomGpuPipelines>() else {
+            return Vec::new();
+        };
+
+        let mut u = self.uniforms;
+        if let Some(frame) = &self.backdrop
+            && frame.width > 0
+            && frame.height > 0
+            && frame.bgra.len() == (frame.width as usize) * (frame.height as usize) * 4
+        {
+            if frame.revision != pipes.nexusglass_uploaded_rev
+                || pipes.nexusglass_tex_size != (frame.width, frame.height)
+            {
+                if pipes.nexusglass_tex_size != (frame.width, frame.height) {
+                    let max_mips = 32u32.saturating_sub(frame.width.max(frame.height).leading_zeros());
+                    let mip_count = 7u32.min(max_mips).max(1);
+                    let tex = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("nexus_nexusglass_backdrop_capture"),
+                        size: wgpu::Extent3d {
+                            width: frame.width,
+                            height: frame.height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: mip_count,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Bgra8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    });
+                    let full_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    pipes.nexusglass_bind_group =
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("nexus_nexusglass_bg"),
+                            layout: &pipes.nexusglass_bind_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: pipes.nexusglass_uniform_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&full_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(
+                                        &pipes.nexusglass_sampler,
+                                    ),
+                                },
+                            ],
+                        });
+
+                    let mut mip_views = Vec::with_capacity(mip_count as usize);
+                    for level in 0..mip_count {
+                        mip_views.push(tex.create_view(&wgpu::TextureViewDescriptor {
+                            label: Some("nexus_nexusglass_mip_view"),
+                            base_mip_level: level,
+                            mip_level_count: Some(1),
+                            ..Default::default()
+                        }));
+                    }
+
+                    let mut down_uniform_bufs =
+                        Vec::with_capacity(mip_count.saturating_sub(1) as usize);
+                    let mut down_bind_groups =
+                        Vec::with_capacity(mip_count.saturating_sub(1) as usize);
+                    for level in 1..mip_count {
+                        let src_w = (frame.width >> (level - 1)).max(1);
+                        let src_h = (frame.height >> (level - 1)).max(1);
+                        let dst_w = (frame.width >> level).max(1);
+                        let dst_h = (frame.height >> level).max(1);
+                        let down_u =
+                            GpuNexusGlassUniforms::for_downsample(src_w, src_h, dst_w, dst_h);
+                        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("nexus_nexusglass_down_uniforms"),
+                            size: 112,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        queue.write_buffer(&buf, 0, &down_u.to_le_bytes());
+                        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("nexus_nexusglass_down_bg"),
+                            layout: &pipes.nexusglass_bind_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &mip_views[(level - 1) as usize],
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Sampler(
+                                        &pipes.nexusglass_sampler,
+                                    ),
+                                },
+                            ],
+                        });
+                        down_uniform_bufs.push(buf);
+                        down_bind_groups.push(bg);
+                    }
+
+                    pipes.nexusglass_backdrop_tex = tex;
+                    pipes.nexusglass_tex_size = (frame.width, frame.height);
+                    pipes.nexusglass_mip_count = mip_count;
+                    pipes.nexusglass_mip_views = mip_views;
+                    pipes.nexusglass_down_uniform_bufs = down_uniform_bufs;
+                    pipes.nexusglass_down_bind_groups = down_bind_groups;
+                }
+
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &pipes.nexusglass_backdrop_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &frame.bgra,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * frame.width),
+                        rows_per_image: Some(frame.height),
+                    },
+                    wgpu::Extent3d {
+                        width: frame.width,
+                        height: frame.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+
+                for level in 1..(pipes.nexusglass_mip_count as usize) {
+                    let mut rpass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("nexus_nexusglass_down_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &pipes.nexusglass_mip_views[level],
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rpass.set_pipeline(&pipes.nexusglass_down_pipeline);
+                    rpass.set_bind_group(0, &pipes.nexusglass_down_bind_groups[level - 1], &[]);
+                    rpass.draw(0..3, 0..1);
+                }
+
+                pipes.nexusglass_uploaded_rev = frame.revision;
+            }
+            u.flags[2] = 1.0;
+            u.uv_rect = frame.uv_rect;
+        } else {
+            u.flags[2] = 0.0;
+            u.uv_rect = [0.0, 0.0, 1.0, 1.0];
+        }
+
+        queue.write_buffer(&pipes.nexusglass_uniform_buf, 0, &u.to_le_bytes());
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &CallbackResources,
+    ) {
+        let Some(pipes) = callback_resources.get::<CustomGpuPipelines>() else {
+            return;
+        };
+        render_pass.set_pipeline(&pipes.nexusglass_pipeline);
+        render_pass.set_bind_group(0, &pipes.nexusglass_bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
     }
 }
 
@@ -842,12 +1232,48 @@ struct CachedThemeSignature {
     density: Density,
     text_size_percent: u16,
     glass_alpha: u8,
+    nexusglass_surface_wash: u8,
     accent: Color32,
+}
+
+const HISTORY_GRACE_WINDOW: Duration = Duration::from_secs(120);
+const HISTORY_EMERGENCY_CAP: usize = 512;
+
+struct TrackedHistoryEntry {
+    graph: CompressedHistoryGraph,
+    last_seen: Instant,
+}
+
+fn prune_history_map(
+    map: &mut HashMap<CompactString, TrackedHistoryEntry>,
+    keep_keys: &std::collections::HashSet<CompactString>,
+    now: Instant,
+) {
+    map.retain(|k, entry| {
+        keep_keys.contains(k)
+            || now.saturating_duration_since(entry.last_seen) < HISTORY_GRACE_WINDOW
+    });
+    if map.len() > HISTORY_EMERGENCY_CAP {
+        let mut entries: Vec<(bool, Instant, CompactString)> = map
+            .iter()
+            .map(|(k, entry)| (keep_keys.contains(k), entry.last_seen, k.clone()))
+            .collect();
+        entries.sort_by_key(|(is_kept, last_seen, _)| (*is_kept, *last_seen));
+        let to_remove = map.len() - HISTORY_EMERGENCY_CAP;
+        for (_, _, key) in entries.into_iter().take(to_remove) {
+            map.remove(&key);
+        }
+    }
+    if map.capacity() > map.len().saturating_mul(4).max(64) {
+        map.shrink_to_fit();
+    }
 }
 
 struct GuiApp {
     window: Option<Arc<Window>>,
     window_visible: bool,
+    hidden_since: Option<Instant>,
+    hidden_trimmed: bool,
     /// True while the OS reports the main window fully covered (winit `Occluded`).
     window_occluded: bool,
     /// Start time of the last main-window frame; floors the redraw interval.
@@ -856,6 +1282,12 @@ struct GuiApp {
     egui_state: Option<egui_winit::State>,
     painter: Painter,
     target_format: wgpu::TextureFormat,
+    main_surface_transparent: bool,
+    glass_controller: nexus_glass::GlassWindowController,
+    last_glass_applied: Option<(bool, bool)>,
+    latest_backdrop_frame: Option<Arc<nexus_glass::BackdropFrame>>,
+    backdrop_poll_only: bool,
+    next_egui_repaint_at: Option<Instant>,
     tokio_rt: tokio::runtime::Runtime,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     event_proxy: EventLoopProxy<UserEvent>,
@@ -951,8 +1383,9 @@ struct GuiApp {
     /// (`page_view_sig`), never per frame (Edit Page spec, risk 8).
     page_view: Arc<crate::pages::view::ResolvedPage>,
     page_view_sig: Option<u64>,
-    tile_histories: HashMap<CompactString, CompressedHistoryGraph>,
-    sensor_histories: HashMap<CompactString, CompressedHistoryGraph>,
+    tile_histories: HashMap<CompactString, TrackedHistoryEntry>,
+    sensor_histories: HashMap<CompactString, TrackedHistoryEntry>,
+    last_history_prune_at: Instant,
     /// The health report of the snapshot with this `sampled_at_ns`, scored once per tick
     /// (toolbar chip, health gauge and host summary share it).
     health_cache: Option<(u64, Arc<nexus_core::SystemHealthReport>)>,
@@ -1026,7 +1459,7 @@ struct GuiApp {
 
     // Disk Space Subviews
     disk_subtab: DiskSubTab,
-    disk_report: DiskScanReport,
+    disk_report: Arc<DiskScanReport>,
     disk_blobs: Vec<GpuDiskBlob>,
     disk_shader_mode: i32,
     disk_patterned: bool,
@@ -1277,7 +1710,7 @@ impl GuiApp {
         let painter = tokio_rt.block_on(Painter::new(
             egui_ctx.clone(),
             default_wgpu_configuration(),
-            false,
+            true,
             egui_wgpu::RendererOptions::default(),
         ));
 
@@ -1339,7 +1772,7 @@ impl GuiApp {
         } else {
             fallback_dir
         };
-        let disk_report = empty_disk_report(&scan_target);
+        let disk_report = Arc::new(empty_disk_report(&scan_target));
         let disk_blobs = build_disk_shader_blobs(&disk_report);
         let (vol_total, _vol_avail, vol_used) =
             statvfs_volume_bytes(&scan_target).unwrap_or((1, 0, 0));
@@ -1452,12 +1885,20 @@ impl GuiApp {
         let mut app_obj = Self {
             window: None,
             window_visible: true,
+            hidden_since: None,
+            hidden_trimmed: false,
             window_occluded: false,
             last_frame_start: Instant::now(),
             egui_ctx,
             egui_state: None,
             painter,
             target_format: wgpu::TextureFormat::Bgra8Unorm,
+            main_surface_transparent: true,
+            glass_controller: nexus_glass::GlassWindowController::new(),
+            last_glass_applied: None,
+            latest_backdrop_frame: None,
+            backdrop_poll_only: false,
+            next_egui_repaint_at: None,
             tokio_rt,
             event_proxy: proxy,
             tray: None,
@@ -1534,6 +1975,7 @@ impl GuiApp {
             page_view_sig: None,
             tile_histories: HashMap::new(),
             sensor_histories: HashMap::new(),
+            last_history_prune_at: Instant::now(),
             health_cache: None,
             top_cpu_cache: None,
             picker_search: String::new(),
@@ -1741,7 +2183,7 @@ impl GuiApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.disk_scan_rx = Some(rx);
         std::thread::spawn(move || {
-            let _ = scan_directory_streaming(&root, 5, vol_used, vol_total, tx, &cancel);
+            scan_directory_streaming_into_channel(&root, 5, vol_used, vol_total, tx, &cancel);
         });
     }
 
@@ -1788,7 +2230,7 @@ impl GuiApp {
                             .list_disk_snapshots(None)
                             .unwrap_or_default();
                     }
-                    self.disk_report = report;
+                    self.disk_report = Arc::new(report);
                     self.treemap_rects.clear();
                     self.treemap_last_size = None;
                     self.disk_scanning = false;
@@ -1809,9 +2251,10 @@ impl GuiApp {
                             }
                         })
                         .collect();
-                    self.disk_report.total_bytes = upd.scanned_bytes;
-                    self.disk_report.total_files = upd.file_count;
-                    self.disk_report.categories = categories;
+                    let report_mut = Arc::make_mut(&mut self.disk_report);
+                    report_mut.total_bytes = upd.scanned_bytes;
+                    report_mut.total_files = upd.file_count;
+                    report_mut.categories = categories;
                     self.disk_blobs = build_disk_shader_blobs(&self.disk_report);
                 }
             }
@@ -2002,6 +2445,20 @@ impl GuiApp {
 
     fn activate_main_window(&mut self) {
         self.window_visible = true;
+        self.hidden_since = None;
+        self.hidden_trimmed = false;
+        self.platform_cache
+            .ensure_loaded_sync_for_view(self.active_view);
+        if self.active_view == GuiView::WirelessRadar
+            && self.platform_cache.wifi_report.is_none()
+            && self.platform_cache.lan_report.is_none()
+        {
+            trigger_wireless_scans(
+                Arc::clone(&self.wifi_async_slot),
+                Arc::clone(&self.lan_async_slot),
+                &mut self.platform_cache,
+            );
+        }
         self.sync_cadence_lease();
         if let Some(w) = &self.window {
             w.set_minimized(false);
@@ -2009,6 +2466,27 @@ impl GuiApp {
             w.focus_window();
             w.request_redraw();
         }
+    }
+
+    fn evict_hidden_view_caches(&mut self) {
+        self.platform_cache.evict_reloadable_view_caches();
+        self.treemap_rects.clear();
+        self.treemap_rects.shrink_to_fit();
+        self.treemap_last_size = None;
+        if !self.storage_inspector_loading {
+            self.storage_inspector.clear();
+            self.storage_inspector.shrink_to_fit();
+        }
+        if !self.dup_scanning {
+            let mut dup_groups = self
+                .dup_groups_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            dup_groups.clear();
+            dup_groups.shrink_to_fit();
+        }
+        nexus_collectors_macos::trim_process_working_set();
+        self.hidden_trimmed = true;
     }
 
     fn toggle_popout_mode(&mut self) {
@@ -2595,6 +3073,7 @@ impl GuiApp {
                 if let Some(intent) = intent {
                     self.run_edit_intent(intent);
                 }
+                self.prune_page_histories_at(Instant::now());
             }
             crate::pages::edit::SaveOutcome::Failed { error } => {
                 eprintln!("nexus: pages: could not save the page: {error}");
@@ -2700,6 +3179,70 @@ impl GuiApp {
         }
         self.page_view = Arc::new(view);
         self.page_view_sig = Some(sig);
+    }
+
+    fn prune_page_histories_at(&mut self, now: Instant) {
+        use crate::pages::model::{RowKind, SensorSelector};
+        use crate::pages::patterns::Pattern;
+        use crate::pages::view::{core_groups, legacy_face};
+        use std::collections::HashSet;
+
+        let mut keep_sensors: HashSet<CompactString> = HashSet::new();
+        let mut keep_tiles: HashSet<CompactString> = HashSet::new();
+
+        for tile in self.page_view.tiles() {
+            for sp in &tile.all_members {
+                keep_sensors.insert(CompactString::from(sp.as_path_string()));
+            }
+            if let Some(lt) = &tile.legacy
+                && lt.face == FaceKind::CompressedHistoryGraph
+            {
+                keep_tiles.insert(lt.id.clone());
+            }
+        }
+
+        let sensors = SensorRegistry::discover(&self.snapshot);
+        let groups = core_groups(&self.snapshot);
+        for page in self.page_library.pages() {
+            for row in &page.rows {
+                if !matches!(row.kind, RowKind::Tiles) {
+                    continue;
+                }
+                for col in &row.columns {
+                    for sec in &col.sections {
+                        for tile in &sec.tiles {
+                            if legacy_face(tile) == Some(FaceKind::CompressedHistoryGraph) {
+                                keep_tiles.insert(CompactString::from(tile.id.as_str()));
+                            }
+                            for binding in &tile.bindings {
+                                match &binding.selector {
+                                    SensorSelector::Exact { path } => {
+                                        if !path.starts_with("collection/") {
+                                            keep_sensors.insert(CompactString::from(path.as_str()));
+                                        }
+                                    }
+                                    SensorSelector::Pattern { expr } => {
+                                        if let Ok(pat) = Pattern::parse(expr) {
+                                            for s in sensors.iter().filter(|s| !s.path.is_group()) {
+                                                if pat.matches_path(&s.path, &groups) {
+                                                    keep_sensors.insert(CompactString::from(
+                                                        s.path.as_path_string(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        prune_history_map(&mut self.sensor_histories, &keep_sensors, now);
+        prune_history_map(&mut self.tile_histories, &keep_tiles, now);
+        self.last_history_prune_at = now;
     }
 
     /// A command palette action. The edit toggle and the actions that leave the page go
@@ -3095,6 +3638,7 @@ impl GuiApp {
         }
 
         // Page tiles: members were expanded when the page view was resolved.
+        let now = Instant::now();
         let view = Arc::clone(&self.page_view);
         let mut page_keys: std::collections::HashSet<CompactString> =
             std::collections::HashSet::new();
@@ -3105,11 +3649,15 @@ impl GuiApp {
                     continue;
                 }
                 if let Some(m) = sp.resolve_metric(snap) {
-                    let hist = self
+                    let entry = self
                         .sensor_histories
                         .entry(key)
-                        .or_insert_with(|| CompressedHistoryGraph::new(256));
-                    push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
+                        .or_insert_with(|| TrackedHistoryEntry {
+                            graph: CompressedHistoryGraph::new(256),
+                            last_seen: now,
+                        });
+                    entry.last_seen = now;
+                    push_graph_metric(&mut entry.graph, pre_sec, sec, seed_two_points, &m);
                 }
             }
             if let Some(lt) = &tile.legacy
@@ -3117,12 +3665,19 @@ impl GuiApp {
                 && let Some((sp, _)) = tile.members.first()
                 && let Some(m) = sp.resolve_metric(snap)
             {
-                let hist = self
+                let entry = self
                     .tile_histories
                     .entry(lt.id.clone())
-                    .or_insert_with(|| CompressedHistoryGraph::new(256));
-                push_graph_metric(hist, pre_sec, sec, seed_two_points, &m);
+                    .or_insert_with(|| TrackedHistoryEntry {
+                        graph: CompressedHistoryGraph::new(256),
+                        last_seen: now,
+                    });
+                entry.last_seen = now;
+                push_graph_metric(&mut entry.graph, pre_sec, sec, seed_two_points, &m);
             }
+        }
+        if now.saturating_duration_since(self.last_history_prune_at) >= Duration::from_secs(30) {
+            self.prune_page_histories_at(now);
         }
     }
 
@@ -3306,11 +3861,83 @@ impl GuiApp {
             return;
         }
 
+        #[cfg(target_os = "windows")]
+        let win_resize_dir = {
+            let vp_rect = ui.ctx().viewport_rect();
+            let caption_rect = ui
+                .ctx()
+                .data(|d| d.get_temp::<Rect>(egui::Id::unique("nexus_win_caption_rect")));
+            let (hover_pos, primary_pressed) = ui
+                .ctx()
+                .input(|i| (i.pointer.hover_pos(), i.pointer.primary_pressed()));
+            let is_maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
+            let dir = if !is_maximized {
+                hover_pos.and_then(|pos| {
+                    let border = if caption_rect.is_some_and(|r| r.contains(pos)) {
+                        3.0
+                    } else {
+                        6.0
+                    };
+                    windows_border_resize_direction(pos, vp_rect, border)
+                })
+            } else {
+                None
+            };
+            if primary_pressed
+                && !ui.ctx().egui_is_using_pointer()
+                && !ui.ctx().any_popup_open()
+                && let (Some(d), Some(win)) = (dir, &self.window)
+            {
+                let _ = win.drag_resize_window(d);
+            }
+            dir
+        };
+
+        let active_meta = self.app.theme.active_preset_metadata();
+        let active_dark = active_meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
+        let glass_on = self.app.theme.use_crystal_glass_backdrop;
+        if self.last_glass_applied != Some((glass_on, active_dark))
+            && let Some(window) = &self.window
+        {
+            #[cfg(target_os = "macos")]
+            window.set_transparent(glass_on);
+            if let Ok(handle) = window.window_handle() {
+                self.app.theme.glass_backend =
+                    self.glass_controller.apply(handle, glass_on, active_dark, 10.0);
+            }
+            self.last_glass_applied = Some((glass_on, active_dark));
+        }
+        if let Some(window) = &self.window
+            && let Ok(handle) = window.window_handle()
+        {
+            if glass_on {
+                let prev_rev = self.latest_backdrop_frame.as_ref().map(|f| f.revision);
+                self.latest_backdrop_frame = self.glass_controller.poll_backdrop_frame(
+                    handle,
+                    true,
+                    self.app.theme.nexusglass_freeze_behind,
+                    window.has_focus(),
+                );
+                self.app.theme.glass_backend = self.glass_controller.kind();
+                let new_rev = self.latest_backdrop_frame.as_ref().map(|f| f.revision);
+                if new_rev.is_some() && new_rev != prev_rev {
+                    ui.ctx().request_repaint();
+                }
+            } else if self.latest_backdrop_frame.is_some() {
+                let _ = self
+                    .glass_controller
+                    .poll_backdrop_frame(handle, false, false, false);
+                self.latest_backdrop_frame = None;
+                self.app.theme.glass_backend = self.glass_controller.kind();
+            }
+        }
+
         // Apply DisplayMode window background, Crystal-Glass adaptive surfaces & specular borders
         // Cached by theme signature so idle/live frames skip rebuilding egui::Visuals and styles.
         let glass_alpha = if self.app.theme.use_crystal_glass_backdrop {
-            (self.app.theme.luminance_analyzer.current_opacity_floor * 255.0).clamp(120.0, 250.0)
-                as u8
+            let (win_wash, _) =
+                crate::theme::glass_washes(active_dark, self.app.theme.nexusglass_surface_wash);
+            (win_wash * 255.0).round().clamp(0.0, 255.0) as u8
         } else {
             255
         };
@@ -3324,6 +3951,7 @@ impl GuiApp {
             density: self.app.theme.density,
             text_size_percent: self.app.theme.text_size_percent,
             glass_alpha,
+            nexusglass_surface_wash: self.app.theme.nexusglass_surface_wash,
             accent,
         };
         let (meta, win_bg) = if let Some((cached_sig, cached_meta, cached_win_bg)) =
@@ -3339,35 +3967,64 @@ impl GuiApp {
             } else {
                 egui::Visuals::light()
             };
-            let win_bg = if let Some(bg) = self.app.theme.display_mode.window_background_srgb() {
-                srgb_rgba_to_color32(bg)
+            let (win_wash, card_wash) =
+                crate::theme::glass_washes(is_dark, self.app.theme.nexusglass_surface_wash);
+            let (win_alpha, card_alpha) = if self.app.theme.use_crystal_glass_backdrop {
+                (
+                    (win_wash * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (card_wash * 255.0).round().clamp(0.0, 255.0) as u8,
+                )
             } else {
-                let alpha = if meta.is_glass_enabled {
-                    glass_alpha
-                } else {
-                    255
-                };
+                (255, 255)
+            };
+            let win_bg = if let Some(bg) = self.app.theme.display_mode.window_background_srgb() {
+                let c = srgb_rgba_to_color32(bg);
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), win_alpha)
+            } else {
                 let bg = self.app.theme.apply_display_saturation(meta.window_bg_srgb);
                 Color32::from_rgba_unmultiplied(
                     (bg[0] * 255.0) as u8,
                     (bg[1] * 255.0) as u8,
                     (bg[2] * 255.0) as u8,
-                    alpha,
+                    win_alpha,
                 )
             };
             let surf_rgb = self
                 .app
                 .theme
                 .apply_display_saturation(meta.surface_bg_srgb);
-            let surf_col = srgb_to_color32(surf_rgb);
+            let surf_col = Color32::from_rgba_unmultiplied(
+                (surf_rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (surf_rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (surf_rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                card_alpha,
+            );
             let control_fill = stepped_control_fill(surf_col, is_dark);
-            let faint_col =
-                Color32::from_rgba_unmultiplied(surf_col.r(), surf_col.g(), surf_col.b(), 215);
+            let faint_alpha = if self.app.theme.use_crystal_glass_backdrop {
+                card_alpha.max(28)
+            } else {
+                215
+            };
+            let faint_col = Color32::from_rgba_unmultiplied(
+                surf_col.r(),
+                surf_col.g(),
+                surf_col.b(),
+                faint_alpha,
+            );
             let hover_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42);
             let active_col =
                 Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72);
             visuals.panel_fill = win_bg;
-            visuals.window_fill = win_bg;
+            visuals.window_fill = if self.app.theme.use_crystal_glass_backdrop {
+                Color32::from_rgba_unmultiplied(
+                    win_bg.r(),
+                    win_bg.g(),
+                    win_bg.b(),
+                    win_bg.a().max(225),
+                )
+            } else {
+                win_bg
+            };
             visuals.extreme_bg_color = surf_col;
             visuals.faint_bg_color = faint_col;
             visuals.code_bg_color = surf_col;
@@ -3452,14 +4109,66 @@ impl GuiApp {
 
         let health_summary = self.health_report();
 
+        if self.app.theme.use_crystal_glass_backdrop {
+            let vp_rect = ui.ctx().viewport_rect();
+            let scale = ui.ctx().pixels_per_point();
+            let surf_rgb = self
+                .app
+                .theme
+                .apply_display_saturation(meta.surface_bg_srgb);
+            let mut uniforms = GpuNexusGlassUniforms::from_params(
+                [vp_rect.width(), vp_rect.height()],
+                scale,
+                10.0,
+                active_dark,
+                self.latest_backdrop_frame.is_some(),
+                self.app.theme.nexusglass_params(),
+                surf_rgb,
+            );
+            if let Some(frame) = &self.latest_backdrop_frame {
+                uniforms.uv_rect = frame.uv_rect;
+            }
+            ui.ctx()
+                .layer_painter(egui::LayerId::background())
+                .add(Callback::new_paint_callback(
+                    vp_rect,
+                    NexusGlassPaintCallback {
+                        format: self.target_format,
+                        uniforms,
+                        backdrop: self.latest_backdrop_frame.clone(),
+                    },
+                ));
+        }
+
         // Clean Apple HIG Top Toolbar: title, health chip, command palette, more features menu.
+        let top_bar_fill = if self.app.theme.use_crystal_glass_backdrop {
+            Color32::TRANSPARENT
+        } else {
+            win_bg
+        };
+        let top_bar_margin = if cfg!(target_os = "windows") {
+            egui::Margin {
+                left: SPACE_MD as i8,
+                right: 4,
+                top: 4,
+                bottom: 4,
+            }
+        } else {
+            egui::Margin::symmetric(SPACE_MD as i8, SPACE_SM as i8)
+        };
         egui::Panel::top("nexus_top_toolbar")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
-                    .fill(win_bg)
-                    .inner_margin(egui::Margin::symmetric(SPACE_MD as i8, SPACE_SM as i8)),
+                    .fill(top_bar_fill)
+                    .inner_margin(top_bar_margin),
             )
             .show(ui, |ui| {
+                #[cfg(target_os = "windows")]
+                let top_drag_resp = ui.interact(
+                    ui.max_rect().expand2(Vec2::new(SPACE_MD, 4.0)),
+                    ui.scope_id().with("nexus_top_toolbar_drag"),
+                    egui::Sense::click_and_drag(),
+                );
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Nexus System Monitor")
@@ -3482,7 +4191,76 @@ impl GuiApp {
                     );
                     ui.add_space(SPACE_SM);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Overflow menu (rightmost): quick toggles only.
+                        #[cfg(target_os = "windows")]
+                        {
+                            let prev_gap = ui.spacing().item_spacing.x;
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let is_maximized =
+                                self.window.as_ref().is_some_and(|w| w.is_maximized());
+                            let close_tip = if self.tray.is_some() && self.auto_exit_ms.is_none() {
+                                "Close to tray"
+                            } else {
+                                "Close"
+                            };
+                            let close_resp = draw_windows_caption_button(
+                                ui,
+                                WindowsCaptionKind::Close,
+                                active_dark,
+                            )
+                            .on_hover_text(close_tip);
+                            let max_resp = draw_windows_caption_button(
+                                ui,
+                                WindowsCaptionKind::Maximize {
+                                    maximized: is_maximized,
+                                },
+                                active_dark,
+                            )
+                            .on_hover_text(if is_maximized { "Restore" } else { "Maximize" });
+                            let min_resp = draw_windows_caption_button(
+                                ui,
+                                WindowsCaptionKind::Minimize,
+                                active_dark,
+                            )
+                            .on_hover_text("Minimize");
+                            ui.spacing_mut().item_spacing.x = prev_gap;
+                            ui.add_space(SPACE_SM);
+
+                            let strip_rect = min_resp.rect.union(close_resp.rect);
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(
+                                    egui::Id::unique("nexus_win_caption_rect"),
+                                    strip_rect,
+                                );
+                            });
+
+                            if min_resp.clicked()
+                                && let Some(win) = &self.window
+                            {
+                                win.set_minimized(true);
+                            }
+                            if max_resp.clicked()
+                                && let Some(win) = &self.window
+                            {
+                                win.set_maximized(!win.is_maximized());
+                            }
+                            if close_resp.clicked() {
+                                if self.tray.is_some() && self.auto_exit_ms.is_none() {
+                                    let win_opt = self.window.clone();
+                                    self.save_preferences();
+                                    self.window_visible = false;
+                                    self.hidden_since = Some(Instant::now());
+                                    self.hidden_trimmed = false;
+                                    self.sync_cadence_lease();
+                                    if let Some(win) = win_opt {
+                                        win.set_visible(false);
+                                    }
+                                } else if self.quit_allowed() {
+                                    self.pending_quit = true;
+                                }
+                            }
+                        }
+
+                        // Overflow menu (rightmost on macOS/Linux, left of caption buttons on Windows): quick toggles only.
                         ui.menu_button("More Features", |ui| {
                             let gm_label = if self.gaming_mode.active {
                                 "Gaming Mode: ON"
@@ -3574,6 +4352,17 @@ impl GuiApp {
                         }
                     });
                 });
+                #[cfg(target_os = "windows")]
+                if let Some(win) = &self.window {
+                    if top_drag_resp.double_clicked_by(egui::PointerButton::Primary) {
+                        win.set_maximized(!win.is_maximized());
+                    } else if top_drag_resp.drag_started_by(egui::PointerButton::Primary)
+                        && win_resize_dir.is_none()
+                        && !ui.ctx().any_popup_open()
+                    {
+                        let _ = win.drag_window();
+                    }
+                }
             });
 
         // Quiet Bottom Health Strip
@@ -3605,15 +4394,29 @@ impl GuiApp {
             });
 
         // Left 4-Section Grouped macOS Sidebar (navigation + pinned bottom footer)
+        let sidebar_alpha = if self.app.theme.use_crystal_glass_backdrop {
+            (crate::theme::glass_bar_wash(active_dark, self.app.theme.nexusglass_surface_wash)
+                * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        } else {
+            255
+        };
         let sidebar_rgb = self
             .app
             .theme
             .apply_display_saturation(meta.sidebar_bg_srgb);
-        let sidebar_fill = if self.app.theme.display_mode == DisplayMode::Color {
+        let sidebar_base = if self.app.theme.display_mode == DisplayMode::Color {
             srgb_to_color32(sidebar_rgb)
         } else {
             win_bg
         };
+        let sidebar_fill = Color32::from_rgba_unmultiplied(
+            sidebar_base.r(),
+            sidebar_base.g(),
+            sidebar_base.b(),
+            sidebar_alpha,
+        );
         let mut page_click: Option<crate::pages::model::PageId> = None;
         let mut sidebar_action: Option<PageMenuAction> = None;
         egui::Panel::left("nexus_sidebar")
@@ -4204,10 +5007,26 @@ impl GuiApp {
             }
         }
 
+        if view_at_frame_start == GuiView::Dest(Destination::DiskSpace)
+            && self.active_view != GuiView::Dest(Destination::DiskSpace)
+        {
+            self.treemap_rects.clear();
+            self.treemap_rects.shrink_to_fit();
+            self.treemap_last_size = None;
+        }
+
         self.sync_cadence_lease();
 
         if prefs_dirty {
             self.save_preferences();
+        }
+
+        #[cfg(target_os = "windows")]
+        if let Some(dir) = win_resize_dir
+            && !ui.ctx().egui_is_using_pointer()
+            && !ui.ctx().any_popup_open()
+        {
+            ui.ctx().set_cursor_icon(windows_resize_cursor(dir));
         }
     }
 
@@ -7832,6 +8651,7 @@ impl GuiApp {
                                         if id == app.active_page {
                                             app.refresh_page_view(true);
                                         }
+                                        app.prune_page_histories_at(Instant::now());
                                     }
                                     Err(e) => app.report_page_action_error(e),
                                 }
@@ -7872,6 +8692,7 @@ impl GuiApp {
                                         }
                                         app.page_action_error = None;
                                         app.ensure_active_page_visible();
+                                        app.prune_page_histories_at(Instant::now());
                                     }
                                     Err(e) => app.report_page_action_error(e),
                                 }
@@ -8236,21 +9057,21 @@ impl GuiApp {
                 let mut series_owned: Vec<(String, Color32, &CompressedHistoryGraph)> = Vec::new();
                 for (i, (sp, lbl)) in expanded.iter().enumerate() {
                     let key = sp.as_path_string();
-                    if let Some(g) = self.sensor_histories.get(key.as_str()) {
+                    if let Some(entry) = self.sensor_histories.get(key.as_str()) {
                         let col = self.sensor_accent(tile, sp, i, accent);
                         let name = if expanded.len() == 1 {
                             tile.title.to_string()
                         } else {
                             lbl.to_string()
                         };
-                        series_owned.push((name, col, g));
+                        series_owned.push((name, col, &entry.graph));
                     }
                 }
                 if series_owned.is_empty() {
                     let fallback = self
                         .tile_histories
                         .get(&tile.id)
-                        .unwrap_or(&self.app.cpu_history);
+                        .map_or(&self.app.cpu_history, |e| &e.graph);
                     series_owned.push((tile.title.to_string(), accent, fallback));
                 }
                 let series_refs: Vec<(&str, Color32, &CompressedHistoryGraph)> = series_owned
@@ -14168,6 +14989,55 @@ impl ApplicationHandler<UserEvent> for GuiApp {
             // Reset expired WaitUntil immediately so winit does not spin at 100% CPU
             // re-emitting ResumeTimeReached before RedrawRequested is dispatched.
             event_loop.set_control_flow(ControlFlow::Wait);
+            let now = Instant::now();
+            let egui_due = self.next_egui_repaint_at.is_some_and(|d| now >= d);
+            if self.backdrop_poll_only && !egui_due && self.popout_window.is_none() {
+                if self.window_visible
+                    && let Some(w) = &self.window
+                {
+                    let mut redraw = false;
+                    if self.app.theme.use_crystal_glass_backdrop
+                        && !(self.app.theme.nexusglass_freeze_behind && !w.has_focus())
+                        && let Ok(handle) = w.window_handle()
+                    {
+                        let prev_rev = self.latest_backdrop_frame.as_ref().map(|f| f.revision);
+                        let next_frame = self.glass_controller.poll_backdrop_frame(
+                            handle,
+                            true,
+                            self.app.theme.nexusglass_freeze_behind,
+                            w.has_focus(),
+                        );
+                        let next_kind = self.glass_controller.kind();
+                        let next_rev = next_frame.as_ref().map(|f| f.revision);
+                        if next_rev != prev_rev || next_kind != self.app.theme.glass_backend {
+                            self.latest_backdrop_frame = next_frame;
+                            self.app.theme.glass_backend = next_kind;
+                            redraw = true;
+                        }
+                    }
+                    if redraw {
+                        self.backdrop_poll_only = false;
+                        self.next_egui_repaint_at = None;
+                        w.request_redraw();
+                    } else if self.app.theme.use_crystal_glass_backdrop
+                        && !(self.app.theme.nexusglass_freeze_behind && !w.has_focus())
+                    {
+                        let poll_ms = if w.has_focus() { 16 } else { 50 };
+                        let next = now + Duration::from_millis(poll_ms);
+                        let target = self.next_egui_repaint_at.map_or(next, |d| d.min(next));
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(target));
+                    } else {
+                        self.backdrop_poll_only = false;
+                        self.next_egui_repaint_at = None;
+                    }
+                } else {
+                    self.backdrop_poll_only = false;
+                    self.next_egui_repaint_at = None;
+                }
+                return;
+            }
+            self.backdrop_poll_only = false;
+            self.next_egui_repaint_at = None;
             if self.window_visible
                 && let Some(w) = &self.window
             {
@@ -14188,11 +15058,19 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 "Nexus System Monitor (v{})",
                 env!("CARGO_PKG_VERSION")
             ))
+            .with_transparent(true)
             .with_inner_size(LogicalSize::new(
                 f64::from(self.window_size.0),
                 f64::from(self.window_size.1),
             ))
             .with_window_icon(load_winit_window_icon());
+        #[cfg(target_os = "windows")]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs
+                .with_decorations(false)
+                .with_no_redirection_bitmap(true)
+        };
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -14220,6 +15098,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         .ok_or_else(|| "No wgpu adapter found".to_string())
                 }));
             }
+            self.main_surface_transparent = false;
             self.painter = self.tokio_rt.block_on(Painter::new(
                 self.egui_ctx.clone(),
                 fallback_cfg,
@@ -14237,6 +15116,17 @@ impl ApplicationHandler<UserEvent> for GuiApp {
         if let Some(rs) = self.painter.render_state() {
             self.target_format = rs.target_format;
         }
+
+        let meta = self.app.theme.active_preset_metadata();
+        let is_dark = meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
+        let glass_on = self.app.theme.use_crystal_glass_backdrop;
+        #[cfg(target_os = "macos")]
+        window.set_transparent(glass_on);
+        if let Ok(handle) = window.window_handle() {
+            self.app.theme.glass_backend =
+                self.glass_controller.apply(handle, glass_on, is_dark, 10.0);
+        }
+        self.last_glass_applied = Some((glass_on, is_dark));
 
         let max_tex_side = self.painter.max_texture_side();
         let egui_state = egui_winit::State::new(
@@ -14259,6 +15149,15 @@ impl ApplicationHandler<UserEvent> for GuiApp {
             UserEvent::SnapshotReady => {
                 self.ingest_latest_snapshot();
                 self.flush_popout_pos_if_dirty();
+                if !self.window_visible
+                    && !self.show_popout_overlay
+                    && self.popout_window.is_none()
+                    && self
+                        .hidden_since
+                        .is_some_and(|t| !self.hidden_trimmed && t.elapsed() >= Duration::from_secs(20))
+                {
+                    self.evict_hidden_view_caches();
+                }
                 if self.window_visible
                     && let Some(w) = &self.window
                 {
@@ -14441,6 +15340,8 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 if self.tray.is_some() && self.auto_exit_ms.is_none() {
                     self.save_preferences();
                     self.window_visible = false;
+                    self.hidden_since = Some(Instant::now());
+                    self.hidden_trimmed = false;
                     self.sync_cadence_lease();
                     window.set_visible(false);
                     if let Some(pop_win) = &self.popout_window {
@@ -14463,6 +15364,11 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 }
                 if let Some(pop_win) = &self.popout_window {
                     pop_win.request_redraw();
+                }
+            }
+            WindowEvent::Moved(_) | WindowEvent::Focused(_) => {
+                if self.app.theme.use_crystal_glass_backdrop && self.window_visible {
+                    window.request_redraw();
                 }
             }
             WindowEvent::Resized(phys_size) => {
@@ -14616,10 +15522,25 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 let primitives = self
                     .egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
+                let clear_color = if self.app.theme.use_crystal_glass_backdrop
+                    && self.main_surface_transparent
+                    && !self.screensaver_active
+                {
+                    [0.0, 0.0, 0.0, 0.0]
+                } else if let Some((_, _, win_bg)) = &self.cached_theme_state {
+                    [
+                        f32::from(win_bg.r()) / 255.0,
+                        f32::from(win_bg.g()) / 255.0,
+                        f32::from(win_bg.b()) / 255.0,
+                        1.0,
+                    ]
+                } else {
+                    [0.04, 0.05, 0.07, 1.0]
+                };
                 let _ = self.painter.paint_and_update_textures(
                     ViewportId::ROOT,
                     full_output.pixels_per_point,
-                    [0.04, 0.05, 0.07, 1.0],
+                    clear_color,
                     &primitives,
                     &mut full_output.textures_delta,
                     screenshot_callbacks,
@@ -14685,6 +15606,8 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         || self.trace_player.as_ref().is_some_and(|p| p.playing);
 
                     if needs_continuous_60hz {
+                        self.backdrop_poll_only = false;
+                        self.next_egui_repaint_at = None;
                         let pace_ms = if self.app.theme.high_frequency_visuals {
                             16
                         } else {
@@ -14703,19 +15626,50 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         // Graph catch-up or interactive animations use WaitUntil(deadline);
                         // otherwise sleep in ControlFlow::Wait until SnapshotReady or input arrives.
                         const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(4);
+                        let poll_windows_capture = cfg!(target_os = "windows")
+                            && self.app.theme.use_crystal_glass_backdrop
+                            && !(self.app.theme.nexusglass_freeze_behind && !window.has_focus())
+                            && (self.app.theme.glass_backend
+                                == nexus_glass::GlassBackendKind::WindowsCapture
+                                || self.latest_backdrop_frame.is_some()
+                                || self.frame_count < 15);
+                        let poll_ms = if window.has_focus() { 16 } else { 50 };
+                        let now = Instant::now();
                         if root_repaint_delay <= Duration::from_secs(60) {
                             let wait_dur = root_repaint_delay.max(MIN_FRAME_INTERVAL);
                             let deadline = self.last_frame_start + wait_dur;
-                            if deadline <= Instant::now() {
+                            if deadline <= now {
+                                self.backdrop_poll_only = false;
+                                self.next_egui_repaint_at = None;
                                 window.request_redraw();
                                 event_loop.set_control_flow(ControlFlow::Wait);
+                            } else if poll_windows_capture
+                                && deadline > now + Duration::from_millis(poll_ms)
+                            {
+                                self.backdrop_poll_only = true;
+                                self.next_egui_repaint_at = Some(deadline);
+                                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                                    now + Duration::from_millis(poll_ms),
+                                ));
                             } else {
+                                self.backdrop_poll_only = false;
+                                self.next_egui_repaint_at = None;
                                 event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
                             }
                         } else if let Some(limit_ms) = self.auto_exit_ms {
+                            self.backdrop_poll_only = false;
+                            self.next_egui_repaint_at = None;
                             let exit_at = self.start_instant + Duration::from_millis(limit_ms);
                             event_loop.set_control_flow(ControlFlow::WaitUntil(exit_at));
+                        } else if poll_windows_capture {
+                            self.backdrop_poll_only = true;
+                            self.next_egui_repaint_at = None;
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                                now + Duration::from_millis(poll_ms),
+                            ));
                         } else {
+                            self.backdrop_poll_only = false;
+                            self.next_egui_repaint_at = None;
                             event_loop.set_control_flow(ControlFlow::Wait);
                         }
                     }
@@ -14835,6 +15789,8 @@ impl GuiApp {
             return;
         }
         self.shutdown_done = true;
+        self.glass_controller.shutdown();
+        self.latest_backdrop_frame = None;
         self.popout_pos_dirty_at = None;
         self.save_preferences();
         if self.trace_recorder.is_recording() {
@@ -16660,199 +17616,317 @@ fn draw_chrome_controls(
     popout_active: bool,
     accent: Color32,
 ) -> (bool, Vec<ChromeAction>) {
+    use crate::liquid::{
+        SettingsIcon, consume_row_highlight, draw_hairline, liquid_slider, liquid_toggle,
+        settings_group_card, settings_group_header, settings_item_row,
+    };
+
     let mut dirty = false;
     let mut actions = Vec::new();
-    hig_card(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        hig_card_header(
+    let is_glass = theme.use_crystal_glass_backdrop;
+    let ctx = ui.ctx().clone();
+
+    settings_group_card(ui, |ui| {
+        settings_group_header(
             ui,
+            SettingsIcon::Popout,
             "Display & Telemetry Cadence",
             "Configure display tint, VFD phosphor color, telemetry refresh cadence, and Gaming Mode.",
             accent,
+            |_| {},
         );
         let is_tint = !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
-        settings_row(ui, "Display Mode", |ui| {
-            if ui
-                .selectable_label(theme.display_mode == DisplayMode::Color, "Color")
-                .on_hover_text("Use full-color Crystal Glass theme palette")
-                .clicked()
-            {
-                theme.display_mode = DisplayMode::Color;
-                dirty = true;
-            }
-            if ui
-                .selectable_label(theme.display_mode == DisplayMode::Mono, "Mono")
-                .on_hover_text("Desaturate display to neutral monochrome")
-                .clicked()
-            {
-                theme.display_mode = DisplayMode::Mono;
-                dirty = true;
-            }
-            if ui
-                .selectable_label(is_tint, "Tint")
-                .on_hover_text("Apply phosphor monochrome color tint")
-                .clicked()
-            {
-                theme.display_mode = *last_tint_mode;
-                dirty = true;
-            }
-            if is_tint {
-                egui::ComboBox::from_id_salt("settings_tint_picker")
-                    .selected_text(theme.display_mode.title())
-                    .show_ui(ui, |ui| {
-                        for tint in [
-                            DisplayMode::Green,
-                            DisplayMode::Amber,
-                            DisplayMode::Blue,
-                            DisplayMode::Red,
-                            DisplayMode::Purple,
-                        ] {
-                            if ui
-                                .selectable_value(&mut theme.display_mode, tint, tint.title())
-                                .changed()
-                            {
-                                *last_tint_mode = tint;
-                                dirty = true;
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Choose phosphor tint hue");
-            }
-        });
-        settings_row(ui, "VFD Color", |ui| {
-            for (vc, label) in [
-                (VfdTextColor::Automatic, "Auto"),
-                (VfdTextColor::Amber, "Amber"),
-                (VfdTextColor::Green, "Green"),
-                (VfdTextColor::Blue, "Cyan"),
-            ] {
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.display_mode");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Appearance),
+            "Display Mode",
+            Some("Use full-color palette, monochrome, or phosphor tint."),
+            hl,
+            scr,
+            accent,
+            |ui| {
                 if ui
-                    .selectable_label(theme.vfd_text_color == vc, label)
-                    .on_hover_text("Set VFD instrument phosphor color")
+                    .selectable_label(theme.display_mode == DisplayMode::Color, "Color")
+                    .on_hover_text("Use full-color Crystal Glass theme palette")
                     .clicked()
                 {
-                    theme.vfd_text_color = vc;
+                    theme.display_mode = DisplayMode::Color;
                     dirty = true;
                 }
-            }
-        });
-        settings_row(ui, "Refresh Rate", |ui| {
-            for (ms, label, tip) in [
-                (250u64, "4Hz", "Fast telemetry sampling (250 ms)"),
-                (500, "2Hz", "Normal telemetry sampling (500 ms)"),
-                (1000, "1Hz", "Low-overhead telemetry sampling (1000 ms)"),
-                (2000, "0.5Hz", "Eco telemetry sampling (2000 ms)"),
-            ] {
                 if ui
-                    .selectable_label(rate_ms == ms, label)
-                    .on_hover_text(tip)
+                    .selectable_label(theme.display_mode == DisplayMode::Mono, "Mono")
+                    .on_hover_text("Desaturate display to neutral monochrome")
                     .clicked()
                 {
-                    actions.push(ChromeAction::SetRate(ms));
+                    theme.display_mode = DisplayMode::Mono;
+                    dirty = true;
                 }
-            }
-        });
-        settings_row(ui, "Gaming Mode", |ui| {
-            let label = if gaming_active { "Turn off" } else { "Turn on" };
-            if ui
-                .button(label)
-                .on_hover_text(
-                    "Gaming Mode: pause background shaders and throttle background hogs for maximum frame rate",
-                )
-                .clicked()
-            {
-                actions.push(ChromeAction::ToggleGaming);
-            }
-        });
+                if ui
+                    .selectable_label(is_tint, "Tint")
+                    .on_hover_text("Apply phosphor monochrome color tint")
+                    .clicked()
+                {
+                    theme.display_mode = *last_tint_mode;
+                    dirty = true;
+                }
+                if is_tint {
+                    egui::ComboBox::from_id_salt("settings_tint_picker")
+                        .selected_text(theme.display_mode.title())
+                        .show_ui(ui, |ui| {
+                            for tint in [
+                                DisplayMode::Green,
+                                DisplayMode::Amber,
+                                DisplayMode::Blue,
+                                DisplayMode::Red,
+                                DisplayMode::Purple,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut theme.display_mode, tint, tint.title())
+                                    .changed()
+                                {
+                                    *last_tint_mode = tint;
+                                    dirty = true;
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Choose phosphor tint hue");
+                }
+            },
+        );
+        draw_hairline(ui);
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.vfd_color");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Bloom),
+            "VFD Color",
+            Some("Set VFD instrument phosphor color."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                for (vc, label) in [
+                    (VfdTextColor::Automatic, "Auto"),
+                    (VfdTextColor::Amber, "Amber"),
+                    (VfdTextColor::Green, "Green"),
+                    (VfdTextColor::Blue, "Cyan"),
+                ] {
+                    if ui
+                        .selectable_label(theme.vfd_text_color == vc, label)
+                        .on_hover_text("Set VFD instrument phosphor color")
+                        .clicked()
+                    {
+                        theme.vfd_text_color = vc;
+                        dirty = true;
+                    }
+                }
+            },
+        );
+        draw_hairline(ui);
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.refresh_rate");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Speed),
+            "Refresh Rate",
+            Some("Telemetry sampling cadence."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                for (ms, label, tip) in [
+                    (250u64, "4Hz", "Fast telemetry sampling (250 ms)"),
+                    (500, "2Hz", "Normal telemetry sampling (500 ms)"),
+                    (1000, "1Hz", "Low-overhead telemetry sampling (1000 ms)"),
+                    (2000, "0.5Hz", "Eco telemetry sampling (2000 ms)"),
+                ] {
+                    if ui
+                        .selectable_label(rate_ms == ms, label)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        actions.push(ChromeAction::SetRate(ms));
+                    }
+                }
+            },
+        );
+        draw_hairline(ui);
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.gaming_mode");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Speed),
+            "Gaming Mode",
+            Some("Pause background shaders and throttle background hogs for maximum frame rate."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                let label = if gaming_active { "Turn off" } else { "Turn on" };
+                if ui
+                    .button(label)
+                    .on_hover_text(
+                        "Gaming Mode: pause background shaders and throttle background hogs for maximum frame rate",
+                    )
+                    .clicked()
+                {
+                    actions.push(ChromeAction::ToggleGaming);
+                }
+            },
+        );
     });
 
     ui.add_space(SPACE_SM);
 
-    hig_card(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        hig_card_header(
+    settings_group_card(ui, |ui| {
+        settings_group_header(
             ui,
+            SettingsIcon::Popout,
             "Popout Mini-Monitor",
             "Configure the floating .nexusskin desktop mini-monitor window, skin, opacity, and placement.",
             accent,
+            |_| {},
         );
-        settings_row(ui, "Popout Window", |ui| {
-            let toggle_lbl = if popout_active {
-                "Dock Popout (On Desktop)"
-            } else {
-                "Launch Popout Window"
-            };
-            if ui
-                .button(toggle_lbl)
-                .on_hover_text(
-                    "Open or close the independent floating .nexusskin desktop mini-monitor window",
-                )
-                .clicked()
-            {
-                actions.push(ChromeAction::TogglePopout);
-            }
-        });
-        settings_row(ui, "Popout Skin", |ui| {
-            let cur_skin_label = popout_skin_short_label(theme.active_skin_id.as_str());
-            egui::ComboBox::from_id_salt("settings_popout_skin_combo")
-                .selected_text(cur_skin_label)
-                .show_ui(ui, |ui| {
-                    for (skin_id, skin_label) in [
-                        ("com.nexus.console", "Console (Default)"),
-                        ("com.nexus.traces", "Traces (Graphs)"),
-                        ("winamp", "Winamp (Positional)"),
-                        ("mediaPlayer", "Media Player"),
-                        ("com.nexus.wintaskman", "Win2000 Task Manager"),
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.window");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Popout),
+            "Popout Window",
+            Some("Open or close the independent floating .nexusskin mini-monitor."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                let toggle_lbl = if popout_active {
+                    "Dock Popout (On Desktop)"
+                } else {
+                    "Launch Popout Window"
+                };
+                if ui
+                    .button(toggle_lbl)
+                    .on_hover_text(
+                        "Open or close the independent floating .nexusskin desktop mini-monitor window",
+                    )
+                    .clicked()
+                {
+                    actions.push(ChromeAction::TogglePopout);
+                }
+            },
+        );
+        draw_hairline(ui);
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.skin");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Appearance),
+            "Popout Skin",
+            Some("Choose .nexusskin faceplate style."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                let cur_skin_label = popout_skin_short_label(theme.active_skin_id.as_str());
+                egui::ComboBox::from_id_salt("settings_popout_skin_combo")
+                    .selected_text(cur_skin_label)
+                    .show_ui(ui, |ui| {
+                        for (skin_id, skin_label) in [
+                            ("com.nexus.console", "Console (Default)"),
+                            ("com.nexus.traces", "Traces (Graphs)"),
+                            ("winamp", "Winamp (Positional)"),
+                            ("mediaPlayer", "Media Player"),
+                            ("com.nexus.wintaskman", "Win2000 Task Manager"),
+                        ] {
+                            if ui
+                                .selectable_label(
+                                    theme.active_skin_id.as_str() == skin_id,
+                                    skin_label,
+                                )
+                                .clicked()
+                            {
+                                theme.active_skin_id = CompactString::from(skin_id);
+                                dirty = true;
+                            }
+                        }
+                    });
+            },
+        );
+        if popout_active {
+            draw_hairline(ui);
+            settings_item_row(
+                ui,
+                Some(SettingsIcon::Popout),
+                "Window Level",
+                Some("Stacking level of the floating mini-monitor window."),
+                0.0,
+                false,
+                accent,
+                |ui| {
+                    for (pm, lbl) in [
+                        (PopoutMode::TopMost, "TopMost"),
+                        (PopoutMode::Normal, "Normal"),
+                        (PopoutMode::Desktop, "Desktop"),
                     ] {
-                        if ui
-                            .selectable_label(theme.active_skin_id.as_str() == skin_id, skin_label)
-                            .clicked()
-                        {
-                            theme.active_skin_id = CompactString::from(skin_id);
+                        if ui.selectable_label(theme.popout_mode == pm, lbl).clicked() {
+                            theme.popout_mode = pm;
                             dirty = true;
                         }
                     }
-                });
-        });
-        if popout_active {
-            settings_row(ui, "Window Level", |ui| {
-                for (pm, lbl) in [
-                    (PopoutMode::TopMost, "TopMost"),
-                    (PopoutMode::Normal, "Normal"),
-                    (PopoutMode::Desktop, "Desktop"),
-                ] {
-                    if ui.selectable_label(theme.popout_mode == pm, lbl).clicked() {
-                        theme.popout_mode = pm;
-                        dirty = true;
-                    }
-                }
-            });
+                },
+            );
         }
-        settings_row(ui, "Popout Opacity", |ui| {
-            if ui
-                .add(egui::Slider::new(&mut theme.popout_opacity, 0.20..=1.0).fixed_decimals(2))
-                .changed()
-            {
-                dirty = true;
-            }
-        });
-        settings_row(ui, "Full Opacity on Hover", |ui| {
-            if ui.checkbox(&mut theme.popout_opaque_on_hover, "").changed() {
-                dirty = true;
-            }
-        });
-        settings_row(ui, "Default Placement", |ui| {
-            if ui
-                .button("Reset Popout Position")
-                .on_hover_text(
-                    "Move the floating desktop mini-monitor back to its default screen position",
-                )
-                .clicked()
-            {
-                actions.push(ChromeAction::ResetPopoutPosition);
-            }
-        });
+        draw_hairline(ui);
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.opacity");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Sliders),
+            "Popout Opacity",
+            Some("Transparency of the floating mini-monitor."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                if liquid_slider(ui, &mut theme.popout_opacity, 0.20..=1.0, "", is_glass).changed()
+                {
+                    dirty = true;
+                }
+            },
+        );
+        draw_hairline(ui);
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.hover_opaque");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Popout),
+            "Full Opacity on Hover",
+            Some("Restore 100% opacity when the pointer hovers the mini-monitor."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                if liquid_toggle(ui, &mut theme.popout_opaque_on_hover, is_glass).changed() {
+                    dirty = true;
+                }
+            },
+        );
+        draw_hairline(ui);
+        let (hl, scr) = consume_row_highlight(&ctx, "pop.reset_pos");
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Popout),
+            "Default Placement",
+            Some("Move the floating mini-monitor back to its default screen position."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                if ui
+                    .button("Reset Popout Position")
+                    .on_hover_text(
+                        "Move the floating desktop mini-monitor back to its default screen position",
+                    )
+                    .clicked()
+                {
+                    actions.push(ChromeAction::ResetPopoutPosition);
+                }
+            },
+        );
     });
 
     (dirty, actions)
@@ -16867,43 +17941,80 @@ fn draw_watchdog_rules_card(
     new_rule_cpu_threshold: &mut f64,
     accent: Color32,
 ) -> bool {
+    use crate::liquid::{
+        SettingsIcon, consume_row_highlight, draw_hairline, liquid_slider, settings_group_card,
+        settings_group_header, settings_item_row,
+    };
+
     let mut rules_changed = false;
-    hig_card(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        hig_card_header(
+    let ctx = ui.ctx().clone();
+    let (hl, scr) = consume_row_highlight(&ctx, "auto.watchdog");
+    settings_group_card(ui, |ui| {
+        settings_group_header(
             ui,
+            SettingsIcon::Shield,
             "Watchdog Rules",
             "Create persistent process patterns that automatically adjust priority or trigger alerts.",
             accent,
+            |_| {},
         );
-        settings_row(ui, "Process Pattern", |ui| {
-            let w = (ui.available_width() * 0.45).clamp(150.0, 220.0);
-            ui.add(
-                egui::TextEdit::singleline(new_rule_pattern)
-                    .hint_text("e.g. mdworker, node, python")
-                    .desired_width(w),
-            );
-        });
-        settings_row(ui, "CPU % Threshold", |ui| {
-            ui.add(egui::Slider::new(new_rule_cpu_threshold, 0.5..=95.0).fixed_decimals(1));
-        });
-        settings_row(ui, "Save Watchdog Rule", |ui| {
-            let can_add = !new_rule_pattern.trim().is_empty();
-            if ui
-                .add_enabled(can_add, egui::Button::new("Add Rule & Persist"))
-                .clicked()
-            {
-                let id = format!("rule.{}", rules_engine.rules.len() + 1);
-                rules_engine.add_rule(ProcessRule {
-                    id: CompactString::from(id),
-                    process_pattern: CompactString::from(new_rule_pattern.trim()),
-                    cpu_percent_threshold: Some(*new_rule_cpu_threshold),
-                    target_priority: Some(10),
-                    ..Default::default()
-                });
-                rules_changed = true;
-            }
-        });
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Search),
+            "Process Pattern",
+            Some("Glob pattern matching process names."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                let w = (ui.available_width() - 8.0).clamp(120.0, 220.0);
+                ui.add(
+                    egui::TextEdit::singleline(new_rule_pattern)
+                        .hint_text("e.g. mdworker, node, python")
+                        .desired_width(w),
+                );
+            },
+        );
+        draw_hairline(ui);
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Sliders),
+            "CPU % Threshold",
+            Some("Trigger rule when matching process exceeds this CPU share."),
+            0.0,
+            false,
+            accent,
+            |ui| {
+                liquid_slider(ui, new_rule_cpu_threshold, 0.5..=95.0, "%", true);
+            },
+        );
+        draw_hairline(ui);
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Shield),
+            "Save Watchdog Rule",
+            Some("Persist pattern into automation rules."),
+            0.0,
+            false,
+            accent,
+            |ui| {
+                let can_add = !new_rule_pattern.trim().is_empty();
+                if ui
+                    .add_enabled(can_add, egui::Button::new("Add Rule & Persist"))
+                    .clicked()
+                {
+                    let id = format!("rule.{}", rules_engine.rules.len() + 1);
+                    rules_engine.add_rule(ProcessRule {
+                        id: CompactString::from(id),
+                        process_pattern: CompactString::from(new_rule_pattern.trim()),
+                        cpu_percent_threshold: Some(*new_rule_cpu_threshold),
+                        target_priority: Some(10),
+                        ..Default::default()
+                    });
+                    rules_changed = true;
+                }
+            },
+        );
         ui.add_space(SPACE_XS);
         let events = rules_engine.evaluate_snapshot(snapshot, now_unix_ms());
         let reclaim_candidates = mem_reclaim.candidates(snapshot, 5);
@@ -16945,26 +18056,43 @@ fn draw_watchdog_rules_card(
 }
 
 fn draw_confirmations_card(ui: &mut egui::Ui, skips_set: bool, accent: Color32) -> bool {
+    use crate::liquid::{
+        SettingsIcon, consume_row_highlight, settings_group_card, settings_group_header,
+        settings_item_row,
+    };
+
     let mut reset_clicked = false;
-    hig_card(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        hig_card_header(
+    let ctx = ui.ctx().clone();
+    let (hl, scr) = consume_row_highlight(&ctx, "auto.confirmations");
+    settings_group_card(ui, |ui| {
+        settings_group_header(
             ui,
+            SettingsIcon::Shield,
             "Safety & Confirmations",
             "Restore confirmation prompts for Quit, Force Quit, Suspend, Resume, and Set Priority.",
             accent,
+            |_| {},
         );
-        settings_row(ui, "Process Action Confirmations", |ui| {
-            if ui
-                .add_enabled(skips_set, egui::Button::new("Reset Confirmations"))
-                .on_hover_text(
-                    "Ask for confirmation again before Quit, Force Quit, Suspend, Resume and Set Priority",
-                )
-                .clicked()
-            {
-                reset_clicked = true;
-            }
-        });
+        settings_item_row(
+            ui,
+            Some(SettingsIcon::Shield),
+            "Process Action Confirmations",
+            Some("Ask before terminating, suspending, or reprioritizing processes."),
+            hl,
+            scr,
+            accent,
+            |ui| {
+                if ui
+                    .add_enabled(skips_set, egui::Button::new("Reset Confirmations"))
+                    .on_hover_text(
+                        "Ask for confirmation again before Quit, Force Quit, Suspend, Resume and Set Priority",
+                    )
+                    .clicked()
+                {
+                    reset_clicked = true;
+                }
+            },
+        );
     });
     reset_clicked
 }
@@ -17035,6 +18163,139 @@ fn top_cpu_indices(processes: &[ProcessSnapshot], limit: usize) -> Vec<usize> {
     }
     indices.sort_by(cmp);
     indices
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsCaptionKind {
+    Minimize,
+    Maximize { maximized: bool },
+    Close,
+}
+
+#[cfg(target_os = "windows")]
+fn windows_border_resize_direction(
+    pos: Pos2,
+    rect: Rect,
+    border: f32,
+) -> Option<winit::window::ResizeDirection> {
+    let left = pos.x - rect.left() <= border;
+    let right = rect.right() - pos.x <= border;
+    let top = pos.y - rect.top() <= border;
+    let bottom = rect.bottom() - pos.y <= border;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(winit::window::ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(winit::window::ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(winit::window::ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(winit::window::ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(winit::window::ResizeDirection::West),
+        (_, true, _, _) => Some(winit::window::ResizeDirection::East),
+        (_, _, true, _) => Some(winit::window::ResizeDirection::North),
+        (_, _, _, true) => Some(winit::window::ResizeDirection::South),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_resize_cursor(dir: winit::window::ResizeDirection) -> egui::CursorIcon {
+    use winit::window::ResizeDirection;
+    match dir {
+        ResizeDirection::West | ResizeDirection::East => egui::CursorIcon::ResizeHorizontal,
+        ResizeDirection::North | ResizeDirection::South => egui::CursorIcon::ResizeVertical,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn draw_windows_caption_button(
+    ui: &mut egui::Ui,
+    kind: WindowsCaptionKind,
+    dark_mode: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 28.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = match kind {
+            WindowsCaptionKind::Close => {
+                if pressed {
+                    Color32::from_rgba_unmultiplied(196, 43, 43, 235)
+                } else if hovered {
+                    Color32::from_rgba_unmultiplied(220, 58, 58, 210)
+                } else {
+                    Color32::TRANSPARENT
+                }
+            }
+            WindowsCaptionKind::Minimize | WindowsCaptionKind::Maximize { .. } => {
+                if pressed {
+                    if dark_mode {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 30)
+                    }
+                } else if hovered {
+                    if dark_mode {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 18)
+                    }
+                } else {
+                    Color32::TRANSPARENT
+                }
+            }
+        };
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(4), fill);
+        }
+
+        let icon_col = if matches!(kind, WindowsCaptionKind::Close) && (hovered || pressed) {
+            Color32::WHITE
+        } else if hovered || pressed {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        let stroke = Stroke::new(1.25, icon_col);
+        let c = rect.center();
+        match kind {
+            WindowsCaptionKind::Minimize => {
+                painter.line_segment(
+                    [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
+                    stroke,
+                );
+            }
+            WindowsCaptionKind::Maximize { maximized: false } => {
+                let sq = Rect::from_center_size(c, Vec2::splat(9.0));
+                painter.rect_stroke(sq, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
+            }
+            WindowsCaptionKind::Maximize { maximized: true } => {
+                let front =
+                    Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 2.5), Vec2::splat(7.0));
+                painter.rect_stroke(front, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
+                let bx0 = front.left() + 2.0;
+                let by0 = front.top() - 2.0;
+                let bx1 = front.right() + 2.0;
+                let by1 = front.bottom() - 2.0;
+                painter.line_segment([Pos2::new(bx0, by0), Pos2::new(bx0, front.top())], stroke);
+                painter.line_segment([Pos2::new(bx0, by0), Pos2::new(bx1, by0)], stroke);
+                painter.line_segment([Pos2::new(bx1, by0), Pos2::new(bx1, by1)], stroke);
+                painter.line_segment([Pos2::new(bx1, by1), Pos2::new(front.right(), by1)], stroke);
+            }
+            WindowsCaptionKind::Close => {
+                painter.line_segment(
+                    [Pos2::new(c.x - 4.5, c.y - 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x + 4.5, c.y - 4.5), Pos2::new(c.x - 4.5, c.y + 4.5)],
+                    stroke,
+                );
+            }
+        }
+    }
+    resp
 }
 
 #[cfg(test)]
@@ -17390,5 +18651,56 @@ mod menu_target_tests {
         assert!(!ProcessRowAction::ALL.contains(&ProcessRowAction::Affinity));
         #[cfg(not(target_os = "macos"))]
         assert!(ProcessRowAction::ALL.contains(&ProcessRowAction::Affinity));
+    }
+
+    #[test]
+    fn prune_history_map_respects_keep_keys_grace_and_512_cap() {
+        use std::collections::HashSet;
+
+        let t0 = Instant::now();
+        let t_now = t0 + Duration::from_secs(130);
+        let mut map: HashMap<CompactString, TrackedHistoryEntry> = HashMap::new();
+        map.insert(
+            CompactString::from("kept/old"),
+            TrackedHistoryEntry {
+                graph: CompressedHistoryGraph::new(16),
+                last_seen: t0,
+            },
+        );
+        map.insert(
+            CompactString::from("dropped/expired"),
+            TrackedHistoryEntry {
+                graph: CompressedHistoryGraph::new(16),
+                last_seen: t0,
+            },
+        );
+        map.insert(
+            CompactString::from("dropped/grace"),
+            TrackedHistoryEntry {
+                graph: CompressedHistoryGraph::new(16),
+                last_seen: t0 + Duration::from_secs(20),
+            },
+        );
+
+        let keep: HashSet<CompactString> = [CompactString::from("kept/old")].into_iter().collect();
+        prune_history_map(&mut map, &keep, t_now);
+
+        assert!(map.contains_key("kept/old"));
+        assert!(!map.contains_key("dropped/expired"));
+        assert!(map.contains_key("dropped/grace"));
+
+        // Verify 512 emergency cap
+        for i in 0..600 {
+            map.insert(
+                CompactString::from(format!("sensor/{i}")),
+                TrackedHistoryEntry {
+                    graph: CompressedHistoryGraph::new(16),
+                    last_seen: t_now,
+                },
+            );
+        }
+        prune_history_map(&mut map, &keep, t_now);
+        assert_eq!(map.len(), 512);
+        assert!(map.contains_key("kept/old"));
     }
 }

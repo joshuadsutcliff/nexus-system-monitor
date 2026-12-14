@@ -8,6 +8,13 @@ pub mod system_ops;
 /// Retains exited processes for `5,000,000,000` ns (5.0 s).
 pub const EXITED_PROCESS_RETENTION_NS: u64 = 5_000_000_000;
 
+/// Advises the OS to trim excess pages from the current process working set.
+/// Delegates to `nexus_collectors_windows::trim_process_working_set()` on Windows; no-op elsewhere.
+pub fn trim_process_working_set() {
+    #[cfg(target_os = "windows")]
+    nexus_collectors_windows::trim_process_working_set();
+}
+
 /// Parsed CPU topology across arbitrary `hw.perflevel{i}.*` tiers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuTopologySummary {

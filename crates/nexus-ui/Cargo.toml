@@ -14,6 +14,8 @@ nexus-collectors-macos.workspace = true
 nexus-disk.workspace = true
 nexus-update = { path = "../nexus-update" }
 nexus-automation.workspace = true
+nexus-glass.workspace = true
+raw-window-handle.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

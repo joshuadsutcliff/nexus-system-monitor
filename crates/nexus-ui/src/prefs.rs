@@ -42,6 +42,26 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+fn default_nexusglass_frost() -> u8 {
+    nexus_glass::NexusGlassParams::DEFAULT_FROST
+}
+
+fn default_nexusglass_tint() -> u8 {
+    nexus_glass::NexusGlassParams::DEFAULT_TINT
+}
+
+fn default_nexusglass_refraction() -> u8 {
+    nexus_glass::NexusGlassParams::DEFAULT_REFRACTION
+}
+
+fn default_nexusglass_saturation() -> u8 {
+    nexus_glass::NexusGlassParams::DEFAULT_SATURATION
+}
+
+fn default_nexusglass_surface_wash() -> u8 {
+    nexus_glass::NexusGlassParams::DEFAULT_SURFACE_WASH
+}
+
 /// Parses `workspaceProfile` through a `serde_json::Value`. Any error logs and yields `None`
 /// instead of failing the whole preferences file.
 fn lenient_workspace_profile<'de, D>(d: D) -> Result<Option<WorkspaceProfile>, D::Error>
@@ -62,8 +82,10 @@ where
 }
 
 /// The preferences schema this build writes. 4 added `density` (Edit Page spec PR 9); 5
-/// migrates legacy all-visible `app_columns` to the slim 2-column default (`App Name`, `Size`).
-pub const SCHEMA_REVISION: u32 = 5;
+/// migrates legacy all-visible `app_columns` to the slim 2-column default (`App Name`, `Size`);
+/// 6 adds NexusGlass optical tuning fields (`frost`, `tint`, `refraction`, `saturation`,
+/// `surface_wash`, `freeze_behind`).
+pub const SCHEMA_REVISION: u32 = 6;
 
 /// Persistent user configuration storing active `DisplayMode`, `VfdTextColor`, `CrystalGlassPreset`,
 /// custom preset JSON, workspace profile, `.nexusskin` selection, update cadence, text scale,
@@ -76,6 +98,27 @@ pub struct UserPreferences {
     pub vfd_text_color: VfdTextColor,
     pub glass_preset: CrystalGlassPreset,
     pub use_crystal_glass_backdrop: bool,
+    #[serde(default = "default_nexusglass_frost", alias = "hyperglassFrost")]
+    pub nexusglass_frost: u8,
+    #[serde(default = "default_nexusglass_tint", alias = "hyperglassTint")]
+    pub nexusglass_tint: u8,
+    #[serde(
+        default = "default_nexusglass_refraction",
+        alias = "hyperglassRefraction"
+    )]
+    pub nexusglass_refraction: u8,
+    #[serde(
+        default = "default_nexusglass_saturation",
+        alias = "hyperglassSaturation"
+    )]
+    pub nexusglass_saturation: u8,
+    #[serde(
+        default = "default_nexusglass_surface_wash",
+        alias = "hyperglassSurfaceWash"
+    )]
+    pub nexusglass_surface_wash: u8,
+    #[serde(default, alias = "hyperglassFreezeBehind")]
+    pub nexusglass_freeze_behind: bool,
     pub popout_mode: PopoutMode,
     pub popout_opacity: f32,
     pub popout_opaque_on_hover: bool,
@@ -146,12 +189,19 @@ pub struct UserPreferences {
 
 impl Default for UserPreferences {
     fn default() -> Self {
+        let ng = nexus_glass::NexusGlassParams::default();
         Self {
             schema_revision: SCHEMA_REVISION,
             display_mode: DisplayMode::Color,
             vfd_text_color: VfdTextColor::Automatic,
             glass_preset: CrystalGlassPreset::CrystalGlass,
             use_crystal_glass_backdrop: true,
+            nexusglass_frost: ng.frost,
+            nexusglass_tint: ng.tint,
+            nexusglass_refraction: ng.refraction,
+            nexusglass_saturation: ng.saturation,
+            nexusglass_surface_wash: ng.surface_wash,
+            nexusglass_freeze_behind: ng.freeze_behind,
             popout_mode: PopoutMode::Off,
             popout_opacity: 1.0,
             popout_opaque_on_hover: true,
@@ -290,6 +340,11 @@ impl UserPreferences {
         prefs.visual_bloom_level = prefs.visual_bloom_level.clamp(1, 11);
         prefs.text_size_percent = clamp_text_size_percent(prefs.text_size_percent);
         prefs.display_saturation = prefs.display_saturation.clamp(0.0, 1.5);
+        prefs.nexusglass_frost = prefs.nexusglass_frost.min(100);
+        prefs.nexusglass_tint = prefs.nexusglass_tint.min(100);
+        prefs.nexusglass_refraction = prefs.nexusglass_refraction.min(100);
+        prefs.nexusglass_saturation = prefs.nexusglass_saturation.min(100);
+        prefs.nexusglass_surface_wash = prefs.nexusglass_surface_wash.min(100);
         if prefs.schema_revision < 3 {
             prefs.schema_revision = 3;
             let defaults = default_process_columns();
@@ -326,7 +381,7 @@ impl UserPreferences {
             // 3 -> 4 adds `density` only (serde default Comfortable); nothing to migrate.
             prefs.schema_revision = 4;
         }
-        if prefs.schema_revision < SCHEMA_REVISION {
+        if prefs.schema_revision < 5 {
             let legacy_all_visible = [
                 "name",
                 "version",
@@ -346,6 +401,10 @@ impl UserPreferences {
             if legacy_all_visible {
                 prefs.app_columns = default_app_columns();
             }
+            prefs.schema_revision = 5;
+        }
+        if prefs.schema_revision < SCHEMA_REVISION {
+            // 5 -> 6 adds NexusGlass tuning fields via serde defaults.
             prefs.schema_revision = SCHEMA_REVISION;
         }
         for missing_col in default_app_columns() {
@@ -390,6 +449,12 @@ impl UserPreferences {
         theme.glass_preset = self.glass_preset;
         theme.custom_preset = self.custom_preset.clone();
         theme.use_crystal_glass_backdrop = self.use_crystal_glass_backdrop;
+        theme.nexusglass_frost = self.nexusglass_frost.min(100);
+        theme.nexusglass_tint = self.nexusglass_tint.min(100);
+        theme.nexusglass_refraction = self.nexusglass_refraction.min(100);
+        theme.nexusglass_saturation = self.nexusglass_saturation.min(100);
+        theme.nexusglass_surface_wash = self.nexusglass_surface_wash.min(100);
+        theme.nexusglass_freeze_behind = self.nexusglass_freeze_behind;
         theme.popout_mode = self.popout_mode;
         theme.popout_opacity = self.popout_opacity.clamp(0.2, 1.0);
         theme.popout_opaque_on_hover = self.popout_opaque_on_hover;
@@ -415,6 +480,12 @@ impl UserPreferences {
             vfd_text_color: theme.vfd_text_color,
             glass_preset: theme.glass_preset,
             use_crystal_glass_backdrop: theme.use_crystal_glass_backdrop,
+            nexusglass_frost: theme.nexusglass_frost.min(100),
+            nexusglass_tint: theme.nexusglass_tint.min(100),
+            nexusglass_refraction: theme.nexusglass_refraction.min(100),
+            nexusglass_saturation: theme.nexusglass_saturation.min(100),
+            nexusglass_surface_wash: theme.nexusglass_surface_wash.min(100),
+            nexusglass_freeze_behind: theme.nexusglass_freeze_behind,
             popout_mode: theme.popout_mode,
             popout_opacity: theme.popout_opacity,
             popout_opaque_on_hover: theme.popout_opaque_on_hover,
@@ -520,5 +591,99 @@ mod tests {
         let legacy = UserPreferences::load_from(&path).expect("load legacy");
         let _ = std::fs::remove_file(&path);
         assert!(!legacy.smooth_graph_scrolling);
+    }
+
+    #[test]
+    fn revision_5_migrates_to_6_with_nexusglass_defaults_and_round_trips() {
+        let mut rev5_json = serde_json::to_value(UserPreferences::default()).expect("to value");
+        let obj = rev5_json.as_object_mut().expect("object");
+        obj.insert("schemaRevision".to_string(), serde_json::json!(5));
+        for k in [
+            "nexusglassFrost",
+            "nexusglassTint",
+            "nexusglassRefraction",
+            "nexusglassSaturation",
+            "nexusglassSurfaceWash",
+            "nexusglassFreezeBehind",
+        ] {
+            obj.remove(k);
+        }
+        let path = tmp_file("rev5_to_rev6");
+        std::fs::write(&path, rev5_json.to_string()).expect("write rev5");
+
+        let migrated = UserPreferences::load_from(&path).expect("load rev5");
+        assert_eq!(migrated.schema_revision, SCHEMA_REVISION);
+        assert_eq!(migrated.nexusglass_frost, 52);
+        assert_eq!(migrated.nexusglass_tint, 50);
+        assert_eq!(migrated.nexusglass_refraction, 67);
+        assert_eq!(migrated.nexusglass_saturation, 62);
+        assert_eq!(migrated.nexusglass_surface_wash, 50);
+        assert!(!migrated.nexusglass_freeze_behind);
+        assert!(migrated.use_crystal_glass_backdrop);
+
+        let mut theme = ThemeEngine::new();
+        migrated.apply_to_theme(&mut theme);
+        theme.nexusglass_frost = 88;
+        theme.nexusglass_tint = 24;
+        theme.nexusglass_refraction = 91;
+        theme.nexusglass_saturation = 45;
+        theme.nexusglass_surface_wash = 72;
+        theme.nexusglass_freeze_behind = true;
+
+        let captured = UserPreferences::capture_from(&theme, 500, &[]);
+        captured.save_to(&path).expect("save rev6");
+        let raw_saved = std::fs::read_to_string(&path).expect("read saved rev6");
+        assert!(raw_saved.contains("\"nexusglassFrost\": 88"));
+        assert!(raw_saved.contains("\"nexusglassTint\": 24"));
+        assert!(raw_saved.contains("\"nexusglassRefraction\": 91"));
+        assert!(raw_saved.contains("\"nexusglassSaturation\": 45"));
+        assert!(raw_saved.contains("\"nexusglassSurfaceWash\": 72"));
+        assert!(raw_saved.contains("\"nexusglassFreezeBehind\": true"));
+        assert!(!raw_saved.contains("hyperglass"));
+
+        let reloaded = UserPreferences::load_from(&path).expect("reload rev6");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(reloaded.schema_revision, 6);
+        assert_eq!(reloaded.nexusglass_frost, 88);
+        assert_eq!(reloaded.nexusglass_tint, 24);
+        assert_eq!(reloaded.nexusglass_refraction, 91);
+        assert_eq!(reloaded.nexusglass_saturation, 45);
+        assert_eq!(reloaded.nexusglass_surface_wash, 72);
+        assert!(reloaded.nexusglass_freeze_behind);
+    }
+
+    #[test]
+    fn legacy_hyperglass_json_keys_deserialize_seamlessly() {
+        let mut legacy_json = serde_json::to_value(UserPreferences::default()).expect("to value");
+        let obj = legacy_json.as_object_mut().expect("object");
+        for k in [
+            "nexusglassFrost",
+            "nexusglassTint",
+            "nexusglassRefraction",
+            "nexusglassSaturation",
+            "nexusglassSurfaceWash",
+            "nexusglassFreezeBehind",
+        ] {
+            obj.remove(k);
+        }
+        obj.insert("hyperglassFrost".to_string(), serde_json::json!(77));
+        obj.insert("hyperglassTint".to_string(), serde_json::json!(33));
+        obj.insert("hyperglassRefraction".to_string(), serde_json::json!(81));
+        obj.insert("hyperglassSaturation".to_string(), serde_json::json!(49));
+        obj.insert("hyperglassSurfaceWash".to_string(), serde_json::json!(64));
+        obj.insert("hyperglassFreezeBehind".to_string(), serde_json::json!(true));
+
+        let path = tmp_file("legacy_hyperglass_aliases");
+        std::fs::write(&path, legacy_json.to_string()).expect("write legacy");
+        let loaded = UserPreferences::load_from(&path).expect("load legacy");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded.nexusglass_frost, 77);
+        assert_eq!(loaded.nexusglass_tint, 33);
+        assert_eq!(loaded.nexusglass_refraction, 81);
+        assert_eq!(loaded.nexusglass_saturation, 49);
+        assert_eq!(loaded.nexusglass_surface_wash, 64);
+        assert!(loaded.nexusglass_freeze_behind);
     }
 }

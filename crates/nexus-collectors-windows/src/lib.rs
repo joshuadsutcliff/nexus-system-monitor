@@ -22,6 +22,13 @@ use std::time::Instant;
 /// Retains exited processes for `5,000,000,000` ns (5.0 s).
 pub const EXITED_PROCESS_RETENTION_NS: u64 = 5_000_000_000;
 
+/// Advises Windows to trim excess pages from the current process working set.
+/// No-op on non-Windows targets.
+pub fn trim_process_working_set() {
+    #[cfg(target_os = "windows")]
+    win32::trim_working_set();
+}
+
 /// Previous cumulative I/O counter sample for monotonic byte and operation rate calculation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrevIoCounter {
@@ -893,6 +900,13 @@ mod win32 {
             system_information_length: u32,
             return_length: *mut u32,
         ) -> i32;
+    }
+
+    pub(super) fn trim_working_set() {
+        // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for the current process.
+        unsafe {
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        }
     }
 
     struct HandleGuard(*mut c_void);
@@ -1817,10 +1831,7 @@ mod win32 {
 
             // Trim one-time DirectX shader compiler working-set pages after initial window creation
             if snap.generation == 3 {
-                // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for the current process.
-                unsafe {
-                    let _ = K32EmptyWorkingSet(GetCurrentProcess());
-                }
+                trim_working_set();
             }
 
             let poll_pdh_gpu = state.nvml.is_none();
