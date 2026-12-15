@@ -2,6 +2,12 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.12.2] - 2026-12-15
+
+### Fixed
+- **Windows Embedded EXE Icons (`crates/nexus-ui/build.rs`, `release.yml`, `package-windows.sh`):** Embedded `nexus-icon.ico` directly into `nexus-monitor.exe`, `NexusMonitor.exe`, and `nexus-gui.exe` via Windows SDK `rc.exe` (fail-closed in release builds) and staged `Resources/nexus-icon.ico` so Start Menu, Taskbar, Explorer, and Apps & Features display the Nexus icon instead of the blank default icon.
+- **Windows Silent Install Desktop Shortcut (`installer/windows/NexusMonitor.iss`):** Enabled the `desktopicon` task by default so `/VERYSILENT` installs create the Desktop shortcut.
+
 ## [v0.12.1] - 2026-12-15
 
 ### Changed

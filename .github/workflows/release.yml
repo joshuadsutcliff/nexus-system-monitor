@@ -143,6 +143,7 @@ jobs:
             Copy-Item "$rel/nexus-monitor.exe" "$uiDir/NexusMonitor.exe" -Force
             Copy-Item "$rel/nexus-gui.exe"     "$uiDir/nexus-gui.exe" -Force
             Copy-Item "crates/nexus-ui/assets/AppIcon.png" "$uiDir/Resources/AppIcon.png" -Force
+            Copy-Item "crates/nexus-ui/assets/nexus-icon.ico" "$uiDir/Resources/nexus-icon.ico" -Force
             Copy-Item "crates/nexus-ui/assets/fonts/Michroma-Regular.ttf" "$uiDir/Resources/Michroma-Regular.ttf" -Force
             Copy-Item "crates/nexus-ui/assets/fonts/LED Dot-Matrix.ttf" "$uiDir/Resources/LED Dot-Matrix.ttf" -Force
             Copy-Item "crates/nexus-ui/assets/skins/*" "$uiDir/Resources/Skins/" -Recurse -Force

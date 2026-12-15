@@ -2,10 +2,10 @@
 ; =====================================================================
 
 #ifndef AppVersion
-  #define AppVersion "0.12.1"
+  #define AppVersion "0.12.2"
 #endif
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "0.12.1.0"
+  #define AppVersionNumeric "0.12.2.0"
 #endif
 #ifndef AppArch
   #define AppArch "x64"
@@ -62,7 +62,7 @@ ChangesEnvironment=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "Add nexus CLI to PATH"; GroupDescription: "Additional options:"
 
 [Files]
