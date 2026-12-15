@@ -1,7 +1,13 @@
+#![forbid(unsafe_code)]
+
 use compact_str::CompactString;
-use nexus_collectors_macos::{MacCollector, system_ops::local_weekday_and_minutes};
+use nexus_collectors_macos::{
+    MacCollector,
+    system_ops::{self, local_weekday_and_minutes},
+};
 use nexus_core::{
-    Metric, MetricReading, PriorityRestoreReceipt, ProcessKey, ProcessSnapshot, SystemSnapshot,
+    HostPlatform, Metric, MetricReading, PriorityRestoreReceipt, ProcessKey, ProcessSnapshot,
+    SystemSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -51,13 +57,37 @@ fn default_cooldown_secs() -> u64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcessActionType {
-    Terminate = 0,   // SIGTERM
-    ForceKill = 1,   // SIGKILL
-    Suspend = 2,     // SIGSTOP
-    Resume = 3,      // SIGCONT
-    Signal = 4,      // Custom signal 1..=31
-    SetPriority = 5, // Nice -20..=20
-    SetAffinity = 6, // CPU list; use `ActionCoordinator::execute_affinity`
+    Terminate = 0,         // SIGTERM / TerminateProcess
+    ForceKill = 1,         // SIGKILL / TerminateProcess
+    Suspend = 2,           // SIGSTOP
+    Resume = 3,            // SIGCONT
+    Signal = 4,            // Custom signal 1..=31
+    SetPriority = 5,       // Nice -20..=20
+    SetAffinity = 6,       // CPU list; use `ActionCoordinator::execute_affinity`
+    SetEfficiencyMode = 7, // EcoQoS / PRIO_DARWIN_BG / nice +19 fallback
+}
+
+/// High-level process control action including payloads for `ActionCoordinator::execute_action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessAction {
+    Terminate,
+    ForceKill,
+    Suspend,
+    Resume,
+    Signal(i32),
+    SetPriority(i32),
+    SetAffinity(Vec<usize>),
+    SetEfficiencyMode(bool),
+}
+
+/// Execution receipt returned by `ActionCoordinator::execute_action` / `execute_with_receipt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionReceipt {
+    pub pid: i32,
+    pub process_name: CompactString,
+    pub action: String,
+    pub detail: String,
+    pub dry_run: bool,
 }
 
 #[cfg(unix)]
@@ -69,7 +99,8 @@ const fn standard_signal(action: ProcessActionType) -> Option<i32> {
         ProcessActionType::Resume => Some(libc::SIGCONT),
         ProcessActionType::Signal
         | ProcessActionType::SetPriority
-        | ProcessActionType::SetAffinity => None,
+        | ProcessActionType::SetAffinity
+        | ProcessActionType::SetEfficiencyMode => None,
     }
 }
 
@@ -108,7 +139,7 @@ pub fn common_signals() -> Vec<SignalSpec> {
     ]
 }
 
-/// Windows has no POSIX signals. Numbers are nominal; only TERM and KILL map to `taskkill`.
+/// Windows has no POSIX signals. Numbers are nominal; only TERM and KILL map to native termination.
 #[cfg(not(unix))]
 pub fn common_signals() -> Vec<SignalSpec> {
     let s = |name, number, supported| SignalSpec {
@@ -128,9 +159,9 @@ pub fn common_signals() -> Vec<SignalSpec> {
     ]
 }
 
-/// True when Set Affinity can run on this platform (Linux only).
+/// True when Set Affinity can run on this platform (Linux and Windows).
 pub const fn affinity_supported() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "windows"))
 }
 
 /// Reason the Affinity action is off on this platform.
@@ -138,7 +169,7 @@ pub const fn affinity_unsupported_reason() -> &'static str {
     if cfg!(target_os = "macos") {
         "macOS does not let one process set another process's CPU affinity."
     } else {
-        "Windows affinity is not supported by Nexus yet. It is available on Linux."
+        "CPU affinity is supported on Linux and Windows."
     }
 }
 
@@ -175,17 +206,12 @@ pub fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
     Some(out)
 }
 
-/// Reads the current CPU list of `pid` with `taskset` (Linux). `None` when unknown.
+/// Reads the current CPU list of `pid` (Linux and Windows). `None` when unknown.
 pub fn read_affinity(pid: i32) -> Option<Vec<usize>> {
     if !affinity_supported() {
         return None;
     }
-    let out = Command::new("taskset")
-        .args(["-p", "-c", &pid.to_string()])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_cpu_list(text.rsplit(':').next()?)
+    system_ops::get_process_affinity(pid)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,12 +231,90 @@ pub enum ActionError {
     InvalidSignal(i32),
     #[error("action.priority.invalid ({0})")]
     InvalidPriority(i32),
+    #[error("action.refused (PID {pid}): {reason}")]
+    Refused { pid: i32, reason: String },
     #[error("action.execution.failed (code={code}, errno={errno}, tag={tag})")]
     ExecutionFailed {
         code: u32,
         errno: i32,
         tag: &'static str,
     },
+}
+
+/// Checks if a process is a protected OS-critical PID or process name for the given platform.
+pub fn check_critical_process_for_os(
+    platform: HostPlatform,
+    pid: i32,
+    process_name: Option<&str>,
+) -> Result<(), String> {
+    if pid <= 0 {
+        return Err(format!("PID {pid} is a protected kernel/system process"));
+    }
+    let normalized = process_name.map(|name| {
+        Path::new(name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(name)
+            .trim()
+            .to_ascii_lowercase()
+    });
+    match platform {
+        HostPlatform::Windows => {
+            if pid == 4 {
+                return Err("PID 4 (System) is a protected Windows kernel process".to_string());
+            }
+            if let Some(ref base) = normalized
+                && matches!(
+                    base.as_str(),
+                    "system"
+                        | "registry"
+                        | "smss.exe"
+                        | "csrss.exe"
+                        | "wininit.exe"
+                        | "services.exe"
+                        | "lsass.exe"
+                        | "dwm.exe"
+                )
+            {
+                return Err(format!(
+                    "{} (PID {pid}) is a protected Windows system process",
+                    process_name.unwrap_or(base)
+                ));
+            }
+        }
+        HostPlatform::MacOs => {
+            if pid == 1 {
+                return Err("PID 1 (launchd) is a protected macOS system process".to_string());
+            }
+            if let Some(ref base) = normalized
+                && matches!(base.as_str(), "launchd" | "kernel_task")
+            {
+                return Err(format!(
+                    "{} (PID {pid}) is a protected macOS system process",
+                    process_name.unwrap_or(base)
+                ));
+            }
+        }
+        HostPlatform::Linux => {
+            if pid == 1 {
+                return Err("PID 1 (init/systemd) is a protected Linux system process".to_string());
+            }
+            if let Some(ref base) = normalized
+                && matches!(base.as_str(), "systemd" | "init")
+            {
+                return Err(format!(
+                    "{} (PID {pid}) is a protected Linux system process",
+                    process_name.unwrap_or(base)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks if `pid` and optional `process_name` are protected on the current host OS.
+pub fn check_critical_process(pid: i32, process_name: Option<&str>) -> Result<(), String> {
+    check_critical_process_for_os(HostPlatform::current(), pid, process_name)
 }
 
 /// Returns the nice value for a preset index `0..6`.
@@ -220,6 +324,23 @@ pub const fn priority_preset_value(index: usize) -> i32 {
         PRIORITY_PRESET_VALUES[index]
     } else {
         0
+    }
+}
+
+fn map_system_ops_err(err: &str, tag: &'static str) -> ActionError {
+    let errno = if err.starts_with("EPERM:") {
+        1
+    } else if err.starts_with("ESRCH:") {
+        3
+    } else if err.starts_with("EINVAL:") {
+        22
+    } else {
+        1
+    };
+    ActionError::ExecutionFailed {
+        code: 3,
+        errno,
+        tag,
     }
 }
 
@@ -235,133 +356,237 @@ impl ActionCoordinator {
 
     /// Resolves and validates `target` against the live OS process table (Pass 1: `Resolve`).
     pub fn resolve_live(target: &ProcessKey) -> Result<ProcessKey, ActionError> {
-        let Some((live_key, _, _)) = MacCollector::read_process_key(target.pid) else {
+        Self::resolve_live_with_name(target).map(|(key, _)| key)
+    }
+
+    fn resolve_live_with_name(
+        target: &ProcessKey,
+    ) -> Result<(ProcessKey, CompactString), ActionError> {
+        let Some((live_key, _, name)) = MacCollector::read_process_key(target.pid) else {
             return Err(ActionError::ValidationFailed { code: 2, errno: 3 });
         };
         if !target.matches_live(&live_key) {
             return Err(ActionError::TargetChanged { pid: target.pid });
         }
-        Ok(live_key)
+        Ok((live_key, name))
+    }
+
+    fn validate_twice_and_protect(
+        target: &ProcessKey,
+    ) -> Result<(ProcessKey, CompactString), ActionError> {
+        check_critical_process(target.pid, None).map_err(|reason| ActionError::Refused {
+            pid: target.pid,
+            reason,
+        })?;
+        let (resolved, _) = Self::resolve_live_with_name(target)?;
+        let (live, name) = Self::resolve_live_with_name(&resolved)?;
+        if !target.matches_live(&live) {
+            return Err(ActionError::TargetChanged { pid: target.pid });
+        }
+        check_critical_process(live.pid, Some(&name)).map_err(|reason| ActionError::Refused {
+            pid: live.pid,
+            reason,
+        })?;
+        Ok((live, name))
     }
 
     /// Validates `target` twice (`Resolve` + `Execute`) and executes `req`.
-    /// When `dry_run` is true, performs both live `ProcessKey` validations and argument checks without invoking `kill`/`renice`.
+    /// When `dry_run` is true, performs critical-process checks, both live `ProcessKey` validations,
+    /// and argument checks without mutating OS process state.
     pub fn execute(
         &self,
         target: &ProcessKey,
         req: ActionRequest,
         dry_run: bool,
     ) -> Result<(), ActionError> {
-        let resolved = Self::resolve_live(target)?;
-        let live = Self::resolve_live(&resolved)?;
-        if !target.matches_live(&live) {
-            return Err(ActionError::TargetChanged { pid: target.pid });
-        }
+        self.execute_with_receipt(target, req, dry_run).map(|_| ())
+    }
 
-        match req.action_type {
-            ProcessActionType::Terminate
-            | ProcessActionType::ForceKill
-            | ProcessActionType::Suspend
-            | ProcessActionType::Resume => {
-                Self::dispatch_standard_action(live.pid, req.action_type, dry_run)
+    /// Validates `target` twice, enforces critical-PID protection, executes `req`, and returns an `ActionReceipt`.
+    pub fn execute_with_receipt(
+        &self,
+        target: &ProcessKey,
+        req: ActionRequest,
+        dry_run: bool,
+    ) -> Result<ActionReceipt, ActionError> {
+        let action = match req.action_type {
+            ProcessActionType::Terminate => ProcessAction::Terminate,
+            ProcessActionType::ForceKill => ProcessAction::ForceKill,
+            ProcessActionType::Suspend => ProcessAction::Suspend,
+            ProcessActionType::Resume => ProcessAction::Resume,
+            ProcessActionType::Signal => ProcessAction::Signal(req.signal.unwrap_or(0)),
+            ProcessActionType::SetPriority => {
+                ProcessAction::SetPriority(req.priority.unwrap_or(999))
             }
-            ProcessActionType::Signal => {
-                let sig = req.signal.unwrap_or(0);
+            ProcessActionType::SetAffinity => {
+                return Err(ActionError::ExecutionFailed {
+                    code: 3,
+                    errno: 22,
+                    tag: "action.affinity.use_execute_affinity",
+                });
+            }
+            ProcessActionType::SetEfficiencyMode => {
+                ProcessAction::SetEfficiencyMode(req.priority.unwrap_or(1) != 0)
+            }
+        };
+        self.execute_action(target, action, dry_run)
+    }
+
+    /// Validates `target` twice, enforces critical-PID protection, executes `action`, and returns an `ActionReceipt`
+    /// carrying the effective OS priority/mode detail string.
+    pub fn execute_action(
+        &self,
+        target: &ProcessKey,
+        action: ProcessAction,
+        dry_run: bool,
+    ) -> Result<ActionReceipt, ActionError> {
+        let (live, proc_name) = Self::validate_twice_and_protect(target)?;
+
+        match action {
+            ProcessAction::Terminate => {
+                if !dry_run {
+                    let detail = system_ops::terminate_process(live.pid, false)
+                        .map_err(|e| map_system_ops_err(&e, "action.signal.failed"))?;
+                    return Ok(ActionReceipt {
+                        pid: live.pid,
+                        process_name: proc_name,
+                        action: "Terminate".to_string(),
+                        detail,
+                        dry_run,
+                    });
+                }
+                Ok(ActionReceipt {
+                    pid: live.pid,
+                    process_name: proc_name,
+                    action: "Terminate".to_string(),
+                    detail: "dry-run OK".to_string(),
+                    dry_run,
+                })
+            }
+            ProcessAction::ForceKill => {
+                if !dry_run {
+                    let detail = system_ops::terminate_process(live.pid, true)
+                        .map_err(|e| map_system_ops_err(&e, "action.signal.failed"))?;
+                    return Ok(ActionReceipt {
+                        pid: live.pid,
+                        process_name: proc_name,
+                        action: "ForceKill".to_string(),
+                        detail,
+                        dry_run,
+                    });
+                }
+                Ok(ActionReceipt {
+                    pid: live.pid,
+                    process_name: proc_name,
+                    action: "ForceKill".to_string(),
+                    detail: "dry-run OK".to_string(),
+                    dry_run,
+                })
+            }
+            ProcessAction::Suspend => {
+                let detail = Self::dispatch_standard_signal_with_detail(
+                    live.pid,
+                    ProcessActionType::Suspend,
+                    dry_run,
+                )?;
+                Ok(ActionReceipt {
+                    pid: live.pid,
+                    process_name: proc_name,
+                    action: "Suspend".to_string(),
+                    detail,
+                    dry_run,
+                })
+            }
+            ProcessAction::Resume => {
+                let detail = Self::dispatch_standard_signal_with_detail(
+                    live.pid,
+                    ProcessActionType::Resume,
+                    dry_run,
+                )?;
+                Ok(ActionReceipt {
+                    pid: live.pid,
+                    process_name: proc_name,
+                    action: "Resume".to_string(),
+                    detail,
+                    dry_run,
+                })
+            }
+            ProcessAction::Signal(sig) => {
                 if !(1..=31).contains(&sig) {
                     return Err(ActionError::InvalidSignal(sig));
                 }
-                Self::dispatch_signal(live.pid, sig, dry_run)
+                let detail = Self::dispatch_signal_with_detail(live.pid, sig, dry_run)?;
+                Ok(ActionReceipt {
+                    pid: live.pid,
+                    process_name: proc_name,
+                    action: format!("Signal({sig})"),
+                    detail,
+                    dry_run,
+                })
             }
-            ProcessActionType::SetAffinity => Err(ActionError::ExecutionFailed {
-                code: 3,
-                errno: 22,
-                tag: "action.affinity.use_execute_affinity",
-            }),
-            ProcessActionType::SetPriority => {
-                let prio = req.priority.unwrap_or(999);
+            ProcessAction::SetPriority(prio) => {
                 if !(-20..=20).contains(&prio) {
                     return Err(ActionError::InvalidPriority(prio));
                 }
-                if dry_run {
-                    return Ok(());
-                }
-                #[cfg(target_os = "macos")]
-                let status = Command::new("/usr/bin/renice")
-                    .arg(prio.to_string())
-                    .arg("-p")
-                    .arg(live.pid.to_string())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                #[cfg(target_os = "linux")]
-                let status = Command::new("renice")
-                    .arg(prio.to_string())
-                    .arg("-p")
-                    .arg(live.pid.to_string())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                #[cfg(target_os = "windows")]
-                let status = {
-                    let win_class = if prio <= -15 {
-                        "128"
-                    } else if prio <= -5 {
-                        "32768"
-                    } else if prio <= 4 {
-                        "32"
-                    } else if prio <= 14 {
-                        "16384"
-                    } else {
-                        "64"
-                    };
-                    let res = Command::new("wmic")
-                        .args([
-                            "process",
-                            "where",
-                            &format!("processid={}", live.pid),
-                            "CALL",
-                            "setpriority",
-                            win_class,
-                        ])
-                        .creation_flags(0x0800_0000)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    match res {
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                        other => other,
-                    }
+                let detail = if dry_run {
+                    format!("dry-run nice {prio}")
+                } else {
+                    system_ops::set_process_priority(live.pid, prio)
+                        .map_err(|e| map_system_ops_err(&e, "action.priority.failed"))?
                 };
-                #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-                let status: std::io::Result<std::process::ExitStatus> = Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "unsupported",
-                ));
-                match status {
-                    Ok(s) if s.success() => Ok(()),
-                    _ => Err(ActionError::ExecutionFailed {
-                        code: 3,
-                        errno: 1,
-                        tag: "action.priority.failed",
-                    }),
-                }
+                Ok(ActionReceipt {
+                    pid: live.pid,
+                    process_name: proc_name,
+                    action: format!("SetPriority({prio})"),
+                    detail,
+                    dry_run,
+                })
+            }
+            ProcessAction::SetAffinity(cpus) => {
+                self.execute_affinity_with_receipt(target, &cpus, dry_run)
+            }
+            ProcessAction::SetEfficiencyMode(enabled) => {
+                let detail = if dry_run {
+                    if enabled {
+                        "dry-run Efficiency Mode ON".to_string()
+                    } else {
+                        "dry-run Efficiency Mode OFF".to_string()
+                    }
+                } else {
+                    system_ops::set_efficiency_mode(live.pid, enabled)
+                        .map_err(|e| map_system_ops_err(&e, "action.efficiency.failed"))?
+                };
+                Ok(ActionReceipt {
+                    pid: live.pid,
+                    process_name: proc_name,
+                    action: format!("SetEfficiencyMode({enabled})"),
+                    detail,
+                    dry_run,
+                })
             }
         }
     }
 
     /// Sets the CPU affinity of `target` to `cpus` after the same two live `ProcessKey` checks.
-    /// Linux only (`taskset`); other platforms return an unsupported error.
+    /// Supported on Linux (`sched_setaffinity`) and Windows (`SetProcessAffinityMask`).
     pub fn execute_affinity(
         &self,
         target: &ProcessKey,
         cpus: &[usize],
         dry_run: bool,
     ) -> Result<(), ActionError> {
-        let resolved = Self::resolve_live(target)?;
-        let live = Self::resolve_live(&resolved)?;
-        if !target.matches_live(&live) {
-            return Err(ActionError::TargetChanged { pid: target.pid });
-        }
+        self.execute_affinity_with_receipt(target, cpus, dry_run)
+            .map(|_| ())
+    }
+
+    /// Sets CPU affinity and returns an `ActionReceipt`.
+    pub fn execute_affinity_with_receipt(
+        &self,
+        target: &ProcessKey,
+        cpus: &[usize],
+        dry_run: bool,
+    ) -> Result<ActionReceipt, ActionError> {
+        let (live, proc_name) = Self::validate_twice_and_protect(target)?;
         let Some(list) = affinity_cpu_list(cpus) else {
             return Err(ActionError::ExecutionFailed {
                 code: 3,
@@ -376,67 +601,28 @@ impl ActionCoordinator {
                 tag: "action.affinity.unsupported",
             });
         }
-        if dry_run {
-            return Ok(());
-        }
-        let out = Command::new("taskset")
-            .args(["-a", "-p", "-c", &list, &live.pid.to_string()])
-            .output();
-        match out {
-            Ok(o) if o.status.success() => Ok(()),
-            Ok(o) => {
-                let text = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
-                let errno = if text.contains("no such process") {
-                    3
-                } else if text.contains("invalid argument") {
-                    22
-                } else {
-                    1
-                };
-                Err(ActionError::ExecutionFailed {
-                    code: 3,
-                    errno,
-                    tag: "action.affinity.failed",
-                })
-            }
-            Err(_) => Err(ActionError::ExecutionFailed {
-                code: 3,
-                errno: 1,
-                tag: "action.affinity.failed",
-            }),
-        }
+        let detail = if dry_run {
+            format!("dry-run affinity [{list}]")
+        } else {
+            system_ops::set_process_affinity(live.pid, cpus)
+                .map_err(|e| map_system_ops_err(&e, "action.affinity.failed"))?
+        };
+        Ok(ActionReceipt {
+            pid: live.pid,
+            process_name: proc_name,
+            action: format!("SetAffinity({list})"),
+            detail,
+            dry_run,
+        })
     }
 
-    fn dispatch_standard_action(
+    fn dispatch_standard_signal_with_detail(
         pid: i32,
         action: ProcessActionType,
         dry_run: bool,
-    ) -> Result<(), ActionError> {
+    ) -> Result<String, ActionError> {
         if let Some(signal) = standard_signal(action) {
-            return Self::dispatch_signal(pid, signal, dry_run);
-        }
-        if dry_run {
-            return Ok(());
-        }
-        #[cfg(target_os = "windows")]
-        if matches!(
-            action,
-            ProcessActionType::Terminate | ProcessActionType::ForceKill
-        ) {
-            let status = Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .creation_flags(0x0800_0000)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            return match status {
-                Ok(s) if s.success() => Ok(()),
-                _ => Err(ActionError::ExecutionFailed {
-                    code: 3,
-                    errno: 1,
-                    tag: "action.signal.failed",
-                }),
-            };
+            return Self::dispatch_signal_with_detail(pid, signal, dry_run);
         }
         Err(ActionError::ExecutionFailed {
             code: 3,
@@ -445,20 +631,14 @@ impl ActionCoordinator {
         })
     }
 
-    fn dispatch_signal(pid: i32, signal: i32, dry_run: bool) -> Result<(), ActionError> {
+    fn dispatch_signal_with_detail(
+        pid: i32,
+        signal: i32,
+        dry_run: bool,
+    ) -> Result<String, ActionError> {
         if dry_run {
-            return Ok(());
+            return Ok(format!("dry-run signal {signal}"));
         }
-        #[cfg(target_os = "macos")]
-        let status = Command::new("/bin/kill")
-            .arg(format!("-{signal}"))
-            .arg(pid.to_string())
-            .output();
-        #[cfg(target_os = "linux")]
-        let status = Command::new("kill")
-            .arg(format!("-{signal}"))
-            .arg(pid.to_string())
-            .output();
         #[cfg(target_os = "windows")]
         {
             let _ = (pid, signal);
@@ -468,33 +648,10 @@ impl ActionCoordinator {
                 tag: "action.signal.unsupported_on_windows",
             })
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        let status: std::io::Result<std::process::Output> = Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "unsupported",
-        ));
         #[cfg(not(target_os = "windows"))]
-        match status {
-            Ok(o) if o.status.success() => Ok(()),
-            Ok(o) => {
-                // `kill` prints the OS error text; map it back to the errno it names.
-                let text = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
-                let errno = if text.contains("no such process") {
-                    3
-                } else {
-                    1
-                };
-                Err(ActionError::ExecutionFailed {
-                    code: 3,
-                    errno,
-                    tag: "action.signal.failed",
-                })
-            }
-            Err(_) => Err(ActionError::ExecutionFailed {
-                code: 3,
-                errno: 1,
-                tag: "action.signal.failed",
-            }),
+        {
+            system_ops::send_process_signal(pid, signal)
+                .map_err(|e| map_system_ops_err(&e, "action.signal.failed"))
         }
     }
 }
@@ -2273,7 +2430,10 @@ mod tests {
 
     #[test]
     fn affinity_support_matches_platform() {
-        assert_eq!(affinity_supported(), cfg!(target_os = "linux"));
+        assert_eq!(
+            affinity_supported(),
+            cfg!(any(target_os = "linux", target_os = "windows"))
+        );
         assert!(!affinity_unsupported_reason().is_empty());
     }
     use nexus_core::{MetricProvenance, MetricQuality, SourceId, UnavailableReason, UnitTag};
@@ -2617,5 +2777,75 @@ mod tests {
             ),
             Err(ActionError::TargetChanged { pid: self_pid })
         );
+
+        let eff_receipt = coord
+            .execute_action(&live_key, ProcessAction::SetEfficiencyMode(true), true)
+            .expect("SetEfficiencyMode dry-run succeeds");
+        assert_eq!(eff_receipt.pid, self_pid);
+        assert!(eff_receipt.dry_run);
+        assert!(eff_receipt.detail.contains("Efficiency Mode"));
+    }
+
+    #[test]
+    fn critical_system_pids_and_names_are_refused() {
+        // Windows critical PIDs and process names
+        assert!(check_critical_process_for_os(HostPlatform::Windows, 0, None).is_err());
+        assert!(check_critical_process_for_os(HostPlatform::Windows, 4, Some("System")).is_err());
+        for name in [
+            "System",
+            "Registry",
+            "smss.exe",
+            "CSRSS.EXE",
+            "wininit.exe",
+            "services.exe",
+            "lsass.exe",
+            "dwm.exe",
+        ] {
+            assert!(
+                check_critical_process_for_os(HostPlatform::Windows, 500, Some(name)).is_err(),
+                "{name} must be refused on Windows"
+            );
+        }
+        assert!(
+            check_critical_process_for_os(HostPlatform::Windows, 1234, Some("notepad.exe")).is_ok()
+        );
+
+        // macOS critical PIDs and process names
+        assert!(check_critical_process_for_os(HostPlatform::MacOs, 0, None).is_err());
+        assert!(check_critical_process_for_os(HostPlatform::MacOs, 1, Some("launchd")).is_err());
+        assert!(
+            check_critical_process_for_os(HostPlatform::MacOs, 55, Some("kernel_task")).is_err()
+        );
+        assert!(check_critical_process_for_os(HostPlatform::MacOs, 900, Some("TextEdit")).is_ok());
+
+        // Linux critical PIDs and process names
+        assert!(check_critical_process_for_os(HostPlatform::Linux, 0, None).is_err());
+        assert!(check_critical_process_for_os(HostPlatform::Linux, 1, Some("systemd")).is_err());
+        assert!(check_critical_process_for_os(HostPlatform::Linux, 12, Some("init")).is_err());
+        assert!(check_critical_process_for_os(HostPlatform::Linux, 900, Some("cargo")).is_ok());
+
+        // Coordinator refuses PID 0 (and PID 1 on Unix / PID 4 on Windows) before execute
+        let coord = ActionCoordinator::new();
+        let pid0 = ProcessKey {
+            pid: 0,
+            creation_token_us: 0,
+            uid: Some(0),
+        };
+        assert!(matches!(
+            coord.execute_action(&pid0, ProcessAction::Terminate, true),
+            Err(ActionError::Refused { pid: 0, .. })
+        ));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let pid1 = ProcessKey {
+                pid: 1,
+                creation_token_us: 0,
+                uid: Some(0),
+            };
+            assert!(matches!(
+                coord.execute_action(&pid1, ProcessAction::ForceKill, true),
+                Err(ActionError::Refused { pid: 1, .. })
+            ));
+        }
     }
 }

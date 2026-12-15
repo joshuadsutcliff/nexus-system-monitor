@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod mcp;
 pub mod tui;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -54,6 +55,9 @@ macro_rules! safe_println {
     about = "Nexus System Monitor unified telemetry, honesty, automation, wireless radar, disk analyzer, and Prometheus CLI"
 )]
 pub struct Cli {
+    /// Run the read-only Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
+    #[arg(long, default_value_t = false)]
+    pub mcp: bool,
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -401,19 +405,24 @@ pub enum Commands {
         #[arg(long)]
         duration_secs: Option<u64>,
     },
+    /// Runs the read-only Model Context Protocol (MCP) stdio JSON-RPC 2.0 server
+    Mcp,
 }
 
 pub fn run_cli() -> std::process::ExitCode {
     use std::process::ExitCode;
 
     let cli = Cli::parse();
+    let collector = MacCollector::new();
+    if cli.mcp {
+        return mcp::run_stdio_server(&collector);
+    }
+
     let command = cli.command.unwrap_or(Commands::Snapshot {
         format: OutputFormat::Table,
         interval_ms: 250,
         single_tick: false,
     });
-
-    let collector = MacCollector::new();
 
     match command {
         Commands::Dashboard { frames } => match tui::run_tui(&collector, frames) {
@@ -1056,17 +1065,18 @@ pub fn run_cli() -> std::process::ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let mut rows = store.query_recent(500).unwrap_or_default();
-            if rows.is_empty() {
+            let now_ts = now_unix_ms();
+            let cutoff_ts = now_ts.saturating_sub(parse_duration_ms(&last));
+            let mut filtered = store
+                .query_range(cutoff_ts, now_ts, 100_000)
+                .unwrap_or_default();
+            if filtered.is_empty() {
                 let snap = collect_with_warmup(&collector, 200, false);
-                let _ = store.insert_snapshot(&snap, now_unix_ms());
-                rows = store.query_recent(10).unwrap_or_default();
+                let _ = store.insert_snapshot(&snap, now_ts);
+                filtered = store
+                    .query_range(cutoff_ts, now_ts, 100_000)
+                    .unwrap_or_default();
             }
-            let cutoff_ms = now_unix_ms().saturating_sub(parse_duration_ms(&last));
-            let filtered: Vec<_> = rows
-                .into_iter()
-                .filter(|r| r.sampled_at_unix_ms >= cutoff_ms)
-                .collect();
 
             let content = match format {
                 ExportFormatArg::Json => {
@@ -1742,6 +1752,7 @@ pub fn run_cli() -> std::process::ExitCode {
             }
             srv.stop();
         }
+        Commands::Mcp => return mcp::run_stdio_server(&collector),
     }
     ExitCode::SUCCESS
 }
@@ -1898,6 +1909,11 @@ fn safe_print(s: &str) {
 
 fn parse_duration_ms(s: &str) -> i64 {
     let trimmed = s.trim().to_ascii_lowercase();
+    if let Some(num) = trimmed.strip_suffix('d')
+        && let Ok(d) = num.parse::<f64>()
+    {
+        return (d * 86_400_000.0) as i64;
+    }
     if let Some(num) = trimmed.strip_suffix('h')
         && let Ok(h) = num.parse::<f64>()
     {
@@ -1907,6 +1923,11 @@ fn parse_duration_ms(s: &str) -> i64 {
         && let Ok(m) = num.parse::<f64>()
     {
         return (m * 60_000.0) as i64;
+    }
+    if let Some(num) = trimmed.strip_suffix('s')
+        && let Ok(sec) = num.parse::<f64>()
+    {
+        return (sec * 1_000.0) as i64;
     }
     3_600_000
 }
@@ -2239,6 +2260,18 @@ mod tests {
             Cli::try_parse_from(["nexus", "remote", "--no-bonjour", "--duration-secs", "1"])
                 .is_ok()
         );
+        let mcp_flag = Cli::try_parse_from(["nexus", "--mcp"]).expect("--mcp parses");
+        assert!(mcp_flag.mcp);
+        let mcp_sub = Cli::try_parse_from(["nexus", "mcp"]).expect("mcp subcommand parses");
+        assert!(matches!(mcp_sub.command, Some(Commands::Mcp)));
+    }
+
+    #[test]
+    fn parse_duration_ms_handles_days_hours_minutes_seconds() {
+        assert_eq!(parse_duration_ms("7d"), 7 * 86_400_000);
+        assert_eq!(parse_duration_ms("24h"), 24 * 3_600_000);
+        assert_eq!(parse_duration_ms("30m"), 30 * 60_000);
+        assert_eq!(parse_duration_ms("45s"), 45_000);
     }
 
     #[test]

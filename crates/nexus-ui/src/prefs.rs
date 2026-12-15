@@ -38,8 +38,16 @@ fn default_true() -> bool {
     true
 }
 
+fn default_welcome_seen_true() -> bool {
+    true
+}
+
 fn default_one_f32() -> f32 {
     1.0
+}
+
+fn default_lhm_bridge_url() -> String {
+    "http://127.0.0.1:8085/data.json".to_string()
 }
 
 fn default_nexusglass_frost() -> u8 {
@@ -97,7 +105,12 @@ pub struct UserPreferences {
     pub display_mode: DisplayMode,
     pub vfd_text_color: VfdTextColor,
     pub glass_preset: CrystalGlassPreset,
-    pub use_crystal_glass_backdrop: bool,
+    #[serde(
+        default,
+        alias = "useCrystalGlassBackdrop",
+        alias = "hyperglassEnabled"
+    )]
+    pub nexusglass_enabled: bool,
     #[serde(default = "default_nexusglass_frost", alias = "hyperglassFrost")]
     pub nexusglass_frost: u8,
     #[serde(default = "default_nexusglass_tint", alias = "hyperglassTint")]
@@ -157,6 +170,10 @@ pub struct UserPreferences {
     pub idle_throttle_enabled: bool,
     #[serde(default = "default_true")]
     pub autobalance_enabled: bool,
+    /// Opt-in gate for automatically executing automation actions on live processes.
+    /// Defaults to `false` so existing users are never silently reniced on upgrade.
+    #[serde(default)]
+    pub automation_auto_execute: bool,
     #[serde(default = "default_true")]
     pub smooth_graph_curves: bool,
     #[serde(default = "default_true")]
@@ -185,6 +202,22 @@ pub struct UserPreferences {
     /// "Do not ask again" choices for process actions (UX plan step 4c). All off by default.
     #[serde(default)]
     pub confirm_skips: crate::confirm::ConfirmSkips,
+    /// Opt-in Windows Layer 2 hardware sensor bridge (HWiNFO64 shared memory). Default OFF.
+    #[serde(default)]
+    pub hwinfo_bridge_enabled: bool,
+    /// Opt-in Windows Layer 2 hardware sensor bridge (LibreHardwareMonitor HTTP). Default OFF.
+    #[serde(default)]
+    pub lhm_bridge_enabled: bool,
+    /// Loopback URL for LibreHardwareMonitor JSON endpoint.
+    #[serde(default = "default_lhm_bridge_url")]
+    pub lhm_bridge_url: String,
+    /// Opt-in local AI access (`nexus --mcp` configuration card). Default OFF.
+    #[serde(default)]
+    pub ai_mcp_enabled: bool,
+    /// Whether the first-launch Welcome Tour has been completed or dismissed.
+    /// Existing `prefs.json` files without this key default to `true` so upgrades are never interrupted.
+    #[serde(default = "default_welcome_seen_true")]
+    pub welcome_seen: bool,
 }
 
 impl Default for UserPreferences {
@@ -195,7 +228,7 @@ impl Default for UserPreferences {
             display_mode: DisplayMode::Color,
             vfd_text_color: VfdTextColor::Automatic,
             glass_preset: CrystalGlassPreset::CrystalGlass,
-            use_crystal_glass_backdrop: true,
+            nexusglass_enabled: crate::theme::DEFAULT_NEXUSGLASS_ENABLED,
             nexusglass_frost: ng.frost,
             nexusglass_tint: ng.tint,
             nexusglass_refraction: ng.refraction,
@@ -231,6 +264,7 @@ impl Default for UserPreferences {
             sleep_prevention_enabled: false,
             idle_throttle_enabled: false,
             autobalance_enabled: true,
+            automation_auto_execute: false,
             smooth_graph_curves: true,
             high_frequency_visuals: true,
             smooth_graph_scrolling: false,
@@ -244,6 +278,11 @@ impl Default for UserPreferences {
             popout_pos_y: None,
             density: crate::theme::Density::default(),
             confirm_skips: crate::confirm::ConfirmSkips::default(),
+            hwinfo_bridge_enabled: false,
+            lhm_bridge_enabled: false,
+            lhm_bridge_url: default_lhm_bridge_url(),
+            ai_mcp_enabled: false,
+            welcome_seen: false,
         }
     }
 }
@@ -306,14 +345,9 @@ pub fn app_support_dir() -> PathBuf {
     }
 }
 
-/// Returns the default telemetry SQLite DB path: `~/Library/Application Support/NexusSystemMonitor/telemetry.db`.
+/// Returns the default telemetry SQLite DB path, delegating to `nexus_disk::default_telemetry_db_path()`.
 pub fn default_telemetry_db_path() -> PathBuf {
-    if let Ok(custom) = std::env::var("NEXUS_TELEMETRY_DB_PATH")
-        && !custom.is_empty()
-    {
-        return PathBuf::from(custom);
-    }
-    app_support_dir().join("telemetry.db")
+    nexus_disk::default_telemetry_db_path()
 }
 
 impl UserPreferences {
@@ -345,6 +379,9 @@ impl UserPreferences {
         prefs.nexusglass_refraction = prefs.nexusglass_refraction.min(100);
         prefs.nexusglass_saturation = prefs.nexusglass_saturation.min(100);
         prefs.nexusglass_surface_wash = prefs.nexusglass_surface_wash.min(100);
+        if prefs.lhm_bridge_url.trim().is_empty() {
+            prefs.lhm_bridge_url = default_lhm_bridge_url();
+        }
         if prefs.schema_revision < 3 {
             prefs.schema_revision = 3;
             let defaults = default_process_columns();
@@ -448,7 +485,7 @@ impl UserPreferences {
         theme.vfd_text_color = self.vfd_text_color;
         theme.glass_preset = self.glass_preset;
         theme.custom_preset = self.custom_preset.clone();
-        theme.use_crystal_glass_backdrop = self.use_crystal_glass_backdrop;
+        theme.nexusglass_enabled = self.nexusglass_enabled;
         theme.nexusglass_frost = self.nexusglass_frost.min(100);
         theme.nexusglass_tint = self.nexusglass_tint.min(100);
         theme.nexusglass_refraction = self.nexusglass_refraction.min(100);
@@ -479,7 +516,7 @@ impl UserPreferences {
             display_mode: theme.display_mode,
             vfd_text_color: theme.vfd_text_color,
             glass_preset: theme.glass_preset,
-            use_crystal_glass_backdrop: theme.use_crystal_glass_backdrop,
+            nexusglass_enabled: theme.nexusglass_enabled,
             nexusglass_frost: theme.nexusglass_frost.min(100),
             nexusglass_tint: theme.nexusglass_tint.min(100),
             nexusglass_refraction: theme.nexusglass_refraction.min(100),
@@ -619,7 +656,7 @@ mod tests {
         assert_eq!(migrated.nexusglass_saturation, 62);
         assert_eq!(migrated.nexusglass_surface_wash, 50);
         assert!(!migrated.nexusglass_freeze_behind);
-        assert!(migrated.use_crystal_glass_backdrop);
+        assert!(!migrated.nexusglass_enabled);
 
         let mut theme = ThemeEngine::new();
         migrated.apply_to_theme(&mut theme);
@@ -672,7 +709,10 @@ mod tests {
         obj.insert("hyperglassRefraction".to_string(), serde_json::json!(81));
         obj.insert("hyperglassSaturation".to_string(), serde_json::json!(49));
         obj.insert("hyperglassSurfaceWash".to_string(), serde_json::json!(64));
-        obj.insert("hyperglassFreezeBehind".to_string(), serde_json::json!(true));
+        obj.insert(
+            "hyperglassFreezeBehind".to_string(),
+            serde_json::json!(true),
+        );
 
         let path = tmp_file("legacy_hyperglass_aliases");
         std::fs::write(&path, legacy_json.to_string()).expect("write legacy");
@@ -685,5 +725,144 @@ mod tests {
         assert_eq!(loaded.nexusglass_saturation, 49);
         assert_eq!(loaded.nexusglass_surface_wash, 64);
         assert!(loaded.nexusglass_freeze_behind);
+    }
+
+    #[test]
+    fn automation_auto_execute_defaults_false_and_preserves_legacy_upgrade_safety() {
+        assert!(!UserPreferences::default().automation_auto_execute);
+
+        let mut legacy_json = serde_json::to_value(UserPreferences::default()).expect("to value");
+        let obj = legacy_json.as_object_mut().expect("object");
+        obj.insert("autobalanceEnabled".to_string(), serde_json::json!(true));
+        obj.remove("automationAutoExecute");
+
+        let path = tmp_file("legacy_auto_execute");
+        std::fs::write(&path, legacy_json.to_string()).expect("write legacy");
+        let loaded = UserPreferences::load_from(&path).expect("load legacy");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(loaded.autobalance_enabled);
+        assert!(!loaded.automation_auto_execute);
+
+        let enabled_prefs = UserPreferences {
+            automation_auto_execute: true,
+            ..UserPreferences::default()
+        };
+        let path2 = tmp_file("enabled_auto_execute");
+        enabled_prefs.save_to(&path2).expect("save");
+        let reloaded = UserPreferences::load_from(&path2).expect("reload");
+        let _ = std::fs::remove_file(&path2);
+        assert!(reloaded.automation_auto_execute);
+    }
+
+    #[test]
+    fn sensor_bridges_and_ai_mcp_default_off_including_legacy_json() {
+        let def = UserPreferences::default();
+        assert!(!def.hwinfo_bridge_enabled);
+        assert!(!def.lhm_bridge_enabled);
+        assert_eq!(def.lhm_bridge_url, "http://127.0.0.1:8085/data.json");
+        assert!(!def.ai_mcp_enabled);
+
+        let mut legacy_json = serde_json::to_value(&def).expect("to value");
+        let obj = legacy_json.as_object_mut().expect("object");
+        for k in [
+            "hwinfoBridgeEnabled",
+            "lhmBridgeEnabled",
+            "lhmBridgeUrl",
+            "aiMcpEnabled",
+        ] {
+            obj.remove(k);
+        }
+
+        let path = tmp_file("legacy_bridges_mcp");
+        std::fs::write(&path, legacy_json.to_string()).expect("write legacy");
+        let loaded = UserPreferences::load_from(&path).expect("load legacy");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(!loaded.hwinfo_bridge_enabled);
+        assert!(!loaded.lhm_bridge_enabled);
+        assert_eq!(loaded.lhm_bridge_url, "http://127.0.0.1:8085/data.json");
+        assert!(!loaded.ai_mcp_enabled);
+
+        let custom = UserPreferences {
+            hwinfo_bridge_enabled: true,
+            lhm_bridge_enabled: true,
+            lhm_bridge_url: "http://127.0.0.1:9090/data.json".to_string(),
+            ai_mcp_enabled: true,
+            ..UserPreferences::default()
+        };
+        let path2 = tmp_file("enabled_bridges_mcp");
+        custom.save_to(&path2).expect("save");
+        let reloaded = UserPreferences::load_from(&path2).expect("reload");
+        let _ = std::fs::remove_file(&path2);
+
+        assert!(reloaded.hwinfo_bridge_enabled);
+        assert!(reloaded.lhm_bridge_enabled);
+        assert_eq!(reloaded.lhm_bridge_url, "http://127.0.0.1:9090/data.json");
+        assert!(reloaded.ai_mcp_enabled);
+    }
+
+    #[test]
+    fn default_telemetry_db_path_matches_nexus_disk() {
+        assert_eq!(
+            default_telemetry_db_path(),
+            nexus_disk::default_telemetry_db_path()
+        );
+    }
+
+    #[test]
+    fn fresh_default_uses_standard_visuals_and_unseen_welcome() {
+        let def = UserPreferences::default();
+        assert!(!def.nexusglass_enabled);
+        assert!(!def.welcome_seen);
+
+        let missing = tmp_file("missing_fresh_install");
+        let loaded = UserPreferences::load_from(&missing).expect("missing file yields defaults");
+        assert!(!loaded.nexusglass_enabled);
+        assert!(!loaded.welcome_seen);
+    }
+
+    #[test]
+    fn legacy_prefs_preserve_nexusglass_enabled_and_default_welcome_seen_true() {
+        for key in [
+            "nexusglassEnabled",
+            "hyperglassEnabled",
+            "useCrystalGlassBackdrop",
+        ] {
+            let mut v = serde_json::to_value(UserPreferences::default()).expect("to value");
+            let obj = v.as_object_mut().expect("object");
+            obj.remove("nexusglassEnabled");
+            obj.remove("welcomeSeen");
+            obj.insert(key.to_string(), serde_json::json!(true));
+
+            let path = tmp_file(&format!("legacy_{key}"));
+            std::fs::write(&path, v.to_string()).expect("write legacy");
+            let loaded = UserPreferences::load_from(&path).expect("load legacy");
+            let _ = std::fs::remove_file(&path);
+
+            assert!(loaded.nexusglass_enabled, "key {key} must preserve true");
+            assert!(
+                loaded.welcome_seen,
+                "legacy prefs without welcomeSeen must default welcome_seen = true"
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_seen_round_trips_through_save_and_load() {
+        let prefs = UserPreferences {
+            welcome_seen: true,
+            nexusglass_enabled: true,
+            ..UserPreferences::default()
+        };
+        let path = tmp_file("welcome_seen_roundtrip");
+        prefs.save_to(&path).expect("save");
+        let raw = std::fs::read_to_string(&path).expect("read");
+        assert!(raw.contains("\"welcomeSeen\": true"));
+        assert!(raw.contains("\"nexusglassEnabled\": true"));
+        let loaded = UserPreferences::load_from(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded.welcome_seen);
+        assert!(loaded.nexusglass_enabled);
     }
 }

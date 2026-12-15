@@ -2,20 +2,21 @@ use crate::TaskManagerApp;
 use crate::assets::{UI_APP_ICON_PNG, load_standalone_fonts};
 use crate::confirm::ProcAction;
 use crate::desktop_views::{
-    AutomationRuntimeState, ColorWheelState, DiskSubTab, GuiView, PlatformDataCache, SettingsTab,
-    SlimBannerSpec, SysInfoCategory, draw_clickable_vfd_bar, draw_colors_themes_button,
-    draw_configure_columns_panel, draw_connections_view, draw_disk_space_extra_tabs,
-    draw_disk_top_entries_list, draw_drivers_view, draw_hig_command_box, draw_inline_hbar,
-    draw_inline_sparkline, draw_installed_apps_view, draw_mini_sparkline_f32,
-    draw_multi_series_history_canvas, draw_multi_series_history_canvas_with_units,
-    draw_power_and_freq_view, draw_power_rail_row, draw_services_view, draw_settings_view,
-    draw_single_vfd_bar, draw_slim_permission_banner, draw_startup_view,
-    draw_system_info_and_health_view, draw_users_view, draw_wireless_radar_view, format_bytes,
-    format_metric_bytes, format_unix_timestamp_utc, health_level_hig_color, hig_amber, hig_blue,
-    hig_card, hig_card_header, hig_card_header_with_pill, hig_columns_2_equal,
-    hig_columns_2_equal_idx, hig_gray, hig_green, hig_purple, hig_red, hig_status_pill,
-    hig_view_header, metric_mib, open_macos_privacy_pane, provenance_badge_label,
-    srgb_rgba_to_color32, srgb_to_color32, trigger_wireless_scans,
+    AutomationActionRecord, AutomationRuntimeState, ColorWheelState, DiskSubTab,
+    FileLockFinderState, FileLockModalAction, GuiView, PlatformDataCache, SensorAndAiSettings,
+    SettingsTab, SlimBannerSpec, SysInfoCategory, WelcomeTourState, draw_clickable_vfd_bar,
+    draw_colors_themes_button, draw_configure_columns_panel, draw_connections_view,
+    draw_disk_space_extra_tabs, draw_disk_top_entries_list, draw_drivers_view,
+    draw_file_lock_finder_modal, draw_hig_command_box, draw_inline_hbar, draw_inline_sparkline,
+    draw_installed_apps_view, draw_mini_sparkline_f32, draw_multi_series_history_canvas,
+    draw_multi_series_history_canvas_with_units, draw_power_and_freq_view, draw_power_rail_row,
+    draw_services_view, draw_settings_view, draw_single_vfd_bar, draw_slim_permission_banner,
+    draw_startup_view, draw_system_info_and_health_view, draw_users_view, draw_welcome_tour_modal,
+    draw_wireless_radar_view, format_bytes, format_metric_bytes, format_unix_timestamp_utc,
+    health_level_hig_color, hig_amber, hig_blue, hig_card, hig_card_header,
+    hig_card_header_with_pill, hig_columns_2_equal, hig_columns_2_equal_idx, hig_gray, hig_green,
+    hig_purple, hig_red, hig_status_pill, hig_view_header, metric_mib, open_macos_privacy_pane,
+    provenance_badge_label, srgb_rgba_to_color32, srgb_to_color32, trigger_wireless_scans,
 };
 use crate::faces::{
     ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind, SensorPath,
@@ -33,7 +34,6 @@ use crate::shaders::{
     GpuDiskBlob, GpuDiskUniforms, GpuNexusGlassUniforms, GpuTunnelUniforms, SHADER_BENCHMARK_WGSL,
     SHADER_DISK_SPACE_WGSL, SHADER_NEXUSGLASS_WGSL, SHADER_VECTOR_TUNNEL_WGSL,
 };
-use raw_window_handle::HasWindowHandle;
 use crate::theme::spacing::{
     ROW_HEIGHT, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION,
     TEXT_TITLE,
@@ -48,14 +48,16 @@ use egui::{
 use egui_wgpu::winit::Painter;
 use egui_wgpu::{Callback, CallbackResources, CallbackTrait, ScreenDescriptor};
 use nexus_automation::{
-    ActionCoordinator, ActionRequest, AlertsService, AutoBalanceService, GamingModeService,
-    IdleThrottleService, MemoryReclaimService, PRIORITY_PRESET_VALUES, PerformanceProfileService,
-    ProcessRule, QuietHoursService, RulesEngine, SleepPreventionService, now_unix_ms,
+    ActionCoordinator, ActionError, ActionRequest, AlertsService, AutoBalanceService,
+    GamingModeService, IdleThrottleService, MemoryReclaimService, PRIORITY_PRESET_VALUES,
+    PerformanceProfileService, ProcessAction, ProcessActionType, ProcessRule, QuietHoursService,
+    RulesEngine, SleepPreventionService, WatchdogAction, now_unix_ms,
 };
 use nexus_collectors_macos::MacCollector;
 use nexus_collectors_macos::system_ops::{
-    MacOsUncachedDiskIo, StorageInspectorEntry, collect_mounted_volumes, collect_storage_inspector,
-    collect_system_hardware, sample_wallpaper_rgb8, statvfs_volume_bytes,
+    MacOsUncachedDiskIo, SensorBridgeConfig, StorageInspectorEntry, collect_mounted_volumes,
+    collect_storage_inspector, collect_system_hardware, find_file_locks, sample_wallpaper_rgb8,
+    set_sensor_bridge_config, statvfs_volume_bytes,
 };
 use nexus_core::{
     CadenceCoordinator, CadenceLease, DEFAULT_BENCHMARK_DURATION_SECS, DEFAULT_NEXUS_BASELINE,
@@ -73,7 +75,8 @@ use nexus_disk::{
     default_benchmark_history_path, default_disk_snapshots_db_path, default_traces_dir,
     entry_at_normalized, run_disk_benchmark, scan_directory_streaming_into_channel,
 };
-use std::collections::{HashMap, VecDeque};
+use raw_window_handle::HasWindowHandle;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
@@ -91,6 +94,7 @@ use winit::window::{Window, WindowId, WindowLevel};
 #[derive(Debug, Clone)]
 enum UserEvent {
     SnapshotReady,
+    Wake,
     Ipc(IpcCommand),
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     TrayMenu(MenuId),
@@ -160,6 +164,7 @@ struct SharedAutomationConfig {
     rules: Vec<ProcessRule>,
     autobalance_enabled: bool,
     idle_throttle_enabled: bool,
+    auto_execute: bool,
     sleep_manual_override: bool,
     quiet_hours_enabled: bool,
     quiet_hours_start: CompactString,
@@ -169,6 +174,241 @@ struct SharedAutomationConfig {
     alerts_temp_threshold: f64,
     alerts_disk_threshold: f64,
     alerts_webhook_url: Option<CompactString>,
+}
+
+const MAX_APPLIED_AUTOMATION_ACTIONS: usize = 2_048;
+
+/// Bounded deduplication set for automated process actions, keyed by `(ProcessKey, action_tag)`.
+struct BoundedAppliedActions {
+    cap: usize,
+    set: HashSet<(ProcessKey, CompactString)>,
+    order: VecDeque<(ProcessKey, CompactString)>,
+}
+
+impl BoundedAppliedActions {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            set: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+
+    fn prune_dead(&mut self, live_keys: &HashSet<ProcessKey>) {
+        if self.set.is_empty() {
+            return;
+        }
+        self.set.retain(|(k, _)| live_keys.contains(k));
+        self.order.retain(|entry| self.set.contains(entry));
+    }
+
+    fn insert(&mut self, key: ProcessKey, tag: CompactString) -> bool {
+        let entry = (key, tag);
+        if self.set.contains(&entry) {
+            return false;
+        }
+        while self.set.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.set.insert(entry.clone());
+        self.order.push_back(entry);
+        true
+    }
+
+    fn remove(&mut self, key: &ProcessKey, tag: &str) -> bool {
+        let lookup = (*key, CompactString::new(tag));
+        if self.set.remove(&lookup) {
+            self.order.retain(|item| item != &lookup);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn try_dispatch_action(
+    applied: &mut BoundedAppliedActions,
+    tx: &std::sync::mpsc::SyncSender<(ProcessKey, ProcessAction)>,
+    key: ProcessKey,
+    tag: &str,
+    action: ProcessAction,
+) {
+    if applied.insert(key, CompactString::new(tag)) {
+        let _ = tx.try_send((key, action));
+    }
+}
+
+struct AutomationEvalBatch<'a> {
+    snap: &'a SystemSnapshot,
+    rules: &'a [ProcessRule],
+    triggers: &'a [nexus_automation::RuleTriggerEvent],
+    ab_throttle_nice: i32,
+    ab_out: &'a nexus_automation::AutoBalanceOutcome,
+    idle_target_nice: i32,
+    idle_out: &'a nexus_automation::IdleThrottleOutcome,
+}
+
+fn dispatch_automation_actions(
+    batch: &AutomationEvalBatch<'_>,
+    applied: &mut BoundedAppliedActions,
+    tx: &std::sync::mpsc::SyncSender<(ProcessKey, ProcessAction)>,
+) {
+    let live_keys: HashSet<ProcessKey> = batch.snap.processes.iter().map(|p| p.key).collect();
+    applied.prune_dead(&live_keys);
+
+    for ev in batch.triggers {
+        let rule_opt = batch.rules.iter().find(|r| r.id == ev.rule_id);
+        let rule_action = rule_opt.and_then(|r| r.action);
+        if rule_action == Some(ProcessActionType::ForceKill) {
+            try_dispatch_action(
+                applied,
+                tx,
+                ev.process_key,
+                "rule_force_kill",
+                ProcessAction::ForceKill,
+            );
+            continue;
+        }
+        let terminate = ev.disallowed
+            || ev.watchdog_action == WatchdogAction::Terminate
+            || rule_action == Some(ProcessActionType::Terminate);
+        if terminate {
+            try_dispatch_action(
+                applied,
+                tx,
+                ev.process_key,
+                "rule_terminate",
+                ProcessAction::Terminate,
+            );
+            continue;
+        }
+        match rule_action {
+            Some(ProcessActionType::Suspend) => {
+                try_dispatch_action(
+                    applied,
+                    tx,
+                    ev.process_key,
+                    "rule_suspend",
+                    ProcessAction::Suspend,
+                );
+            }
+            Some(ProcessActionType::Resume) => {
+                try_dispatch_action(
+                    applied,
+                    tx,
+                    ev.process_key,
+                    "rule_resume",
+                    ProcessAction::Resume,
+                );
+            }
+            _ => {}
+        }
+
+        if ev.watchdog_action == WatchdogAction::SetEfficiencyMode {
+            try_dispatch_action(
+                applied,
+                tx,
+                ev.process_key,
+                "rule_eco_on",
+                ProcessAction::SetEfficiencyMode(true),
+            );
+        } else if let Some(enabled) = rule_opt
+            .and_then(|r| r.efficiency_mode)
+            .or_else(|| (rule_action == Some(ProcessActionType::SetEfficiencyMode)).then_some(true))
+        {
+            let tag = if enabled {
+                "rule_eco_on"
+            } else {
+                "rule_eco_off"
+            };
+            try_dispatch_action(
+                applied,
+                tx,
+                ev.process_key,
+                tag,
+                ProcessAction::SetEfficiencyMode(enabled),
+            );
+        }
+
+        if let Some(prio) = ev.target_priority {
+            let tag = format!("rule_prio:{prio}");
+            try_dispatch_action(
+                applied,
+                tx,
+                ev.process_key,
+                &tag,
+                ProcessAction::SetPriority(prio),
+            );
+        }
+
+        if let Some(mask) = ev.affinity_mask
+            && nexus_automation::affinity_supported()
+        {
+            let cpus: Vec<usize> = (0..64).filter(|bit| ((mask >> bit) & 1) != 0).collect();
+            if !cpus.is_empty() {
+                try_dispatch_action(
+                    applied,
+                    tx,
+                    ev.process_key,
+                    "rule_affinity",
+                    ProcessAction::SetAffinity(cpus),
+                );
+            }
+        }
+    }
+
+    for r in &batch.ab_out.throttled {
+        applied.remove(&r.key, "ab_restore");
+        try_dispatch_action(
+            applied,
+            tx,
+            r.key,
+            "ab_throttle",
+            ProcessAction::SetPriority(batch.ab_throttle_nice),
+        );
+    }
+    for r in &batch.ab_out.restored {
+        if applied.remove(&r.key, "ab_throttle") && live_keys.contains(&r.key) {
+            try_dispatch_action(
+                applied,
+                tx,
+                r.key,
+                "ab_restore",
+                ProcessAction::SetPriority(r.original_priority),
+            );
+        }
+    }
+
+    for r in &batch.idle_out.newly_throttled {
+        applied.remove(&r.key, "idle_restore");
+        try_dispatch_action(
+            applied,
+            tx,
+            r.key,
+            "idle_throttle",
+            ProcessAction::SetPriority(batch.idle_target_nice),
+        );
+    }
+    for r in &batch.idle_out.restored {
+        if applied.remove(&r.key, "idle_throttle") && live_keys.contains(&r.key) {
+            try_dispatch_action(
+                applied,
+                tx,
+                r.key,
+                "idle_restore",
+                ProcessAction::SetPriority(r.original_priority),
+            );
+        }
+    }
 }
 
 /// Custom `wgpu` pipeline resources stored inside `egui_wgpu::Renderer::callback_resources`.
@@ -683,7 +923,8 @@ impl CallbackTrait for NexusGlassPaintCallback {
                 || pipes.nexusglass_tex_size != (frame.width, frame.height)
             {
                 if pipes.nexusglass_tex_size != (frame.width, frame.height) {
-                    let max_mips = 32u32.saturating_sub(frame.width.max(frame.height).leading_zeros());
+                    let max_mips =
+                        32u32.saturating_sub(frame.width.max(frame.height).leading_zeros());
                     let mip_count = 7u32.min(max_mips).max(1);
                     let tex = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("nexus_nexusglass_backdrop_capture"),
@@ -989,6 +1230,10 @@ struct LaunchHarnessOptions {
     test_export: Option<PathBuf>,
     /// `--test-import <path>`: imports `path` as a new page (no dialog, in memory only).
     test_import: Option<PathBuf>,
+    /// `--nexusglass`: enables opt-in NexusGlass for this run without saving prefs.
+    nexusglass: bool,
+    /// `--nexusglass-freeze`: holds the last backdrop frame behind the window.
+    nexusglass_freeze: bool,
 }
 
 impl LaunchHarnessOptions {
@@ -1006,6 +1251,8 @@ impl LaunchHarnessOptions {
             || self.test_confirm_switch
             || self.test_export.is_some()
             || self.test_import.is_some()
+            || self.nexusglass
+            || self.nexusglass_freeze
     }
 }
 
@@ -1226,7 +1473,7 @@ struct CachedThemeSignature {
     display_mode: DisplayMode,
     glass_preset: CrystalGlassPreset,
     custom_preset: Option<ThemePresetMetadata>,
-    use_crystal_glass_backdrop: bool,
+    nexusglass_enabled: bool,
     display_saturation_bits: u32,
     system_is_dark: bool,
     density: Density,
@@ -1405,15 +1652,18 @@ struct GuiApp {
     // Modals & Overlays
     command_palette_open: bool,
     command_palette_query: String,
+    welcome_seen: bool,
+    welcome_tour: WelcomeTourState,
     screensaver_active: bool,
     screensaver_last_pointer_activity: Instant,
     last_snapshot_received_at: Instant,
     shared_telemetry: Arc<parking_lot::Mutex<SharedScreensaverTelemetry>>,
 
-    // Companion Remote Server
+    // Companion Remote Server & Opt-In Bridges
     remote_server: Option<RemoteServerHandle>,
     remote_allow_cgnat: bool,
     remote_advertise_bonjour: bool,
+    sensor_ai: SensorAndAiSettings,
 
     // Flight Recorder & DB
     flight_recorder: VecDeque<Arc<SystemSnapshot>>,
@@ -1437,10 +1687,14 @@ struct GuiApp {
     mem_reclaim: MemoryReclaimService,
     action_coord: ActionCoordinator,
     action_status: String,
+    eco_qos_rx: Option<std::sync::mpsc::Receiver<String>>,
+    file_lock_finder: FileLockFinderState,
+    pending_dropped_paths: Vec<PathBuf>,
     confirm_skips: crate::confirm::ConfirmSkips,
     pending_confirm: Option<PendingConfirm>,
     priority_dialog: Option<PriorityDialog>,
     affinity_dialog: Option<AffinityDialog>,
+    automation_auto_execute: bool,
     sleep_preventing: bool,
     alerts_cpu_thresh: f64,
     alerts_mem_thresh: f64,
@@ -1512,6 +1766,7 @@ impl GuiApp {
         ipc_guard: Option<SingleInstanceGuard>,
         shared_telemetry: Arc<parking_lot::Mutex<SharedScreensaverTelemetry>>,
         screenshot_out: Option<PathBuf>,
+        screenshot_redact: bool,
         auto_exit_ms: Option<u64>,
         initial_view: GuiView,
         initial_disk_mode: i32,
@@ -1570,6 +1825,7 @@ impl GuiApp {
             rules: saved_prefs.rules.clone(),
             autobalance_enabled: saved_prefs.autobalance_enabled,
             idle_throttle_enabled: saved_prefs.idle_throttle_enabled,
+            auto_execute: saved_prefs.automation_auto_execute,
             sleep_manual_override: saved_prefs.sleep_prevention_enabled,
             quiet_hours_enabled: saved_prefs.quiet_hours_enabled,
             quiet_hours_start: saved_prefs.quiet_hours_start.clone(),
@@ -1596,6 +1852,7 @@ impl GuiApp {
             if let (Some(db), Some(rt)) = (store, rt) {
                 rt.block_on(async move {
                     let mut last_write_ms: i64 = 0;
+                    let mut last_rollup_ms: i64 = 0;
                     let mut writes_since_prune: u32 = 0;
                     let mut cached_cnt = db.row_count().unwrap_or(0);
                     while let Some(snap) = storage_rx.recv().await {
@@ -1619,6 +1876,12 @@ impl GuiApp {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .storage_rows_written = cached_cnt;
                         }
+                        if last_rollup_ms == 0 || now_ms.saturating_sub(last_rollup_ms) >= 30_000 {
+                            let now_secs = now_ms / 1000;
+                            if db.record_process_rollup_snapshot(now_secs, &snap).is_ok() {
+                                last_rollup_ms = now_ms;
+                            }
+                        }
                     }
                 });
             }
@@ -1626,6 +1889,48 @@ impl GuiApp {
 
         // Wire `SnapshotHub::automation_rx` -> `RulesEngine`, `AutoBalance`, `IdleThrottle`,
         // `SleepPreventionService` (`caffeinate -di`), `QuietHoursService`, and `AlertsService`
+        let (auto_act_tx, auto_act_rx) =
+            std::sync::mpsc::sync_channel::<(ProcessKey, ProcessAction)>(256);
+        let rt_act_bg = Arc::clone(&auto_runtime_shared);
+        let act_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let coord = ActionCoordinator::new();
+            while let Ok((key, action)) = auto_act_rx.recv() {
+                let record = match coord.execute_action(&key, action.clone(), false) {
+                    Ok(receipt) => AutomationActionRecord {
+                        succeeded: true,
+                        pid: receipt.pid,
+                        process_name: receipt.process_name.to_string(),
+                        action: receipt.action,
+                        detail: receipt.detail,
+                    },
+                    Err(ActionError::Refused { pid, reason }) => AutomationActionRecord {
+                        succeeded: false,
+                        pid,
+                        process_name: "process".to_string(),
+                        action: format!("{action:?}"),
+                        detail: format!("Refused: {reason}"),
+                    },
+                    Err(err) => AutomationActionRecord {
+                        succeeded: false,
+                        pid: key.pid,
+                        process_name: "process".to_string(),
+                        action: format!("{action:?}"),
+                        detail: crate::confirm::describe_error(&err),
+                    },
+                };
+                {
+                    let mut st = rt_act_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    st.recent_automation_actions.push(record);
+                    if st.recent_automation_actions.len() > 20 {
+                        let drop_n = st.recent_automation_actions.len() - 20;
+                        st.recent_automation_actions.drain(..drop_n);
+                    }
+                }
+                let _ = act_proxy.send_event(UserEvent::Wake);
+            }
+        });
+
         let mut auto_rx = hub.automation_rx;
         let cfg_bg = Arc::clone(&auto_config_shared);
         let rt_bg = Arc::clone(&auto_runtime_shared);
@@ -1637,6 +1942,7 @@ impl GuiApp {
             let mut sleep_svc = SleepPreventionService::new(is_headless_screenshot);
             let mut qh = QuietHoursService::default();
             let mut alerts = AlertsService::default();
+            let mut applied_actions = BoundedAppliedActions::new(MAX_APPLIED_AUTOMATION_ACTIONS);
 
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1662,7 +1968,21 @@ impl GuiApp {
                         let qh_active = qh.evaluate_now();
                         let triggers = r_engine.evaluate_with_watchdogs(&snap, now_ms);
                         let ab_out = ab.evaluate_cycle(&snap, None, now_ms);
-                        let _idle_out = idle.evaluate(&snap, None, now_ms);
+                        let idle_out = idle.evaluate(&snap, None, now_ms);
+                        if cfg.auto_execute {
+                            let batch = AutomationEvalBatch {
+                                snap: &snap,
+                                rules: &r_engine.rules,
+                                triggers: &triggers,
+                                ab_throttle_nice: ab.throttle_nice,
+                                ab_out: &ab_out,
+                                idle_target_nice: idle.target_nice,
+                                idle_out: &idle_out,
+                            };
+                            dispatch_automation_actions(&batch, &mut applied_actions, &auto_act_tx);
+                        } else {
+                            applied_actions.clear();
+                        }
                         sleep_svc.manual_override = cfg.sleep_manual_override;
                         let sleep_on = sleep_svc.evaluate(&snap, &r_engine.rules);
                         let fired = alerts.evaluate_with_state(&snap, now_ms, qh_active);
@@ -1724,6 +2044,15 @@ impl GuiApp {
             }
         }
         saved_prefs.apply_to_theme(&mut app.theme);
+        if app.theme.os_reduced_transparency {
+            app.theme.nexusglass_enabled = false;
+        }
+        if harness.nexusglass && !app.theme.os_reduced_transparency {
+            app.theme.nexusglass_enabled = true;
+        }
+        if harness.nexusglass_freeze {
+            app.theme.nexusglass_freeze_behind = true;
+        }
         if let Some(ref q) = harness.preset_query {
             let ql = q.trim().to_ascii_lowercase();
             if let Some(matched) = CrystalGlassPreset::ALL.into_iter().find(|p| {
@@ -1754,7 +2083,18 @@ impl GuiApp {
                 * active_meta.font_size_multiplier.clamp(0.75, 2.0),
         );
 
-        let default_scan_dir = Path::new("/Users/josh/Github/nexus-system-monitor-rs");
+        let default_scan_dir = if screenshot_redact {
+            #[cfg(target_os = "macos")]
+            {
+                Path::new("/System/Applications")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Path::new("/usr")
+            }
+        } else {
+            Path::new("/Users/josh/Github/nexus-system-monitor-rs")
+        };
         let fallback_dir = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from)
@@ -1808,6 +2148,12 @@ impl GuiApp {
         };
 
         let mut platform_cache = PlatformDataCache::new();
+        {
+            let wake_proxy = proxy.clone();
+            platform_cache.set_telemetry_wake_callback(Arc::new(move || {
+                let _ = wake_proxy.send_event(UserEvent::Wake);
+            }));
+        }
         platform_cache.process_columns = saved_prefs.process_columns.clone();
         crate::table_header::merge_catalog(&mut platform_cache.process_columns);
         platform_cache.app_columns = saved_prefs.app_columns.clone();
@@ -1818,7 +2164,12 @@ impl GuiApp {
             platform_cache.process_columns_open = true;
             platform_cache.app_columns_open = true;
         }
-        platform_cache.hardware = Some(collect_system_hardware());
+        if screenshot_redact {
+            platform_cache.apply_screenshot_redaction();
+        } else {
+            platform_cache.hardware = Some(std::borrow::Cow::Borrowed(collect_system_hardware()));
+        }
+        let _ = platform_cache.ensure_hardware();
         platform_cache.ensure_loaded_sync_for_view(initial_view);
         if initial_view == GuiView::Dest(Destination::DiskSpace) {
             platform_cache.volumes = collect_mounted_volumes();
@@ -1881,6 +2232,25 @@ impl GuiApp {
             DisplayMode::Color | DisplayMode::Mono => DisplayMode::Green,
             other => other,
         };
+
+        let sensor_ai = SensorAndAiSettings {
+            hwinfo_bridge_enabled: saved_prefs.hwinfo_bridge_enabled,
+            lhm_bridge_enabled: saved_prefs.lhm_bridge_enabled,
+            lhm_bridge_url: if saved_prefs.lhm_bridge_url.trim().is_empty() {
+                "http://127.0.0.1:8085/data.json".to_string()
+            } else {
+                saved_prefs.lhm_bridge_url.clone()
+            },
+            ai_mcp_enabled: saved_prefs.ai_mcp_enabled,
+            screenshot_redact,
+        };
+        let welcome_open =
+            !saved_prefs.welcome_seen && screenshot_out.is_none() && !harness.is_test_mode();
+        set_sensor_bridge_config(SensorBridgeConfig {
+            hwinfo_enabled: sensor_ai.hwinfo_bridge_enabled,
+            lhm_enabled: sensor_ai.lhm_bridge_enabled,
+            lhm_url: sensor_ai.lhm_bridge_url.clone(),
+        });
 
         let mut app_obj = Self {
             window: None,
@@ -1987,6 +2357,8 @@ impl GuiApp {
             saved_custom_presets,
             command_palette_open: false,
             command_palette_query: String::new(),
+            welcome_seen: saved_prefs.welcome_seen,
+            welcome_tour: WelcomeTourState::new(welcome_open),
             screensaver_active,
             screensaver_last_pointer_activity: Instant::now(),
             last_snapshot_received_at: Instant::now(),
@@ -1994,6 +2366,7 @@ impl GuiApp {
             remote_server: None,
             remote_allow_cgnat: false,
             remote_advertise_bonjour: true,
+            sensor_ai,
             flight_recorder: VecDeque::from([initial_snap.clone()]),
             scrub_index: None,
             snapshot_db,
@@ -2018,10 +2391,14 @@ impl GuiApp {
             mem_reclaim: MemoryReclaimService::default(),
             action_coord,
             action_status: initial_status,
+            eco_qos_rx: None,
+            file_lock_finder: FileLockFinderState::default(),
+            pending_dropped_paths: Vec::new(),
             confirm_skips: saved_prefs.confirm_skips,
             pending_confirm: None,
             priority_dialog: None,
             affinity_dialog: None,
+            automation_auto_execute: saved_prefs.automation_auto_execute,
             sleep_preventing: saved_prefs.sleep_prevention_enabled,
             alerts_cpu_thresh: saved_prefs.alerts_cpu_threshold,
             alerts_mem_thresh: saved_prefs.alerts_mem_threshold,
@@ -2275,6 +2652,7 @@ impl GuiApp {
         cfg.rules = self.rules_engine.rules.clone();
         cfg.autobalance_enabled = self.autobalance.enabled;
         cfg.idle_throttle_enabled = self.idle_throttle.enabled;
+        cfg.auto_execute = self.automation_auto_execute;
         cfg.sleep_manual_override = self.sleep_preventing;
         cfg.quiet_hours_enabled = self.quiet_hours.enabled;
         cfg.quiet_hours_start = self.quiet_hours.start_hhmm.clone();
@@ -2320,6 +2698,7 @@ impl GuiApp {
         prefs.sleep_prevention_enabled = self.sleep_preventing;
         prefs.idle_throttle_enabled = self.idle_throttle.enabled;
         prefs.autobalance_enabled = self.autobalance.enabled;
+        prefs.automation_auto_execute = self.automation_auto_execute;
         prefs.saved_custom_presets = self.saved_custom_presets.clone();
         prefs.process_columns = self.platform_cache.process_columns.clone();
         prefs.process_show_filter = self.app.process_table.show_filter;
@@ -2328,6 +2707,11 @@ impl GuiApp {
         prefs.popout_pos_x = self.popout_pos_x;
         prefs.popout_pos_y = self.popout_pos_y;
         prefs.confirm_skips = self.confirm_skips;
+        prefs.hwinfo_bridge_enabled = self.sensor_ai.hwinfo_bridge_enabled;
+        prefs.lhm_bridge_enabled = self.sensor_ai.lhm_bridge_enabled;
+        prefs.lhm_bridge_url = self.sensor_ai.lhm_bridge_url.clone();
+        prefs.ai_mcp_enabled = self.sensor_ai.ai_mcp_enabled;
+        prefs.welcome_seen = self.welcome_seen;
         let _ = prefs.save_to(&self.prefs_path);
     }
 
@@ -3268,10 +3652,107 @@ impl GuiApp {
             }
             4 => self.screensaver_active = true,
             5 => self.optimize_memory_dry_run(),
+            6 => {
+                self.active_view = GuiView::Dest(Destination::Benchmarks);
+            }
+            7 => self.file_lock_finder.open_dialog(),
+            8 => self.welcome_tour.replay(),
             _ => {
                 self.active_view = GuiView::Dest(Destination::Benchmarks);
             }
         }
+    }
+
+    fn poll_eco_qos_result(&mut self) {
+        let Some(rx) = &self.eco_qos_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(msg) => {
+                self.action_status = msg;
+                self.eco_qos_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.eco_qos_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn start_file_lock_scan(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.file_lock_finder.begin_scan(paths.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.file_lock_finder.scan_rx = Some(rx);
+        let ctx = self.egui_ctx.clone();
+        let proxy = self.event_proxy.clone();
+        std::thread::Builder::new()
+            .name("nexus-file-lock-scan".to_string())
+            .spawn(move || {
+                let report = find_file_locks(&paths);
+                let _ = tx.send(report);
+                ctx.request_repaint();
+                let _ = proxy.send_event(UserEvent::Wake);
+            })
+            .ok();
+    }
+
+    fn spawn_file_lock_picker(&mut self, folder: bool) {
+        if self.file_lock_finder.picker_rx.is_some() {
+            return;
+        }
+        let mut dialog = rfd::AsyncFileDialog::new().set_title(if folder {
+            "Pick Folder for File Lock Finder"
+        } else {
+            "Pick File for File Lock Finder"
+        });
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.egui_ctx.clone();
+        let proxy = self.event_proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("nexus-file-lock-picker".to_string())
+            .spawn(move || {
+                let picked = if folder {
+                    block_on_dialog(dialog.pick_folder()).map(|h| h.path().to_path_buf())
+                } else {
+                    block_on_dialog(dialog.pick_file()).map(|h| h.path().to_path_buf())
+                };
+                let _ = tx.send(picked);
+                ctx.request_repaint();
+                let _ = proxy.send_event(UserEvent::Wake);
+            });
+        match spawned {
+            Ok(_) => self.file_lock_finder.picker_rx = Some(rx),
+            Err(e) => {
+                self.action_status = format!("File Lock Finder picker failed to open: {e}");
+            }
+        }
+    }
+
+    fn spawn_file_lock_terminate(&mut self, pid: u32, key: ProcessKey) {
+        if self.file_lock_finder.terminating_pid.is_some() {
+            return;
+        }
+        self.file_lock_finder.terminating_pid = Some(pid);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.file_lock_finder.terminate_rx = Some(rx);
+        let ctx = self.egui_ctx.clone();
+        let proxy = self.event_proxy.clone();
+        std::thread::Builder::new()
+            .name("nexus-file-lock-terminate".to_string())
+            .spawn(move || {
+                let res =
+                    ActionCoordinator::new().execute_action(&key, ProcessAction::Terminate, false);
+                let _ = tx.send((pid, res));
+                ctx.request_repaint();
+                let _ = proxy.send_event(UserEvent::Wake);
+            })
+            .ok();
     }
 
     fn optimize_memory_dry_run(&mut self) {
@@ -3649,13 +4130,13 @@ impl GuiApp {
                     continue;
                 }
                 if let Some(m) = sp.resolve_metric(snap) {
-                    let entry = self
-                        .sensor_histories
-                        .entry(key)
-                        .or_insert_with(|| TrackedHistoryEntry {
-                            graph: CompressedHistoryGraph::new(256),
-                            last_seen: now,
-                        });
+                    let entry =
+                        self.sensor_histories
+                            .entry(key)
+                            .or_insert_with(|| TrackedHistoryEntry {
+                                graph: CompressedHistoryGraph::new(256),
+                                last_seen: now,
+                            });
                     entry.last_seen = now;
                     push_graph_metric(&mut entry.graph, pre_sec, sec, seed_two_points, &m);
                 }
@@ -3665,13 +4146,12 @@ impl GuiApp {
                 && let Some((sp, _)) = tile.members.first()
                 && let Some(m) = sp.resolve_metric(snap)
             {
-                let entry = self
-                    .tile_histories
-                    .entry(lt.id.clone())
-                    .or_insert_with(|| TrackedHistoryEntry {
+                let entry = self.tile_histories.entry(lt.id.clone()).or_insert_with(|| {
+                    TrackedHistoryEntry {
                         graph: CompressedHistoryGraph::new(256),
                         last_seen: now,
-                    });
+                    }
+                });
                 entry.last_seen = now;
                 push_graph_metric(&mut entry.graph, pre_sec, sec, seed_two_points, &m);
             }
@@ -3821,6 +4301,14 @@ impl GuiApp {
         self.last_frame_instant = now;
 
         self.platform_cache.poll_async_workers();
+        self.poll_eco_qos_result();
+        if !self.pending_dropped_paths.is_empty() {
+            let dropped = std::mem::take(&mut self.pending_dropped_paths);
+            self.start_file_lock_scan(dropped);
+        }
+        if let Some(picked) = self.file_lock_finder.poll_channels() {
+            self.start_file_lock_scan(vec![picked]);
+        }
         if self.platform_cache.app_live_usage.is_empty()
             && !self.platform_cache.installed_apps.is_empty()
         {
@@ -3832,7 +4320,8 @@ impl GuiApp {
         let mut prefs_dirty = false;
 
         let view_at_frame_start = self.active_view;
-        let esc_was_free = !self.command_palette_open && !self.screensaver_active;
+        let esc_was_free =
+            !self.command_palette_open && !self.welcome_tour.open && !self.screensaver_active;
 
         // Global Keyboard Shortcuts: Cmd/Ctrl+K Command Palette & F12 Screensaver & Escape
         ui.ctx().input(|inp| {
@@ -3849,6 +4338,10 @@ impl GuiApp {
             if inp.key_pressed(Key::Escape) {
                 if self.command_palette_open {
                     self.command_palette_open = false;
+                } else if self.welcome_tour.open {
+                    self.welcome_tour.dismiss();
+                    self.welcome_seen = true;
+                    prefs_dirty = true;
                 } else if self.screensaver_active {
                     self.screensaver_active = false;
                 }
@@ -3894,8 +4387,12 @@ impl GuiApp {
         };
 
         let active_meta = self.app.theme.active_preset_metadata();
-        let active_dark = active_meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
-        let glass_on = self.app.theme.use_crystal_glass_backdrop;
+        let active_dark =
+            active_meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
+        if self.app.theme.os_reduced_transparency {
+            self.app.theme.nexusglass_enabled = false;
+        }
+        let glass_on = self.app.theme.effective_nexusglass_enabled();
         if self.last_glass_applied != Some((glass_on, active_dark))
             && let Some(window) = &self.window
         {
@@ -3903,7 +4400,8 @@ impl GuiApp {
             window.set_transparent(glass_on);
             if let Ok(handle) = window.window_handle() {
                 self.app.theme.glass_backend =
-                    self.glass_controller.apply(handle, glass_on, active_dark, 10.0);
+                    self.glass_controller
+                        .apply(handle, glass_on, active_dark, 10.0);
             }
             self.last_glass_applied = Some((glass_on, active_dark));
         }
@@ -3934,7 +4432,7 @@ impl GuiApp {
 
         // Apply DisplayMode window background, Crystal-Glass adaptive surfaces & specular borders
         // Cached by theme signature so idle/live frames skip rebuilding egui::Visuals and styles.
-        let glass_alpha = if self.app.theme.use_crystal_glass_backdrop {
+        let glass_alpha = if glass_on {
             let (win_wash, _) =
                 crate::theme::glass_washes(active_dark, self.app.theme.nexusglass_surface_wash);
             (win_wash * 255.0).round().clamp(0.0, 255.0) as u8
@@ -3945,7 +4443,7 @@ impl GuiApp {
             display_mode: self.app.theme.display_mode,
             glass_preset: self.app.theme.glass_preset,
             custom_preset: self.app.theme.custom_preset.clone(),
-            use_crystal_glass_backdrop: self.app.theme.use_crystal_glass_backdrop,
+            nexusglass_enabled: glass_on,
             display_saturation_bits: self.app.theme.display_saturation.to_bits(),
             system_is_dark: self.app.theme.system_is_dark,
             density: self.app.theme.density,
@@ -3969,7 +4467,7 @@ impl GuiApp {
             };
             let (win_wash, card_wash) =
                 crate::theme::glass_washes(is_dark, self.app.theme.nexusglass_surface_wash);
-            let (win_alpha, card_alpha) = if self.app.theme.use_crystal_glass_backdrop {
+            let (win_alpha, card_alpha) = if glass_on {
                 (
                     (win_wash * 255.0).round().clamp(0.0, 255.0) as u8,
                     (card_wash * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -4000,11 +4498,7 @@ impl GuiApp {
                 card_alpha,
             );
             let control_fill = stepped_control_fill(surf_col, is_dark);
-            let faint_alpha = if self.app.theme.use_crystal_glass_backdrop {
-                card_alpha.max(28)
-            } else {
-                215
-            };
+            let faint_alpha = if glass_on { card_alpha.max(28) } else { 215 };
             let faint_col = Color32::from_rgba_unmultiplied(
                 surf_col.r(),
                 surf_col.g(),
@@ -4015,7 +4509,7 @@ impl GuiApp {
             let active_col =
                 Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72);
             visuals.panel_fill = win_bg;
-            visuals.window_fill = if self.app.theme.use_crystal_glass_backdrop {
+            visuals.window_fill = if glass_on {
                 Color32::from_rgba_unmultiplied(
                     win_bg.r(),
                     win_bg.g(),
@@ -4109,7 +4603,7 @@ impl GuiApp {
 
         let health_summary = self.health_report();
 
-        if self.app.theme.use_crystal_glass_backdrop {
+        if glass_on {
             let vp_rect = ui.ctx().viewport_rect();
             let scale = ui.ctx().pixels_per_point();
             let surf_rgb = self
@@ -4141,7 +4635,7 @@ impl GuiApp {
         }
 
         // Clean Apple HIG Top Toolbar: title, health chip, command palette, more features menu.
-        let top_bar_fill = if self.app.theme.use_crystal_glass_backdrop {
+        let top_bar_fill = if glass_on {
             Color32::TRANSPARENT
         } else {
             win_bg
@@ -4394,7 +4888,7 @@ impl GuiApp {
             });
 
         // Left 4-Section Grouped macOS Sidebar (navigation + pinned bottom footer)
-        let sidebar_alpha = if self.app.theme.use_crystal_glass_backdrop {
+        let sidebar_alpha = if glass_on {
             (crate::theme::glass_bar_wash(active_dark, self.app.theme.nexusglass_surface_wash)
                 * 255.0)
                 .round()
@@ -4867,6 +5361,7 @@ impl GuiApp {
                     let new_rule_pattern = &mut self.new_rule_pattern;
                     let new_rule_cpu_threshold = &mut self.new_rule_cpu_threshold;
                     let last_tint_mode = &mut self.last_tint_mode;
+                    let mut replay_welcome = false;
                     let settings_dirty = draw_settings_view(
                         ui,
                         &mut self.settings_tab,
@@ -4877,6 +5372,7 @@ impl GuiApp {
                         &mut self.quiet_hours,
                         &mut self.autobalance,
                         &mut self.idle_throttle,
+                        &mut self.automation_auto_execute,
                         &mut self.alerts_cpu_thresh,
                         &mut self.alerts_mem_thresh,
                         &mut self.alerts_temp_thresh,
@@ -4886,8 +5382,10 @@ impl GuiApp {
                         &mut self.remote_server,
                         &mut self.remote_allow_cgnat,
                         &mut self.remote_advertise_bonjour,
+                        &mut self.sensor_ai,
                         self.tokio_rt.handle(),
                         &mut self.action_status,
+                        &mut replay_welcome,
                         accent,
                         &mut |ui, theme| {
                             let (dirty, actions) = draw_chrome_controls(
@@ -4921,6 +5419,9 @@ impl GuiApp {
                         },
                         &mut |ui| self.update.settings_controls(ui),
                     );
+                    if replay_welcome {
+                        self.welcome_tour.replay();
+                    }
                     if reset_confirmations {
                         chrome_actions.push(ChromeAction::ResetConfirmations);
                     }
@@ -4939,10 +5440,39 @@ impl GuiApp {
             self.draw_command_palette_modal(ui, accent);
         }
 
+        // First-launch / replay Welcome & Feature Intro Modal
+        let welcome_outcome = draw_welcome_tour_modal(
+            ui.ctx(),
+            &mut self.welcome_tour,
+            &mut self.app.theme,
+            accent,
+        );
+        if welcome_outcome.completed_or_skipped {
+            self.welcome_seen = true;
+        }
+        if welcome_outcome.prefs_dirty {
+            prefs_dirty = true;
+        }
+
         let update_ctx = ui.ctx().clone();
         self.update.show(&update_ctx);
         self.draw_process_dialogs(&update_ctx);
         self.draw_process_confirm(&update_ctx);
+        let file_lock_actions =
+            draw_file_lock_finder_modal(&update_ctx, &mut self.file_lock_finder, accent);
+        for action in file_lock_actions {
+            match action {
+                FileLockModalAction::PickFile => self.spawn_file_lock_picker(false),
+                FileLockModalAction::PickFolder => self.spawn_file_lock_picker(true),
+                FileLockModalAction::Recheck => {
+                    let paths = self.file_lock_finder.target_paths.clone();
+                    self.start_file_lock_scan(paths);
+                }
+                FileLockModalAction::Terminate { pid, key } => {
+                    self.spawn_file_lock_terminate(pid, key);
+                }
+            }
+        }
 
         // Page edit shortcuts: Cmd/Ctrl+Z, Shift+Cmd/Ctrl+Z and Esc. They run after every
         // dialog and modal of the frame, so a dialog that closes on Esc takes the key first,
@@ -4951,6 +5481,7 @@ impl GuiApp {
             && !self.page_editor.is_confirming()
             && esc_was_free
             && !self.command_palette_open
+            && !self.welcome_tour.open
             && self.page_dialog.is_none()
             && self.active_view == GuiView::Dest(Destination::Summary)
             && !ui.ctx().egui_wants_keyboard_input()
@@ -5601,7 +6132,7 @@ impl GuiApp {
                             }
                             HostPlatform::Linux => "Action: Toggle Prevent Sleep (systemd-inhibit)",
                         };
-                        let actions: [(&str, u8); 7] = [
+                        let actions: [(&str, u8); 9] = [
                             ("Action: Toggle Gaming Mode", 0),
                             ("Action: Toggle Popout Mini-Monitor Window", 1),
                             ("Action: Toggle Edit Dashboard Page", 2),
@@ -5609,6 +6140,8 @@ impl GuiApp {
                             ("Action: Launch F12 Tempest Tunnel Screensaver", 4),
                             ("Action: Optimize Memory (dry run)", 5),
                             ("Action: Run Benchmark", 6),
+                            ("Action: File Lock Finder", 7),
+                            ("Action: Replay Welcome Tour", 8),
                         ];
                         let mut palette_pick: Option<u8> = None;
                         for (lbl, code) in actions {
@@ -7187,7 +7720,7 @@ impl GuiApp {
                                 );
                             });
 
-                            if let Some(hw) = self.platform_cache.hardware {
+                            if let Some(hw) = self.platform_cache.hardware.as_deref() {
                                 let up_text = SensorPath::new("os", "system", "uptime")
                                     .resolve_value_with_hw(&self.snapshot, Some(hw))
                                     .map(|v| v.format_display(""))
@@ -9023,7 +9556,7 @@ impl GuiApp {
         accent: Color32,
         compact: bool,
     ) {
-        let hw = self.platform_cache.hardware;
+        let hw = self.platform_cache.hardware.as_deref();
         match face {
             FaceKind::VfdSegmentedMeter => {
                 let items = if expanded.is_empty() {
@@ -9775,10 +10308,7 @@ impl GuiApp {
         let plat = HostPlatform::current();
         let sp = &self.snapshot.hardware_telemetry.soc_power;
         let th = &self.snapshot.hardware_telemetry.thermals;
-        let hw = *self
-            .platform_cache
-            .hardware
-            .get_or_insert_with(collect_system_hardware);
+        let hw = self.platform_cache.ensure_hardware().clone();
 
         match subtab {
             PerfSubTab::Cpu => {
@@ -11340,6 +11870,15 @@ impl GuiApp {
                             self.app.process_table.inspector_open =
                                 !self.app.process_table.inspector_open;
                         }
+                        if ui
+                            .selectable_label(self.file_lock_finder.open, "File Locks...")
+                            .on_hover_text(
+                                "Open File Lock Finder to inspect processes holding locks on a file or folder.",
+                            )
+                            .clicked()
+                        {
+                            self.file_lock_finder.open_dialog();
+                        }
                     });
                 });
             } else {
@@ -11362,6 +11901,15 @@ impl GuiApp {
                     {
                         self.platform_cache.process_columns_open =
                             !self.platform_cache.process_columns_open;
+                    }
+                    if ui
+                        .selectable_label(self.file_lock_finder.open, "File Locks...")
+                        .on_hover_text(
+                            "Open File Lock Finder to inspect processes holding locks on a file or folder.",
+                        )
+                        .clicked()
+                    {
+                        self.file_lock_finder.open_dialog();
                     }
                 });
             }
@@ -11976,6 +12524,7 @@ impl GuiApp {
             || self.priority_dialog.is_some()
             || self.affinity_dialog.is_some()
             || self.command_palette_open
+            || self.welcome_tour.open
             || ctx.egui_wants_keyboard_input()
         {
             return None;
@@ -12281,6 +12830,54 @@ impl GuiApp {
                     _ => {}
                 }
             }
+            ProcessRowAction::EfficiencyMode(enabled) => {
+                let targets = Self::targets_for(keys, rows);
+                if targets.is_empty() {
+                    return;
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.eco_qos_rx = Some(rx);
+                let ctx = ctx.clone();
+                let proxy = self.event_proxy.clone();
+                self.action_status = format!(
+                    "{} Efficiency Mode (EcoQoS) for {} process(es)...",
+                    if enabled { "Enabling" } else { "Disabling" },
+                    targets.len()
+                );
+                std::thread::Builder::new()
+                    .name("nexus-ecoqos-action".to_string())
+                    .spawn(move || {
+                        let coord = ActionCoordinator::new();
+                        let mut parts = Vec::new();
+                        for (key, name) in targets {
+                            match coord.execute_action(
+                                &key,
+                                ProcessAction::SetEfficiencyMode(enabled),
+                                false,
+                            ) {
+                                Ok(receipt) => parts.push(format!(
+                                    "{} (PID {}): {} ({})",
+                                    receipt.process_name,
+                                    receipt.pid,
+                                    receipt.action,
+                                    receipt.detail
+                                )),
+                                Err(ActionError::Refused { pid, reason }) => {
+                                    parts.push(format!("Refused {name} (PID {pid}): {reason}"));
+                                }
+                                Err(err) => parts.push(format!(
+                                    "EcoQoS failed for {name} (PID {}): {}",
+                                    key.pid,
+                                    crate::confirm::describe_error(&err)
+                                )),
+                            }
+                        }
+                        let _ = tx.send(parts.join(" · "));
+                        ctx.request_repaint();
+                        let _ = proxy.send_event(UserEvent::Wake);
+                    })
+                    .ok();
+            }
             ProcessRowAction::Pin => {
                 for r in rows.iter().filter(|r| keys.contains(&r.snapshot.key)) {
                     let _ = self.snapshot_db.pin_exited_process(&r.snapshot);
@@ -12313,10 +12910,11 @@ impl GuiApp {
     }
 
     fn draw_apple_silicon_view(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        let hw = self.platform_cache.ensure_hardware();
         render_hardware_architecture_view_for_platform(
             ui,
             &self.snapshot,
-            self.platform_cache.hardware,
+            Some(hw),
             HostPlatform::current(),
             accent,
         );
@@ -12524,6 +13122,15 @@ impl GuiApp {
                             if target.exists() {
                                 self.start_disk_scan(target);
                             }
+                        }
+                        if ui
+                            .button("File Locks...")
+                            .on_hover_text(
+                                "Inspect which processes hold open file handles on a file or folder.",
+                            )
+                            .clicked()
+                        {
+                            self.file_lock_finder.open_dialog();
                         }
                     };
                     if row_w >= 540.0 {
@@ -14858,6 +15465,7 @@ enum ProcessRowAction {
     Affinity,
     /// Index into `nexus_automation::common_signals()`.
     Signal(usize),
+    EfficiencyMode(bool),
     Pin,
     CopyPid,
     CopyName,
@@ -14888,6 +15496,8 @@ impl ProcessRowAction {
             Self::Priority => "Priority...",
             Self::Affinity => "Affinity...",
             Self::Signal(_) => "Send Signal",
+            Self::EfficiencyMode(true) => "Enable Efficiency Mode (EcoQoS)",
+            Self::EfficiencyMode(false) => "Disable Efficiency Mode (EcoQoS)",
             Self::Pin => "Pin",
             Self::CopyPid => "Copy PID",
             Self::CopyName => "Copy Name",
@@ -14904,6 +15514,9 @@ impl ProcessRowAction {
             Self::Priority => "Set the nice value of the selected processes (asks first)",
             Self::Affinity => "Choose which CPUs the selected processes may use (asks first)",
             Self::Signal(_) => "Send a signal to the selected processes (asks first)",
+            Self::EfficiencyMode(_) => {
+                "Toggle Efficiency Mode (EcoQoS / background throttling) on the selected processes"
+            }
             Self::Pin => "Pin process record to SQLite SnapshotDatabase",
             Self::CopyPid => "Copy the selected PIDs",
             Self::CopyName => "Copy the selected process names",
@@ -14950,6 +15563,34 @@ fn signal_menu(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRowAction> {
     out
 }
 
+/// Draws the Efficiency Mode (EcoQoS) submenu for the Processes toolbar and context menu.
+fn efficiency_mode_menu(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRowAction> {
+    let mut out = None;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button("Efficiency Mode (EcoQoS)", |ui| {
+            if ui
+                .button("Enable")
+                .on_hover_text("Enable EcoQoS / background efficiency throttling")
+                .clicked()
+            {
+                out = Some(ProcessRowAction::EfficiencyMode(true));
+                ui.close();
+            }
+            if ui
+                .button("Disable")
+                .on_hover_text("Disable EcoQoS / restore normal scheduling")
+                .clicked()
+            {
+                out = Some(ProcessRowAction::EfficiencyMode(false));
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text(ProcessRowAction::EfficiencyMode(true).hint());
+    });
+    out
+}
+
 /// Draws the action set once; used by both the toolbar and the context menu.
 /// Returns the clicked action.
 fn process_action_buttons(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRowAction> {
@@ -14964,6 +15605,9 @@ fn process_action_buttons(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRow
         if r.clicked() {
             out = Some(a);
         }
+    }
+    if let Some(a) = efficiency_mode_menu(ui, enabled) {
+        out = Some(a);
     }
     if let Some(a) = signal_menu(ui, enabled) {
         out = Some(a);
@@ -14996,7 +15640,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     && let Some(w) = &self.window
                 {
                     let mut redraw = false;
-                    if self.app.theme.use_crystal_glass_backdrop
+                    if self.app.theme.effective_nexusglass_enabled()
                         && !(self.app.theme.nexusglass_freeze_behind && !w.has_focus())
                         && let Ok(handle) = w.window_handle()
                     {
@@ -15019,7 +15663,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         self.backdrop_poll_only = false;
                         self.next_egui_repaint_at = None;
                         w.request_redraw();
-                    } else if self.app.theme.use_crystal_glass_backdrop
+                    } else if self.app.theme.effective_nexusglass_enabled()
                         && !(self.app.theme.nexusglass_freeze_behind && !w.has_focus())
                     {
                         let poll_ms = if w.has_focus() { 16 } else { 50 };
@@ -15119,7 +15763,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
 
         let meta = self.app.theme.active_preset_metadata();
         let is_dark = meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
-        let glass_on = self.app.theme.use_crystal_glass_backdrop;
+        let glass_on = self.app.theme.effective_nexusglass_enabled();
         #[cfg(target_os = "macos")]
         window.set_transparent(glass_on);
         if let Ok(handle) = window.window_handle() {
@@ -15152,9 +15796,9 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 if !self.window_visible
                     && !self.show_popout_overlay
                     && self.popout_window.is_none()
-                    && self
-                        .hidden_since
-                        .is_some_and(|t| !self.hidden_trimmed && t.elapsed() >= Duration::from_secs(20))
+                    && self.hidden_since.is_some_and(|t| {
+                        !self.hidden_trimmed && t.elapsed() >= Duration::from_secs(20)
+                    })
                 {
                     self.evict_hidden_view_caches();
                 }
@@ -15165,6 +15809,13 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 }
                 if let Some(pop_win) = &self.popout_window {
                     pop_win.request_redraw();
+                }
+            }
+            UserEvent::Wake => {
+                if self.window_visible
+                    && let Some(w) = &self.window
+                {
+                    w.request_redraw();
                 }
             }
             UserEvent::Ipc(cmd) => match cmd {
@@ -15367,7 +16018,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 }
             }
             WindowEvent::Moved(_) | WindowEvent::Focused(_) => {
-                if self.app.theme.use_crystal_glass_backdrop && self.window_visible {
+                if self.app.theme.effective_nexusglass_enabled() && self.window_visible {
                     window.request_redraw();
                 }
             }
@@ -15378,6 +16029,12 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 ) {
                     self.painter.on_window_resized(ViewportId::ROOT, w, h);
                 }
+                if self.window_visible {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.pending_dropped_paths.push(path);
                 if self.window_visible {
                     window.request_redraw();
                 }
@@ -15522,7 +16179,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 let primitives = self
                     .egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
-                let clear_color = if self.app.theme.use_crystal_glass_backdrop
+                let clear_color = if self.app.theme.effective_nexusglass_enabled()
                     && self.main_surface_transparent
                     && !self.screensaver_active
                 {
@@ -15627,7 +16284,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         // otherwise sleep in ControlFlow::Wait until SnapshotReady or input arrives.
                         const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(4);
                         let poll_windows_capture = cfg!(target_os = "windows")
-                            && self.app.theme.use_crystal_glass_backdrop
+                            && self.app.theme.effective_nexusglass_enabled()
                             && !(self.app.theme.nexusglass_freeze_behind && !window.has_focus())
                             && (self.app.theme.glass_backend
                                 == nexus_glass::GlassBackendKind::WindowsCapture
@@ -15976,6 +16633,7 @@ pub fn run_desktop_app() {
         std::process::exit(code);
     }
     let mut screenshot_out: Option<PathBuf> = None;
+    let mut screenshot_redact = false;
     let mut auto_exit_ms: Option<u64> = None;
     let mut initial_view = GuiView::Dest(Destination::Summary);
     let mut initial_disk_mode: i32 = 1;
@@ -15989,6 +16647,9 @@ pub fn run_desktop_app() {
                 if let Some(p) = args.next() {
                     screenshot_out = Some(PathBuf::from(p));
                 }
+            }
+            "--screenshot-redact" => {
+                screenshot_redact = true;
             }
             "--auto-exit-ms" => {
                 if let Some(ms) = args.next().and_then(|s| s.parse::<u64>().ok()) {
@@ -16012,6 +16673,12 @@ pub fn run_desktop_app() {
                 if let Some(p) = args.next() {
                     harness.preset_query = Some(p);
                 }
+            }
+            "--nexusglass" => {
+                harness.nexusglass = true;
+            }
+            "--nexusglass-freeze" => {
+                harness.nexusglass_freeze = true;
             }
             "--popout-skin" => {
                 if let Some(s) = args.next() {
@@ -16142,6 +16809,7 @@ pub fn run_desktop_app() {
         ipc_guard,
         shared_telemetry,
         screenshot_out,
+        screenshot_redact,
         auto_exit_ms,
         initial_view,
         initial_disk_mode,
@@ -16583,7 +17251,9 @@ fn draw_responsive_bar_row(
             .max_rect(name_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    name_ui.set_clip_rect(name_rect);
+    // Intersect with parent clip rect (e.g. ScrollArea viewport) instead of
+    // replacing it, so scrolled rows never paint over adjacent cards.
+    name_ui.shrink_clip_rect(name_rect);
     name_ui.add(egui::Label::new(lbl_rt).truncate());
 
     let bar_left = name_rect.right() + gap;
@@ -17623,7 +18293,7 @@ fn draw_chrome_controls(
 
     let mut dirty = false;
     let mut actions = Vec::new();
-    let is_glass = theme.use_crystal_glass_backdrop;
+    let is_glass = theme.effective_nexusglass_enabled();
     let ctx = ui.ctx().clone();
 
     settings_group_card(ui, |ui| {
@@ -18271,8 +18941,7 @@ fn draw_windows_caption_button(
                 painter.rect_stroke(sq, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
             }
             WindowsCaptionKind::Maximize { maximized: true } => {
-                let front =
-                    Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 2.5), Vec2::splat(7.0));
+                let front = Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 2.5), Vec2::splat(7.0));
                 painter.rect_stroke(front, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
                 let bx0 = front.left() + 2.0;
                 let by0 = front.top() - 2.0;
@@ -18285,11 +18954,17 @@ fn draw_windows_caption_button(
             }
             WindowsCaptionKind::Close => {
                 painter.line_segment(
-                    [Pos2::new(c.x - 4.5, c.y - 4.5), Pos2::new(c.x + 4.5, c.y + 4.5)],
+                    [
+                        Pos2::new(c.x - 4.5, c.y - 4.5),
+                        Pos2::new(c.x + 4.5, c.y + 4.5),
+                    ],
                     stroke,
                 );
                 painter.line_segment(
-                    [Pos2::new(c.x + 4.5, c.y - 4.5), Pos2::new(c.x - 4.5, c.y + 4.5)],
+                    [
+                        Pos2::new(c.x + 4.5, c.y - 4.5),
+                        Pos2::new(c.x - 4.5, c.y + 4.5),
+                    ],
                     stroke,
                 );
             }
@@ -18702,5 +19377,318 @@ mod menu_target_tests {
         prune_history_map(&mut map, &keep, t_now);
         assert_eq!(map.len(), 512);
         assert!(map.contains_key("kept/old"));
+    }
+
+    #[test]
+    fn bounded_applied_actions_dedups_prunes_dead_and_enforces_cap() {
+        let mut applied = BoundedAppliedActions::new(MAX_APPLIED_AUTOMATION_ACTIONS);
+        let mk_key = |pid: i32| ProcessKey {
+            pid,
+            creation_token_us: pid as u64,
+            uid: Some(501),
+        };
+        let k1 = mk_key(101);
+        let k2 = mk_key(102);
+
+        assert!(applied.insert(k1, CompactString::new("ab_throttle")));
+        assert!(!applied.insert(k1, CompactString::new("ab_throttle")));
+        assert!(applied.insert(k1, CompactString::new("rule_eco_on")));
+        assert!(applied.insert(k2, CompactString::new("ab_throttle")));
+
+        let live: HashSet<ProcessKey> = [k1].into_iter().collect();
+        applied.prune_dead(&live);
+        // k2 was pruned so it can be inserted again; k1 retained both tags.
+        assert!(!applied.insert(k1, CompactString::new("ab_throttle")));
+        assert!(applied.insert(k2, CompactString::new("ab_throttle")));
+
+        applied.clear();
+        assert!(applied.insert(k1, CompactString::new("ab_throttle")));
+
+        // Verify 2,048 FIFO cap
+        applied.clear();
+        for pid in 0..2050 {
+            assert!(applied.insert(mk_key(pid), CompactString::new("cap_tag")));
+        }
+        assert_eq!(applied.set.len(), MAX_APPLIED_AUTOMATION_ACTIONS);
+        // Earliest two entries (pid 0, 1) should have been evicted; pid 2 remains.
+        assert!(!applied.insert(mk_key(2), CompactString::new("cap_tag")));
+        assert!(applied.insert(mk_key(0), CompactString::new("cap_tag")));
+    }
+
+    #[test]
+    fn dispatch_automation_actions_sends_expected_actions_and_dedups_until_restore() {
+        let prov = nexus_core::MetricProvenance {
+            source: nexus_core::SourceId(1),
+            unit_tag: None,
+            sampled_at_ns: 100,
+            window_ns: 100,
+            quality: MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        let mk_proc = |pid: i32| ProcessSnapshot {
+            key: ProcessKey {
+                pid,
+                creation_token_us: pid as u64,
+                uid: Some(501),
+            },
+            ppid: 1,
+            name: CompactString::from(format!("proc_{pid}")),
+            cpu_percent: Metric::measured(10.0, prov),
+            phys_footprint_bytes: Metric::measured(1024.0 * 1024.0, prov),
+            resident_bytes: Metric::measured(1024.0 * 1024.0, prov),
+            disk_read_bytes: Metric::measured(0.0, prov),
+            disk_write_bytes: Metric::measured(0.0, prov),
+            exited_at_ns: None,
+        };
+        let p1 = mk_proc(10);
+        let p2 = mk_proc(20);
+        let p3 = mk_proc(30);
+        let dead_key = ProcessKey {
+            pid: 99,
+            creation_token_us: 99,
+            uid: Some(501),
+        };
+
+        let mut snap = SystemSnapshot::new_empty(1, 100);
+        snap.processes.push(p1.clone());
+        snap.processes.push(p2.clone());
+        snap.processes.push(p3.clone());
+
+        let rules = vec![
+            ProcessRule {
+                id: CompactString::new("r_disallow"),
+                disallowed: true,
+                ..ProcessRule::default()
+            },
+            ProcessRule {
+                id: CompactString::new("r_tune"),
+                target_priority: Some(12),
+                efficiency_mode: Some(false),
+                affinity_mask: Some(0b1010),
+                watchdog_action: WatchdogAction::SetEfficiencyMode,
+                ..ProcessRule::default()
+            },
+        ];
+
+        let triggers = vec![
+            nexus_automation::RuleTriggerEvent {
+                rule_id: CompactString::new("r_disallow"),
+                process_key: p1.key,
+                process_name: p1.name.clone(),
+                target_priority: None,
+                affinity_mask: None,
+                receipt: None,
+                watchdog_action: WatchdogAction::None,
+                prevent_sleep: false,
+                disallowed: true,
+                max_instances_exceeded: false,
+            },
+            nexus_automation::RuleTriggerEvent {
+                rule_id: CompactString::new("r_tune"),
+                process_key: p2.key,
+                process_name: p2.name.clone(),
+                target_priority: Some(12),
+                affinity_mask: Some(0b1010),
+                receipt: None,
+                watchdog_action: WatchdogAction::SetEfficiencyMode,
+                prevent_sleep: false,
+                disallowed: false,
+                max_instances_exceeded: false,
+            },
+        ];
+
+        let ab = AutoBalanceService::default();
+        let idle = IdleThrottleService::default();
+        let mut applied = BoundedAppliedActions::new(MAX_APPLIED_AUTOMATION_ACTIONS);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(ProcessKey, ProcessAction)>(32);
+
+        let ab_throttle = nexus_automation::AutoBalanceOutcome {
+            throttled: vec![nexus_core::PriorityRestoreReceipt {
+                key: p3.key,
+                process_name: p3.name.clone(),
+                original_priority: 0,
+                original_affinity_mask: None,
+                applied_by_rule_id: CompactString::new("autobalance"),
+                applied_at_unix_ms: 100,
+            }],
+            restored: vec![],
+        };
+        let idle_throttle = nexus_automation::IdleThrottleOutcome {
+            newly_throttled: vec![nexus_core::PriorityRestoreReceipt {
+                key: p2.key,
+                process_name: p2.name.clone(),
+                original_priority: 0,
+                original_affinity_mask: None,
+                applied_by_rule_id: CompactString::new("idle_throttle"),
+                applied_at_unix_ms: 100,
+            }],
+            ..Default::default()
+        };
+
+        dispatch_automation_actions(
+            &AutomationEvalBatch {
+                snap: &snap,
+                rules: &rules,
+                triggers: &triggers,
+                ab_throttle_nice: ab.throttle_nice,
+                ab_out: &ab_throttle,
+                idle_target_nice: idle.target_nice,
+                idle_out: &idle_throttle,
+            },
+            &mut applied,
+            &tx,
+        );
+
+        let first_batch: Vec<_> = rx.try_iter().collect();
+        assert!(first_batch.contains(&(p1.key, ProcessAction::Terminate)));
+        assert!(first_batch.contains(&(p2.key, ProcessAction::SetEfficiencyMode(true))));
+        assert!(first_batch.contains(&(p2.key, ProcessAction::SetPriority(12))));
+        if nexus_automation::affinity_supported() {
+            assert!(first_batch.contains(&(p2.key, ProcessAction::SetAffinity(vec![1, 3]))));
+        }
+        assert!(first_batch.contains(&(p3.key, ProcessAction::SetPriority(ab.throttle_nice))));
+        assert!(first_batch.contains(&(p2.key, ProcessAction::SetPriority(idle.target_nice))));
+
+        // Second tick with identical state should dispatch nothing due to dedup.
+        dispatch_automation_actions(
+            &AutomationEvalBatch {
+                snap: &snap,
+                rules: &rules,
+                triggers: &triggers,
+                ab_throttle_nice: ab.throttle_nice,
+                ab_out: &ab_throttle,
+                idle_target_nice: idle.target_nice,
+                idle_out: &idle_throttle,
+            },
+            &mut applied,
+            &tx,
+        );
+        assert!(rx.try_iter().next().is_none());
+
+        // Restore p3 and p2 (live) and dead_key (not in snapshot -> ignored).
+        let ab_restore = nexus_automation::AutoBalanceOutcome {
+            throttled: vec![],
+            restored: vec![
+                nexus_core::PriorityRestoreReceipt {
+                    key: p3.key,
+                    process_name: p3.name.clone(),
+                    original_priority: 0,
+                    original_affinity_mask: None,
+                    applied_by_rule_id: CompactString::new("autobalance"),
+                    applied_at_unix_ms: 200,
+                },
+                nexus_core::PriorityRestoreReceipt {
+                    key: dead_key,
+                    process_name: CompactString::new("dead"),
+                    original_priority: 0,
+                    original_affinity_mask: None,
+                    applied_by_rule_id: CompactString::new("autobalance"),
+                    applied_at_unix_ms: 200,
+                },
+            ],
+        };
+        let idle_restore = nexus_automation::IdleThrottleOutcome {
+            restored: vec![nexus_core::PriorityRestoreReceipt {
+                key: p2.key,
+                process_name: p2.name.clone(),
+                original_priority: 0,
+                original_affinity_mask: None,
+                applied_by_rule_id: CompactString::new("idle_throttle"),
+                applied_at_unix_ms: 200,
+            }],
+            ..Default::default()
+        };
+        dispatch_automation_actions(
+            &AutomationEvalBatch {
+                snap: &snap,
+                rules: &rules,
+                triggers: &[],
+                ab_throttle_nice: ab.throttle_nice,
+                ab_out: &ab_restore,
+                idle_target_nice: idle.target_nice,
+                idle_out: &idle_restore,
+            },
+            &mut applied,
+            &tx,
+        );
+        let restored_batch: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            restored_batch,
+            vec![
+                (p3.key, ProcessAction::SetPriority(0)),
+                (p2.key, ProcessAction::SetPriority(0)),
+            ]
+        );
+
+        // Re-throttling p3 after restore should dispatch again.
+        dispatch_automation_actions(
+            &AutomationEvalBatch {
+                snap: &snap,
+                rules: &rules,
+                triggers: &[],
+                ab_throttle_nice: ab.throttle_nice,
+                ab_out: &ab_throttle,
+                idle_target_nice: idle.target_nice,
+                idle_out: &nexus_automation::IdleThrottleOutcome::default(),
+            },
+            &mut applied,
+            &tx,
+        );
+        let rethrottled_batch: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            rethrottled_batch,
+            vec![(p3.key, ProcessAction::SetPriority(ab.throttle_nice))]
+        );
+    }
+
+    #[test]
+    fn responsive_bar_row_respects_scroll_area_clip_rect() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(600.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let mut scroll_bottom = 0.0_f32;
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let out = egui::ScrollArea::vertical()
+                    .id_salt("test_bar_row_clip")
+                    .max_height(100.0)
+                    .show(ui, |ui| {
+                        for idx in 0..16 {
+                            draw_responsive_bar_row(
+                                ui,
+                                &format!("Thread #{idx}"),
+                                false,
+                                true,
+                                0.5,
+                                7.0,
+                                Color32::LIGHT_BLUE,
+                                "50.0%",
+                                None,
+                            );
+                        }
+                    });
+                scroll_bottom = out.inner_rect.bottom();
+            });
+        });
+
+        assert!(scroll_bottom > 0.0 && scroll_bottom <= 150.0);
+        // Every text/shape emitted by the scrolled rows must remain clipped
+        // inside the ScrollArea viewport (not overflowing onto cards below).
+        for clipped in &output.shapes {
+            if let egui::epaint::Shape::Text(_) = &clipped.shape {
+                assert!(
+                    clipped.clip_rect.bottom() <= scroll_bottom + 1.5,
+                    "scrolled row text clip_rect bottom {} exceeded scroll viewport bottom {}",
+                    clipped.clip_rect.bottom(),
+                    scroll_bottom
+                );
+            }
+        }
+        output.textures_delta.clear();
     }
 }

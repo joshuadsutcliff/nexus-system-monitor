@@ -3,6 +3,7 @@
 pub mod benchmark;
 pub mod cadence;
 pub mod health;
+pub mod mcp;
 pub mod platform;
 pub mod remote;
 pub mod snapshot;
@@ -27,11 +28,16 @@ pub use health::{
     HealthScoring, SubsystemHealthScore, SystemHealthReport, SystemHealthTracker, TopConsumerEntry,
     TrendDirection,
 };
+pub use mcp::{
+    McpDiskDrive, McpHistoryPoint, McpMetricValue, McpNetworkConnection, McpOverview,
+    McpProcessDetail, McpProcessEntry, McpProcessRangeSummary, McpProcessRollupRow,
+    McpServiceEntry, McpStartupItem, redact_user_paths,
+};
 pub use platform::{
-    ConnectionProtocol, DriverEntry, DriverKind, DriverScope, DriverState, HostPlatform,
-    InstalledAppEntry, LanHostEntry, LanPortEntry, LanRadarReport, NetworkConnectionEntry,
-    RelatedFileEntry, ServiceActionResult, ServiceEntry, ServiceStartType, ServiceState,
-    StartupItem, StartupItemType, SystemHardwareSummary, TcpState, UninstallReceipt,
+    ConnectionProtocol, DriverEntry, DriverKind, DriverScope, DriverState, FileLockEntry,
+    FileLockReport, HostPlatform, InstalledAppEntry, LanHostEntry, LanPortEntry, LanRadarReport,
+    NetworkConnectionEntry, RelatedFileEntry, ServiceActionResult, ServiceEntry, ServiceStartType,
+    ServiceState, StartupItem, StartupItemType, SystemHardwareSummary, TcpState, UninstallReceipt,
     UserSessionEntry, VolumeSpaceSummary, WifiBand, WifiNetworkEntry, WirelessScanReport,
 };
 pub use remote::{

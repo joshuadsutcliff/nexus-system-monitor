@@ -24,19 +24,20 @@ use egui::{
     Vec2,
 };
 use nexus_automation::{
-    AlertNotification, AutoBalanceService, IdleThrottleService, PerformanceProfileService,
-    QuietHoursService, RuleTriggerEvent,
+    ActionError, ActionReceipt, AlertNotification, AutoBalanceService, IdleThrottleService,
+    PerformanceProfileService, QuietHoursService, RuleTriggerEvent,
 };
 use nexus_collectors_macos::system_ops::{
-    StorageInspectorEntry, collect_drivers, collect_installed_apps, collect_mounted_volumes,
-    collect_system_hardware, collect_users, detect_local_subnet, detect_primary_ip,
-    driver_unload_refusal, list_network_connections, list_services, list_startup_items,
-    measure_path_size_bytes, resolve_related_files, scan_lan_radar, scan_wifi,
-    set_startup_item_enabled, uninstall_app_to_trash,
+    SensorBridgeConfig, StorageInspectorEntry, collect_drivers, collect_installed_apps,
+    collect_mounted_volumes, collect_system_hardware, collect_users, detect_local_subnet,
+    detect_primary_ip, driver_unload_refusal, list_network_connections, list_services,
+    list_startup_items, measure_path_size_bytes, resolve_related_files, scan_lan_radar, scan_wifi,
+    sensor_bridge_status, set_sensor_bridge_config, set_startup_item_enabled,
+    uninstall_app_to_trash,
 };
 use nexus_core::{
     BONJOUR_SERVICE_TYPE, BottleneckSeverity, DEFAULT_REMOTE_PORT, DisplayMode, DriverEntry,
-    DriverKind, DriverScope, DriverState, HealthLevel, HealthScoring, HostPlatform,
+    DriverKind, DriverScope, DriverState, FileLockReport, HealthLevel, HealthScoring, HostPlatform,
     InstalledAppEntry, LanRadarReport, Metric, MetricReading, NetworkConnectionEntry, ProcessKey,
     RelatedFileEntry, RemoteServerConfig, RemoteServerHandle, ServiceEntry, ServiceStartType,
     ServiceState, StartupItem, StartupItemType, SystemHardwareSummary, SystemHealthTracker,
@@ -45,7 +46,8 @@ use nexus_core::{
 };
 use nexus_disk::{
     DiskScanReport, DiskSnapshotDiff, DiskSnapshotInfo, DiskSnapshotStore, DuplicateGroup,
-    MetricsHistoryStore, RectBounds, TreemapRect, compute_squarified_treemap, find_duplicates,
+    MetricsHistoryStore, ProcessRangeSummary, ProcessRollupRow, RectBounds, TreemapRect,
+    compute_squarified_treemap, find_duplicates,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1353,7 +1355,8 @@ pub fn draw_hsv_color_wheel(
                     .clicked()
                 {
                     theme.custom_preset = Some(cp.clone());
-                    theme.use_crystal_glass_backdrop = cp.is_glass_enabled;
+                    theme.nexusglass_enabled =
+                        cp.is_glass_enabled && !theme.os_reduced_transparency;
                     state.sync_from_meta(cp);
                     dirty = true;
                 }
@@ -1548,6 +1551,15 @@ pub enum ConnectionsFilterMode {
     Listening,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationActionRecord {
+    pub succeeded: bool,
+    pub pid: i32,
+    pub process_name: String,
+    pub action: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AutomationRuntimeState {
     pub active_rule_triggers: Vec<RuleTriggerEvent>,
@@ -1557,6 +1569,7 @@ pub struct AutomationRuntimeState {
     pub autobalance_throttled_count: usize,
     pub idle_throttled_count: usize,
     pub storage_rows_written: usize,
+    pub recent_automation_actions: Vec<AutomationActionRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1942,6 +1955,241 @@ impl AppSortColumn {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HealthTimeTravelSelection {
+    Live,
+    PinnedMoment {
+        target_ts: i64,
+        resolved_bucket_ts: Option<i64>,
+    },
+    Range {
+        from_ts: i64,
+        to_ts: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HealthTimeTravelState {
+    pub selection: HealthTimeTravelSelection,
+    pub drag_anchor_ts: Option<i64>,
+    pub drag_current_ts: Option<i64>,
+    pub request_seq: u64,
+    pub loading: bool,
+    pub moment_rows: Vec<ProcessRollupRow>,
+    pub range_rows: Vec<ProcessRangeSummary>,
+    pub range_sort_by: &'static str,
+}
+
+impl Default for HealthTimeTravelState {
+    fn default() -> Self {
+        Self {
+            selection: HealthTimeTravelSelection::Live,
+            drag_anchor_ts: None,
+            drag_current_ts: None,
+            request_seq: 0,
+            loading: false,
+            moment_rows: Vec::new(),
+            range_rows: Vec::new(),
+            range_sort_by: "cpu",
+        }
+    }
+}
+
+impl HealthTimeTravelState {
+    pub fn pin_moment(&mut self, target_ts: i64) -> u64 {
+        self.request_seq = self.request_seq.saturating_add(1);
+        self.selection = HealthTimeTravelSelection::PinnedMoment {
+            target_ts,
+            resolved_bucket_ts: None,
+        };
+        self.drag_anchor_ts = None;
+        self.drag_current_ts = None;
+        self.loading = true;
+        self.moment_rows.clear();
+        self.range_rows.clear();
+        self.request_seq
+    }
+
+    pub fn select_range(&mut self, ts_a: i64, ts_b: i64) -> u64 {
+        self.request_seq = self.request_seq.saturating_add(1);
+        let (from_ts, to_ts) = if ts_a <= ts_b {
+            (ts_a, ts_b)
+        } else {
+            (ts_b, ts_a)
+        };
+        self.selection = HealthTimeTravelSelection::Range { from_ts, to_ts };
+        self.drag_anchor_ts = None;
+        self.drag_current_ts = None;
+        self.loading = true;
+        self.moment_rows.clear();
+        self.range_rows.clear();
+        self.request_seq
+    }
+
+    pub fn return_to_live(&mut self) {
+        self.request_seq = self.request_seq.saturating_add(1);
+        self.selection = HealthTimeTravelSelection::Live;
+        self.drag_anchor_ts = None;
+        self.drag_current_ts = None;
+        self.loading = false;
+        self.moment_rows.clear();
+        self.range_rows.clear();
+    }
+
+    pub fn apply_moment_response(
+        &mut self,
+        request_id: u64,
+        resolved_bucket_ts: Option<i64>,
+        rows: Vec<ProcessRollupRow>,
+    ) {
+        if request_id != self.request_seq {
+            return;
+        }
+        if let HealthTimeTravelSelection::PinnedMoment {
+            resolved_bucket_ts: ref mut slot,
+            ..
+        } = self.selection
+        {
+            *slot = resolved_bucket_ts;
+            self.moment_rows = rows;
+            self.loading = false;
+        }
+    }
+
+    pub fn apply_range_response(&mut self, request_id: u64, summaries: Vec<ProcessRangeSummary>) {
+        if request_id != self.request_seq {
+            return;
+        }
+        if matches!(self.selection, HealthTimeTravelSelection::Range { .. }) {
+            self.range_rows = summaries;
+            self.loading = false;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum TelemetryQueryRequest {
+    HealthTrends {
+        window: usize,
+        since_ms: i64,
+    },
+    ProcessMoment {
+        request_id: u64,
+        target_ts: i64,
+        limit: usize,
+    },
+    ProcessRange {
+        request_id: u64,
+        from_ts: i64,
+        to_ts: i64,
+        sort_by: &'static str,
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum TelemetryQueryResponse {
+    HealthTrends {
+        window: usize,
+        points: Vec<(i64, f64, f64, f64)>,
+    },
+    ProcessMoment {
+        request_id: u64,
+        resolved_bucket_ts: Option<i64>,
+        rows: Vec<ProcessRollupRow>,
+    },
+    ProcessRange {
+        request_id: u64,
+        summaries: Vec<ProcessRangeSummary>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SensorAndAiSettings {
+    pub hwinfo_bridge_enabled: bool,
+    pub lhm_bridge_enabled: bool,
+    pub lhm_bridge_url: String,
+    pub ai_mcp_enabled: bool,
+    pub screenshot_redact: bool,
+}
+
+impl SensorAndAiSettings {
+    pub fn with_defaults() -> Self {
+        Self {
+            hwinfo_bridge_enabled: false,
+            lhm_bridge_enabled: false,
+            lhm_bridge_url: "http://127.0.0.1:8085/data.json".to_string(),
+            ai_mcp_enabled: false,
+            screenshot_redact: false,
+        }
+    }
+}
+
+pub fn redacted_mcp_executable() -> String {
+    if cfg!(windows) {
+        r"C:\Program Files\Nexus\nexus-cli.exe".to_string()
+    } else {
+        "/usr/local/bin/nexus".to_string()
+    }
+}
+
+pub fn resolve_nexus_mcp_executable_for(redact: bool) -> String {
+    if redact {
+        redacted_mcp_executable()
+    } else {
+        resolve_nexus_mcp_executable()
+    }
+}
+
+pub fn resolve_nexus_mcp_executable() -> String {
+    let candidates: &[&str] = if cfg!(windows) {
+        &["nexus.exe", "nexus-cli.exe"]
+    } else {
+        &["nexus", "nexus-cli"]
+    };
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in candidates {
+            let p = dir.join(name);
+            if p.is_file() {
+                return p.display().to_string();
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in candidates {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return p.display().to_string();
+                }
+            }
+        }
+    }
+
+    candidates[0].to_string()
+}
+
+pub fn build_mcp_json_config(executable_path: &str) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "nexus": {
+                "command": executable_path,
+                "args": ["--mcp"],
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        format!(
+            "{{\"mcpServers\":{{\"nexus\":{{\"command\":{},\"args\":[\"--mcp\"]}}}}}}",
+            serde_json::to_string(executable_path).unwrap_or_else(|_| "\"nexus\"".to_string())
+        )
+    })
+}
+
 pub struct PlatformDataCache {
     pub services: Vec<ServiceEntry>,
     pub service_filter: String,
@@ -1963,7 +2211,8 @@ pub struct PlatformDataCache {
     pub subnet_input: String,
     pub primary_ip: Option<String>,
     pub volumes: Vec<VolumeSpaceSummary>,
-    pub hardware: Option<&'static SystemHardwareSummary>,
+    pub hardware: Option<std::borrow::Cow<'static, SystemHardwareSummary>>,
+    pub screenshot_redact: bool,
     pub users: Vec<UserSessionEntry>,
     pub users_filter_mode: UsersFilterMode,
     pub installed_apps: Vec<InstalledAppEntry>,
@@ -1989,6 +2238,11 @@ pub struct PlatformDataCache {
     pub health_trend_points: Vec<(i64, f64, f64, f64)>,
     pub health_trend_loaded_at: Option<Instant>,
     pub health_trend_loaded_window: usize,
+    pub health_trend_in_flight_window: Option<usize>,
+    pub health_time_travel: HealthTimeTravelState,
+    telemetry_req_tx: Option<std::sync::mpsc::Sender<TelemetryQueryRequest>>,
+    telemetry_resp_rx: Option<std::sync::mpsc::Receiver<TelemetryQueryResponse>>,
+    telemetry_wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     pub process_sparklines: HashMap<ProcessKey, ProcessSparklineHistory>,
     pub process_columns: Vec<TableColumnConfig>,
     pub process_columns_open: bool,
@@ -2031,6 +2285,7 @@ impl PlatformDataCache {
             primary_ip: detect_primary_ip(),
             volumes: Vec::new(),
             hardware: None,
+            screenshot_redact: false,
             users: Vec::new(),
             users_filter_mode: UsersFilterMode::All,
             installed_apps: Vec::new(),
@@ -2056,6 +2311,11 @@ impl PlatformDataCache {
             health_trend_points: Vec::new(),
             health_trend_loaded_at: None,
             health_trend_loaded_window: usize::MAX,
+            health_trend_in_flight_window: None,
+            health_time_travel: HealthTimeTravelState::default(),
+            telemetry_req_tx: None,
+            telemetry_resp_rx: None,
+            telemetry_wake_cb: None,
             process_sparklines: HashMap::new(),
             process_columns: default_process_columns(),
             process_columns_open: false,
@@ -2133,11 +2393,120 @@ impl PlatformDataCache {
         }
     }
 
+    pub fn set_telemetry_wake_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.telemetry_wake_cb = Some(cb);
+    }
+
+    fn ensure_telemetry_worker(&mut self) {
+        if self.telemetry_req_tx.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<TelemetryQueryRequest>();
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel::<TelemetryQueryResponse>();
+        let wake_cb = self.telemetry_wake_cb.clone();
+        std::thread::Builder::new()
+            .name("nexus-telemetry-reader".to_string())
+            .spawn(move || {
+                let mut db_opt: Option<MetricsHistoryStore> = None;
+                while let Ok(req) = req_rx.recv() {
+                    if db_opt.is_none() {
+                        db_opt = MetricsHistoryStore::open_path(&default_telemetry_db_path()).ok();
+                    }
+                    let resp = match req {
+                        TelemetryQueryRequest::HealthTrends { window, since_ms } => {
+                            let points = db_opt
+                                .as_ref()
+                                .and_then(|db| db.query_health_trend_points(since_ms, 60).ok())
+                                .unwrap_or_default();
+                            TelemetryQueryResponse::HealthTrends { window, points }
+                        }
+                        TelemetryQueryRequest::ProcessMoment {
+                            request_id,
+                            target_ts,
+                            limit,
+                        } => {
+                            let (resolved_bucket_ts, rows) = db_opt
+                                .as_ref()
+                                .and_then(|db| db.query_process_moment(target_ts, limit).ok())
+                                .unwrap_or((None, Vec::new()));
+                            TelemetryQueryResponse::ProcessMoment {
+                                request_id,
+                                resolved_bucket_ts,
+                                rows,
+                            }
+                        }
+                        TelemetryQueryRequest::ProcessRange {
+                            request_id,
+                            from_ts,
+                            to_ts,
+                            sort_by,
+                            limit,
+                        } => {
+                            let summaries = db_opt
+                                .as_ref()
+                                .and_then(|db| {
+                                    db.query_process_range(from_ts, to_ts, sort_by, limit).ok()
+                                })
+                                .unwrap_or_default();
+                            TelemetryQueryResponse::ProcessRange {
+                                request_id,
+                                summaries,
+                            }
+                        }
+                    };
+                    if resp_tx.send(resp).is_err() {
+                        break;
+                    }
+                    if let Some(ref wake) = wake_cb {
+                        wake();
+                    }
+                }
+            })
+            .ok();
+        self.telemetry_req_tx = Some(req_tx);
+        self.telemetry_resp_rx = Some(resp_rx);
+    }
+
+    pub fn send_telemetry_query(&mut self, req: TelemetryQueryRequest) {
+        self.ensure_telemetry_worker();
+        if let Some(ref tx) = self.telemetry_req_tx {
+            let _ = tx.send(req);
+        }
+    }
+
+    pub fn request_process_moment(&mut self, target_ts: i64) {
+        let request_id = self.health_time_travel.pin_moment(target_ts);
+        self.send_telemetry_query(TelemetryQueryRequest::ProcessMoment {
+            request_id,
+            target_ts,
+            limit: 15,
+        });
+    }
+
+    pub fn request_process_range(&mut self, ts_a: i64, ts_b: i64) {
+        let request_id = self.health_time_travel.select_range(ts_a, ts_b);
+        if let HealthTimeTravelSelection::Range { from_ts, to_ts } =
+            self.health_time_travel.selection
+        {
+            let sort_by = self.health_time_travel.range_sort_by;
+            self.send_telemetry_query(TelemetryQueryRequest::ProcessRange {
+                request_id,
+                from_ts,
+                to_ts,
+                sort_by,
+                limit: 15,
+            });
+        }
+    }
+
     pub fn refresh_health_trends(&mut self) {
         let stale = self
             .health_trend_loaded_at
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
-        if !stale && self.health_trend_loaded_window == self.health_trend_window {
+        let window_changed = self.health_trend_loaded_window != self.health_trend_window;
+        if (!stale && !window_changed)
+            || self.health_trend_in_flight_window == Some(self.health_trend_window)
+        {
             return;
         }
         let now_ms = SystemTime::now()
@@ -2150,13 +2519,9 @@ impl PlatformDataCache {
             _ => 30 * 24 * 3600 * 1000,
         };
         let since_ms = now_ms.saturating_sub(lookback_ms);
-        if let Ok(db) = MetricsHistoryStore::open_path(&default_telemetry_db_path())
-            && let Ok(pts) = db.query_health_trend_points(since_ms, 60)
-        {
-            self.health_trend_points = pts;
-        }
-        self.health_trend_loaded_at = Some(Instant::now());
-        self.health_trend_loaded_window = self.health_trend_window;
+        let window = self.health_trend_window;
+        self.health_trend_in_flight_window = Some(window);
+        self.send_telemetry_query(TelemetryQueryRequest::HealthTrends { window, since_ms });
     }
 
     pub fn record_traffic(&mut self, conns: &[NetworkConnectionEntry]) {
@@ -2209,8 +2574,9 @@ impl PlatformDataCache {
         const CONNECTION_TRAFFIC_TTL: Duration = Duration::from_secs(30);
         const CONNECTION_TRAFFIC_MAX_ENTRIES: usize = 2048;
 
-        self.connection_traffic
-            .retain(|_, rec| now.saturating_duration_since(rec.last_seen_at) <= CONNECTION_TRAFFIC_TTL);
+        self.connection_traffic.retain(|_, rec| {
+            now.saturating_duration_since(rec.last_seen_at) <= CONNECTION_TRAFFIC_TTL
+        });
 
         if self.connection_traffic.len() > CONNECTION_TRAFFIC_MAX_ENTRIES {
             let mut entries: Vec<(Instant, String)> = self
@@ -2298,6 +2664,44 @@ impl PlatformDataCache {
             self.drivers = drivers;
             self.drivers_loading = false;
         }
+        let mut telemetry_resps = Vec::new();
+        if let Some(ref rx) = self.telemetry_resp_rx {
+            while let Ok(resp) = rx.try_recv() {
+                telemetry_resps.push(resp);
+            }
+        }
+        for resp in telemetry_resps {
+            match resp {
+                TelemetryQueryResponse::HealthTrends { window, points } => {
+                    if self.health_trend_in_flight_window == Some(window) {
+                        self.health_trend_in_flight_window = None;
+                    }
+                    if window == self.health_trend_window {
+                        self.health_trend_points = points;
+                        self.health_trend_loaded_at = Some(Instant::now());
+                        self.health_trend_loaded_window = window;
+                    }
+                }
+                TelemetryQueryResponse::ProcessMoment {
+                    request_id,
+                    resolved_bucket_ts,
+                    rows,
+                } => {
+                    self.health_time_travel.apply_moment_response(
+                        request_id,
+                        resolved_bucket_ts,
+                        rows,
+                    );
+                }
+                TelemetryQueryResponse::ProcessRange {
+                    request_id,
+                    summaries,
+                } => {
+                    self.health_time_travel
+                        .apply_range_response(request_id, summaries);
+                }
+            }
+        }
     }
 
     pub fn trigger_apps_refresh(&mut self) {
@@ -2342,9 +2746,7 @@ impl PlatformDataCache {
                 self.volumes = collect_mounted_volumes();
             }
             GuiView::Dest(Destination::SystemInfo) => {
-                if self.hardware.is_none() {
-                    self.hardware = Some(collect_system_hardware());
-                }
+                let _ = self.ensure_hardware();
                 if self.volumes.is_empty() {
                     self.volumes = collect_mounted_volumes();
                 }
@@ -2361,6 +2763,31 @@ impl PlatformDataCache {
             }
             _ => {}
         }
+    }
+
+    /// Applies screenshot privacy redaction (`192.0.2.10`, `workstation-demo`) to cached metadata.
+    pub fn apply_screenshot_redaction(&mut self) {
+        self.screenshot_redact = true;
+        self.primary_ip = Some("192.0.2.10".to_string());
+        self.subnet_input = "192.0.2.0/24".to_string();
+        if let Some(hw) = self.hardware.as_mut() {
+            hw.to_mut().hostname = CompactString::const_new("workstation-demo");
+        }
+    }
+
+    /// Lazily populates `hardware` and applies screenshot redaction if active.
+    pub fn ensure_hardware(&mut self) -> &SystemHardwareSummary {
+        let redact = self.screenshot_redact;
+        let needs_redact = {
+            let hw = self
+                .hardware
+                .get_or_insert_with(|| std::borrow::Cow::Borrowed(collect_system_hardware()));
+            redact && hw.hostname.as_str() != "workstation-demo"
+        };
+        if needs_redact && let Some(hw) = self.hardware.as_mut() {
+            hw.to_mut().hostname = CompactString::const_new("workstation-demo");
+        }
+        self.hardware.as_deref().expect("hardware populated above")
     }
 
     /// Clears and shrinks only reloadable view caches while preserving user filters,
@@ -3658,15 +4085,107 @@ fn bucket_composite_health(cpu: f64, mem: f64, temp: f64) -> f64 {
     (weighted / total_w).clamp(0.0, 100.0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthTrendAction {
+    None,
+    PinMoment(i64),
+    SelectRange(i64, i64),
+}
+
+fn chart_pos_to_ts_sec(pos_x: f32, rect: Rect, points: &[(i64, f64, f64, f64)]) -> Option<i64> {
+    if points.len() < 2 {
+        return None;
+    }
+    let nx = ((pos_x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+    let idx = ((nx * ((points.len() - 1) as f32)).round() as usize).min(points.len() - 1);
+    Some(points[idx].0 / 1000)
+}
+
+fn ts_sec_to_chart_x(ts_sec: i64, rect: Rect, points: &[(i64, f64, f64, f64)]) -> Option<f32> {
+    let n = points.len();
+    if n < 2 {
+        return None;
+    }
+    let first_s = points[0].0 / 1000;
+    let last_s = points[n - 1].0 / 1000;
+    if ts_sec <= first_s {
+        return Some(rect.min.x);
+    }
+    if ts_sec >= last_s {
+        return Some(rect.max.x);
+    }
+    for i in 0..(n - 1) {
+        let t0 = points[i].0 / 1000;
+        let t1 = points[i + 1].0 / 1000;
+        if ts_sec >= t0 && ts_sec <= t1 {
+            let frac = if t1 > t0 {
+                (ts_sec - t0) as f32 / (t1 - t0) as f32
+            } else {
+                0.0
+            };
+            let nx = ((i as f32) + frac.clamp(0.0, 1.0)) / ((n - 1) as f32);
+            return Some(rect.min.x + nx * rect.width());
+        }
+    }
+    Some(rect.max.x)
+}
+
 fn draw_health_trend_sparkline(
     ui: &mut egui::Ui,
     points: &[(i64, f64, f64, f64)],
     live_tracker: &SystemHealthTracker,
+    time_travel: &mut HealthTimeTravelState,
     accent: Color32,
-) {
+) -> HealthTrendAction {
+    let health_col = Color32::from_rgb(48, 209, 88);
+    let cpu_col = Color32::from_rgb(255, 214, 10);
+    let mem_col = Color32::from_rgb(10, 132, 255);
+    let label_col = if ui.visuals().dark_mode {
+        Color32::from_gray(210)
+    } else {
+        Color32::from_gray(55)
+    };
+
+    // Dedicated legend row above the chart so high-value curves (e.g. 90-100%
+    // Health) never collide with legend text.
+    if points.len() >= 2 {
+        let n = points.len();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (dot_col, name) in [(health_col, "Health"), (cpu_col, "CPU%"), (mem_col, "Mem%")] {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 3.5, dot_col);
+                    ui.label(
+                        RichText::new(name)
+                            .font(FontId::proportional(TEXT_CAPTION))
+                            .color(label_col),
+                    );
+                });
+            }
+            ui.label(
+                RichText::new(format!("SQLite Buckets: {n} · Click=Pin, Drag=Range"))
+                    .font(FontId::proportional(TEXT_CAPTION))
+                    .color(ui.visuals().weak_text_color()),
+            );
+        });
+        ui.add_space(4.0);
+    } else if live_tracker.points().len() >= 2 {
+        let n = live_tracker.points().len();
+        ui.label(
+            RichText::new(format!(
+                "Live Session Health Trajectory ({n} samples · Ref: 70/90)"
+            ))
+            .font(FontId::proportional(TEXT_CAPTION))
+            .color(ui.visuals().weak_text_color()),
+        );
+        ui.add_space(4.0);
+    }
+
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(160.0), 96.0),
-        egui::Sense::hover(),
+        egui::Sense::click_and_drag(),
     );
     let painter = ui.painter_at(rect);
     let kde = kde_scheme_of(ui.ctx());
@@ -3684,11 +4203,6 @@ fn draw_health_trend_sparkline(
         } else {
             Color32::from_rgba_unmultiplied(15, 23, 42, 26)
         });
-    let label_col = if ui.visuals().dark_mode {
-        Color32::from_gray(210)
-    } else {
-        Color32::from_gray(55)
-    };
     painter.rect_filled(rect, CornerRadius::same(6), canvas_bg);
     painter.rect_stroke(
         rect,
@@ -3697,22 +4211,62 @@ fn draw_health_trend_sparkline(
         StrokeKind::Inside,
     );
 
+    let plot_pad_y = 6.0_f32;
+    let plot_top = rect.min.y + plot_pad_y;
+    let plot_bottom = rect.max.y - plot_pad_y;
+    let plot_h = (plot_bottom - plot_top).max(1.0);
+
     // 70 and 90 health threshold reference lines
     for (ref_val, col) in [
         (70.0_f32, Color32::from_rgba_unmultiplied(255, 214, 10, 65)),
         (90.0_f32, Color32::from_rgba_unmultiplied(48, 209, 88, 65)),
     ] {
-        let ry = rect.max.y - (ref_val / 100.0) * rect.height();
+        let ry = plot_bottom - (ref_val / 100.0) * plot_h;
         painter.line_segment(
             [Pos2::new(rect.min.x, ry), Pos2::new(rect.max.x, ry)],
             Stroke::new(1.0, col),
         );
     }
 
+    let mut action = HealthTrendAction::None;
+
     if points.len() >= 2 {
-        let health_col = Color32::from_rgb(48, 209, 88);
-        let cpu_col = Color32::from_rgb(255, 214, 10);
-        let mem_col = Color32::from_rgb(10, 132, 255);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.drag_started()
+            && let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos())
+            && let Some(ts) = chart_pos_to_ts_sec(pos.x, rect, points)
+        {
+            time_travel.drag_anchor_ts = Some(ts);
+            time_travel.drag_current_ts = Some(ts);
+        }
+        if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos())
+            && let Some(ts) = chart_pos_to_ts_sec(pos.x, rect, points)
+        {
+            if time_travel.drag_anchor_ts.is_none() {
+                time_travel.drag_anchor_ts = Some(ts);
+            }
+            time_travel.drag_current_ts = Some(ts);
+        }
+        if resp.drag_stopped() {
+            let anchor = time_travel.drag_anchor_ts.take();
+            let current = time_travel.drag_current_ts.take();
+            if let (Some(a), Some(b)) = (anchor, current) {
+                action = if a != b {
+                    HealthTrendAction::SelectRange(a, b)
+                } else {
+                    HealthTrendAction::PinMoment(a)
+                };
+            }
+        } else if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos())
+            && let Some(ts) = chart_pos_to_ts_sec(pos.x, rect, points)
+        {
+            action = HealthTrendAction::PinMoment(ts);
+        }
+
         let n = points.len();
         let mut health_pts = Vec::with_capacity(n);
         let mut cpu_pts = Vec::with_capacity(n);
@@ -3721,44 +4275,90 @@ fn draw_health_trend_sparkline(
             let nx = (idx as f32) / ((n - 1) as f32);
             let x = rect.min.x + nx * rect.width();
             let hs = bucket_composite_health(cpu, mem, temp);
-            health_pts.push(Pos2::new(
-                x,
-                rect.max.y - (hs as f32 / 100.0) * rect.height(),
-            ));
+            health_pts.push(Pos2::new(x, plot_bottom - (hs as f32 / 100.0) * plot_h));
             cpu_pts.push(Pos2::new(
                 x,
-                rect.max.y - (cpu.clamp(0.0, 100.0) as f32 / 100.0) * rect.height(),
+                plot_bottom - (cpu.clamp(0.0, 100.0) as f32 / 100.0) * plot_h,
             ));
             mem_pts.push(Pos2::new(
                 x,
-                rect.max.y - (mem.clamp(0.0, 100.0) as f32 / 100.0) * rect.height(),
+                plot_bottom - (mem.clamp(0.0, 100.0) as f32 / 100.0) * plot_h,
             ));
         }
+
+        // Draw active drag preview band or committed historical range/pin overlay
+        let active_band = match (time_travel.drag_anchor_ts, time_travel.drag_current_ts) {
+            (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
+            _ => match time_travel.selection {
+                HealthTimeTravelSelection::Range { from_ts, to_ts } => Some((from_ts, to_ts)),
+                _ => None,
+            },
+        };
+        if let Some((from_ts, to_ts)) = active_band
+            && let (Some(x0), Some(x1)) = (
+                ts_sec_to_chart_x(from_ts, rect, points),
+                ts_sec_to_chart_x(to_ts, rect, points),
+            )
+        {
+            let band_min = x0.min(x1);
+            let band_max = x0.max(x1).max(band_min + 2.0);
+            let band_rect = Rect::from_min_max(
+                Pos2::new(band_min, rect.min.y),
+                Pos2::new(band_max, rect.max.y),
+            );
+            painter.rect_filled(
+                band_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44),
+            );
+            let edge_stroke = Stroke::new(1.5, accent);
+            painter.line_segment(
+                [
+                    Pos2::new(band_min, rect.min.y),
+                    Pos2::new(band_min, rect.max.y),
+                ],
+                edge_stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(band_max, rect.min.y),
+                    Pos2::new(band_max, rect.max.y),
+                ],
+                edge_stroke,
+            );
+        } else if let HealthTimeTravelSelection::PinnedMoment {
+            target_ts,
+            resolved_bucket_ts,
+        } = time_travel.selection
+        {
+            let pin_ts = resolved_bucket_ts.unwrap_or(target_ts);
+            if let Some(px) = ts_sec_to_chart_x(pin_ts, rect, points) {
+                painter.line_segment(
+                    [Pos2::new(px, rect.min.y), Pos2::new(px, rect.max.y)],
+                    Stroke::new(2.0, accent),
+                );
+                painter.circle_filled(Pos2::new(px, rect.min.y + 5.0), 3.5, accent);
+            }
+        }
+
         painter.add(egui::Shape::line(mem_pts, Stroke::new(1.3, mem_col)));
         painter.add(egui::Shape::line(cpu_pts, Stroke::new(1.3, cpu_col)));
         painter.add(egui::Shape::line(health_pts, Stroke::new(2.0, health_col)));
-        painter.text(
-            rect.min + Vec2::new(6.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            format!("SQLite Buckets: {n} (Green=Health, Yellow=CPU%, Blue=Mem% | Ref: 70/90)"),
-            FontId::proportional(11.5),
-            label_col,
-        );
         if let Some(hover) = resp.hover_pos()
             && rect.contains(hover)
         {
             let nx = ((hover.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
             let idx = ((nx * ((n - 1) as f32)).round() as usize).min(n - 1);
-            let (_ts, cpu, mem, temp) = points[idx];
+            let (ts_ms, cpu, mem, temp) = points[idx];
             let hs = bucket_composite_health(cpu, mem, temp);
             let hx = rect.min.x + (idx as f32 / (n - 1) as f32) * rect.width();
             painter.line_segment(
                 [Pos2::new(hx, rect.min.y), Pos2::new(hx, rect.max.y)],
                 Stroke::new(1.0, Color32::from_rgba_unmultiplied(230, 240, 255, 110)),
             );
+            let ts_label = format_unix_timestamp_utc(ts_ms / 1000);
             resp.on_hover_text(format!(
-                "Bucket #{}: Health Score {hs:.1}/100 | CPU {cpu:.1}% | Mem {mem:.1}% | Temp {temp:.1} C",
-                idx + 1
+                "{ts_label} | Health {hs:.1}/100 | CPU {cpu:.1}% | Mem {mem:.1}% | Temp {temp:.1} C\nClick to pin moment or drag to inspect window"
             ));
         }
     } else if live_tracker.points().len() >= 2 {
@@ -3769,17 +4369,10 @@ fn draw_health_trend_sparkline(
             let nx = (idx as f32) / ((n - 1) as f32);
             pts.push(Pos2::new(
                 rect.min.x + nx * rect.width(),
-                rect.max.y - (score.clamp(0.0, 100.0) as f32 / 100.0) * rect.height(),
+                plot_bottom - (score.clamp(0.0, 100.0) as f32 / 100.0) * plot_h,
             ));
         }
         painter.add(egui::Shape::line(pts, Stroke::new(2.0, accent)));
-        painter.text(
-            rect.min + Vec2::new(6.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            format!("Live Session Health Trajectory ({n} samples | Ref: 70/90)"),
-            FontId::proportional(11.5),
-            label_col,
-        );
     } else {
         painter.text(
             rect.center(),
@@ -3789,6 +4382,8 @@ fn draw_health_trend_sparkline(
             label_col,
         );
     }
+
+    action
 }
 
 fn format_uptime_hms(secs: f64) -> String {
@@ -4395,7 +4990,7 @@ pub fn draw_system_info_and_health_view(
         cache.volumes = collect_mounted_volumes();
     }
     cache.refresh_health_trends();
-    let hw = *cache.hardware.get_or_insert_with(collect_system_hardware);
+    let hw = cache.ensure_hardware().clone();
     let plat = HostPlatform::current();
     let mut export_request: Option<(String, String)> = None;
 
@@ -4426,7 +5021,7 @@ pub fn draw_system_info_and_health_view(
                             mode,
                             *active_category,
                             snap,
-                            hw,
+                            &hw,
                             storage_inspector,
                             cache,
                         ));
@@ -4435,7 +5030,7 @@ pub fn draw_system_info_and_health_view(
                 }
             });
             if ui.button("Copy Report").clicked() {
-                let report = format_system_info_report(snap, hw, storage_inspector, &cache.volumes);
+                let report = format_system_info_report(snap, &hw, storage_inspector, &cache.volumes);
                 ui.ctx().copy_text(report);
                 cache.sysinfo_export_status = Some((
                     "Copied report to clipboard.".to_string(),
@@ -5138,34 +5733,191 @@ pub fn draw_system_info_and_health_view(
                                                 }
                                             });
                                         });
-                                        draw_health_trend_sparkline(ui, &cache.health_trend_points, &cache.health_tracker, accent);
+                                        let trend_action = draw_health_trend_sparkline(
+                                            ui,
+                                            &cache.health_trend_points,
+                                            &cache.health_tracker,
+                                            &mut cache.health_time_travel,
+                                            accent,
+                                        );
+                                        match trend_action {
+                                            HealthTrendAction::PinMoment(ts) => {
+                                                cache.request_process_moment(ts);
+                                            }
+                                            HealthTrendAction::SelectRange(a, b) => {
+                                                cache.request_process_range(a, b);
+                                            }
+                                            HealthTrendAction::None => {}
+                                        }
                                     });
-                                    if !health.top_consumers.is_empty() {
-                                        ui.add_space(SPACE_SM);
-                                        hig_card(ui, |ui| {
-                                            ui.set_min_width(ui.available_width());
-                                            hig_card_header_with_pill(ui, "Top Resource Consumers", "Active processes ranked by combined CPU and memory impact.", "Live Snapshot", hig_blue(ui));
-                                            egui::Grid::new("health_top_consumers")
-                                                .num_columns(5)
-                                                .striped(true)
-                                                .spacing([12.0, 5.0])
-                                                .show(ui, |ui| {
-                                                    ui.label(RichText::new("Process").strong());
-                                                    ui.label(RichText::new("PID").strong());
-                                                    ui.label(RichText::new("CPU %").strong());
-                                                    ui.label(RichText::new("Memory").strong());
-                                                    ui.label(RichText::new("Impact").strong());
-                                                    ui.end_row();
-                                                    for c in health.top_consumers.iter().take(6) {
-                                                        ui.label(c.name.as_str());
-                                                        ui.label(c.key.pid.to_string());
-                                                        ui.label(c.cpu_percent.map_or_else(|| "n/a".into(), |v| format!("{v:.1}%")));
-                                                        ui.label(c.memory_bytes.map_or_else(|| "n/a".into(), |b| format_bytes(b as u64)));
-                                                        ui.label(format!("{:.0}", c.impact_score));
-                                                        ui.end_row();
-                                                    }
+                                    match cache.health_time_travel.selection.clone() {
+                                        HealthTimeTravelSelection::PinnedMoment {
+                                            target_ts,
+                                            resolved_bucket_ts,
+                                        } => {
+                                            ui.add_space(SPACE_SM);
+                                            let display_ts = resolved_bucket_ts.unwrap_or(target_ts);
+                                            let banner_detail = format!(
+                                                "Pinned Moment · {}",
+                                                format_unix_timestamp_utc(display_ts)
+                                            );
+                                            let mut return_live = false;
+                                            hig_card(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    hig_status_pill(ui, "Pinned Moment", accent);
+                                                    ui.label(RichText::new(banner_detail).strong());
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            if ui.button("Return to Live").clicked() {
+                                                                return_live = true;
+                                                            }
+                                                        },
+                                                    );
                                                 });
-                                        });
+                                            });
+                                            ui.add_space(SPACE_SM);
+                                            hig_card(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                hig_card_header_with_pill(
+                                                    ui,
+                                                    "Top Resource Consumers",
+                                                    "Recorded top processes at the pinned historical bucket.",
+                                                    "Pinned Moment",
+                                                    accent,
+                                                );
+                                                if cache.health_time_travel.loading {
+                                                    ui.label("Loading historical process snapshot...");
+                                                } else if cache.health_time_travel.moment_rows.is_empty() {
+                                                    ui.label("No process rollup samples found within ±120s of this timestamp.");
+                                                } else {
+                                                    egui::Grid::new("health_top_consumers_moment")
+                                                        .num_columns(6)
+                                                        .striped(true)
+                                                        .spacing([12.0, 5.0])
+                                                        .show(ui, |ui| {
+                                                            ui.label(RichText::new("Process").strong());
+                                                            ui.label(RichText::new("CPU %").strong());
+                                                            ui.label(RichText::new("Memory").strong());
+                                                            ui.label(RichText::new("GPU %").strong());
+                                                            ui.label(RichText::new("Disk").strong());
+                                                            ui.label(RichText::new("Net").strong());
+                                                            ui.end_row();
+                                                            for row in &cache.health_time_travel.moment_rows {
+                                                                ui.label(format!("{} (PID {})", row.process_name, row.pid));
+                                                                ui.label(format!("{:.1}%", row.cpu_percent));
+                                                                ui.label(format_bytes(row.memory_bytes));
+                                                                ui.label(format!("{:.1}%", row.gpu_percent));
+                                                                ui.label(format!("{}/s", format_bytes(row.disk_bps)));
+                                                                ui.label(format!("{}/s", format_bytes(row.net_bps)));
+                                                                ui.end_row();
+                                                            }
+                                                        });
+                                                }
+                                            });
+                                            if return_live {
+                                                cache.health_time_travel.return_to_live();
+                                            }
+                                        }
+                                        HealthTimeTravelSelection::Range { from_ts, to_ts } => {
+                                            ui.add_space(SPACE_SM);
+                                            let banner_detail = format!(
+                                                "Historical Window · {} to {}",
+                                                format_unix_timestamp_utc(from_ts),
+                                                format_unix_timestamp_utc(to_ts)
+                                            );
+                                            let mut return_live = false;
+                                            hig_card(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    hig_status_pill(ui, "Historical Window", hig_amber(ui));
+                                                    ui.label(RichText::new(banner_detail).strong());
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        |ui| {
+                                                            if ui.button("Return to Live").clicked() {
+                                                                return_live = true;
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                            ui.add_space(SPACE_SM);
+                                            hig_card(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                hig_card_header_with_pill(
+                                                    ui,
+                                                    "Top Resource Consumers",
+                                                    "Aggregated process CPU, memory, GPU, disk, and network peaks across the selected window.",
+                                                    "Historical Window",
+                                                    hig_amber(ui),
+                                                );
+                                                if cache.health_time_travel.loading {
+                                                    ui.label("Loading historical window rollups...");
+                                                } else if cache.health_time_travel.range_rows.is_empty() {
+                                                    ui.label("No process rollup samples recorded in this time window.");
+                                                } else {
+                                                    egui::Grid::new("health_top_consumers_range")
+                                                        .num_columns(6)
+                                                        .striped(true)
+                                                        .spacing([12.0, 5.0])
+                                                        .show(ui, |ui| {
+                                                            ui.label(RichText::new("Process").strong());
+                                                            ui.label(RichText::new("Avg / Peak CPU").strong());
+                                                            ui.label(RichText::new("Peak Memory").strong());
+                                                            ui.label(RichText::new("Avg GPU").strong());
+                                                            ui.label(RichText::new("Peak Disk").strong());
+                                                            ui.label(RichText::new("Peak Net").strong());
+                                                            ui.end_row();
+                                                            for row in &cache.health_time_travel.range_rows {
+                                                                ui.label(&row.process_name);
+                                                                ui.label(format!(
+                                                                    "{:.1}% / {:.1}%",
+                                                                    row.avg_cpu_percent, row.peak_cpu_percent
+                                                                ));
+                                                                ui.label(format_bytes(row.peak_memory_bytes));
+                                                                ui.label(format!("{:.1}%", row.avg_gpu_percent));
+                                                                ui.label(format!("{}/s", format_bytes(row.peak_disk_bps)));
+                                                                ui.label(format!("{}/s", format_bytes(row.peak_net_bps)));
+                                                                ui.end_row();
+                                                            }
+                                                        });
+                                                }
+                                            });
+                                            if return_live {
+                                                cache.health_time_travel.return_to_live();
+                                            }
+                                        }
+                                        HealthTimeTravelSelection::Live => {
+                                            if !health.top_consumers.is_empty() {
+                                                ui.add_space(SPACE_SM);
+                                                hig_card(ui, |ui| {
+                                                    ui.set_min_width(ui.available_width());
+                                                    hig_card_header_with_pill(ui, "Top Resource Consumers", "Active processes ranked by combined CPU and memory impact.", "Live Snapshot", hig_blue(ui));
+                                                    egui::Grid::new("health_top_consumers")
+                                                        .num_columns(5)
+                                                        .striped(true)
+                                                        .spacing([12.0, 5.0])
+                                                        .show(ui, |ui| {
+                                                            ui.label(RichText::new("Process").strong());
+                                                            ui.label(RichText::new("PID").strong());
+                                                            ui.label(RichText::new("CPU %").strong());
+                                                            ui.label(RichText::new("Memory").strong());
+                                                            ui.label(RichText::new("Impact").strong());
+                                                            ui.end_row();
+                                                            for c in health.top_consumers.iter().take(6) {
+                                                                ui.label(c.name.as_str());
+                                                                ui.label(c.key.pid.to_string());
+                                                                ui.label(c.cpu_percent.map_or_else(|| "n/a".into(), |v| format!("{v:.1}%")));
+                                                                ui.label(c.memory_bytes.map_or_else(|| "n/a".into(), |b| format_bytes(b as u64)));
+                                                                ui.label(format!("{:.0}", c.impact_score));
+                                                                ui.end_row();
+                                                            }
+                                                        });
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                                 SysInfoCategory::StartupServices => {
@@ -5889,7 +6641,7 @@ pub fn draw_installed_apps_view(
                                                 "mem" => {
                                                     let mem_b =
                                                         usage.map_or(0, |u| u.memory_bytes);
-                                                    let total_ram = cache.hardware.map_or(
+                                                    let total_ram = cache.hardware.as_deref().map_or(
                                                         16_u64 * 1024 * 1024 * 1024,
                                                         |h| h.total_ram_bytes.max(1),
                                                     );
@@ -7128,6 +7880,16 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         icon: SettingsIcon::ThemeStudio,
         expander_id: Some("theme_studio"),
     },
+    SettingsSearchEntry {
+        row_id: "app.welcome_tour",
+        tab: SettingsTab::Appearance,
+        section: "Welcome Tour",
+        title: "Replay Welcome Tour",
+        subtitle: "Re-open the 4-step introduction to telemetry, NexusGlass, and tools.",
+        keywords: "welcome tour intro onboarding tutorial help",
+        icon: SettingsIcon::Sparkles,
+        expander_id: None,
+    },
     // Popout & Display
     SettingsSearchEntry {
         row_id: "pop.display_mode",
@@ -7261,6 +8023,16 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         expander_id: None,
     },
     SettingsSearchEntry {
+        row_id: "auto.auto_execute",
+        tab: SettingsTab::AutomationAndAlerts,
+        section: "Quiet Hours & Automation",
+        title: "Execute automation actions automatically",
+        subtitle: "Apply priority and Efficiency Mode (EcoQoS) changes to matching processes when enabled.",
+        keywords: "automation auto execute priority ecoqos efficiency mode rules",
+        icon: SettingsIcon::Automation,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
         row_id: "auto.alert_cpu",
         tab: SettingsTab::AutomationAndAlerts,
         section: "Alert Thresholds & Webhook",
@@ -7359,6 +8131,36 @@ pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
         subtitle: "Broadcast companion server availability on local network.",
         keywords: "bonjour mdns dns-sd advertise",
         icon: SettingsIcon::Remote,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "rem.sensors_hwinfo",
+        tab: SettingsTab::RemoteAndUpdates,
+        section: "Sensors",
+        title: "HWiNFO Shared Memory (Windows)",
+        subtitle: "Opt-in Layer 2 hardware sensor bridge via HWiNFO64 SM2 shared memory.",
+        keywords: "sensors hwinfo sm2 shared memory bridge windows temperature fan",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "rem.sensors_lhm",
+        tab: SettingsTab::RemoteAndUpdates,
+        section: "Sensors",
+        title: "LibreHardwareMonitor Local HTTP",
+        subtitle: "Opt-in Layer 2 hardware sensor bridge via local HTTP JSON endpoint.",
+        keywords: "sensors librehardwaremonitor lhm http localhost url bridge",
+        icon: SettingsIcon::Sliders,
+        expander_id: None,
+    },
+    SettingsSearchEntry {
+        row_id: "rem.ai_mcp",
+        tab: SettingsTab::RemoteAndUpdates,
+        section: "AI Access",
+        title: "Enable Local AI Access (MCP)",
+        subtitle: "Configure local stdio MCP server (`nexus --mcp`) with privacy redaction.",
+        keywords: "ai mcp model context protocol claude cursor json config",
+        icon: SettingsIcon::Sparkles,
         expander_id: None,
     },
     SettingsSearchEntry {
@@ -7706,7 +8508,12 @@ fn draw_settings_nav_row(
             Pos2::new(rect.left() + 20.0, rect.center().y)
         };
         let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(16.0));
-        draw_settings_icon(painter, icon_rect, tab.icon(), if selected { accent } else { fg });
+        draw_settings_icon(
+            painter,
+            icon_rect,
+            tab.icon(),
+            if selected { accent } else { fg },
+        );
 
         if !is_strip {
             let text_pos = Pos2::new(rect.left() + 36.0, rect.center().y);
@@ -7737,6 +8544,7 @@ pub fn draw_settings_view(
     quiet_hours: &mut QuietHoursService,
     autobalance: &mut AutoBalanceService,
     idle_throttle: &mut IdleThrottleService,
+    automation_auto_execute: &mut bool,
     alerts_cpu_thresh: &mut f64,
     alerts_mem_thresh: &mut f64,
     alerts_temp_thresh: &mut f64,
@@ -7746,15 +8554,17 @@ pub fn draw_settings_view(
     remote_server: &mut Option<RemoteServerHandle>,
     remote_allow_cgnat: &mut bool,
     remote_advertise_bonjour: &mut bool,
+    sensor_ai: &mut SensorAndAiSettings,
     tokio_handle: &tokio::runtime::Handle,
     status_out: &mut String,
+    replay_welcome: &mut bool,
     accent: Color32,
     popout_display: &mut dyn FnMut(&mut egui::Ui, &mut ThemeEngine),
     automation_extra: &mut dyn FnMut(&mut egui::Ui),
     updates: &mut dyn FnMut(&mut egui::Ui),
 ) -> bool {
     let mut dirty = false;
-    let is_glass = theme.use_crystal_glass_backdrop;
+    let is_glass = theme.effective_nexusglass_enabled();
     let ctx = ui.ctx().clone();
 
     let search_id = egui::Id::unique("nexus_settings_search_query");
@@ -7984,42 +8794,58 @@ pub fn draw_settings_view(
                                                 dirty = true;
                                             }
                                             ui.add_space(SPACE_XS);
-                                            let badge_col = if theme.use_crystal_glass_backdrop {
+                                            let badge_col = if is_glass {
                                                 hig_blue(ui)
                                             } else {
                                                 hig_gray(ui)
                                             };
-                                            hig_status_pill(
-                                                ui,
-                                                theme.glass_backend.label(),
-                                                badge_col,
-                                            );
+                                            let badge_label = if theme.os_reduced_transparency {
+                                                "Reduced Transparency (Solid)"
+                                            } else if is_glass {
+                                                theme.glass_backend.label()
+                                            } else {
+                                                "Standard (Solid)"
+                                            };
+                                            hig_status_pill(ui, badge_label, badge_col);
                                         },
                                     );
+
+                                    if theme.os_reduced_transparency {
+                                        theme.nexusglass_enabled = false;
+                                    }
 
                                     let (hl, scr) = consume_row_highlight(&ctx, "hg.backdrop");
                                     settings_item_row(
                                         ui,
                                         Some(SettingsIcon::Sparkles),
                                         "NexusGlass Backdrop",
-                                        Some("Translucent window glass with live edge refraction and surface tint."),
+                                        Some(if theme.os_reduced_transparency {
+                                            "Disabled because OS Reduce Transparency is active."
+                                        } else {
+                                            "Opt-in translucent window glass with live edge refraction and surface tint."
+                                        }),
                                         hl,
                                         scr,
                                         accent,
                                         |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut theme.use_crystal_glass_backdrop,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
+                                            ui.add_enabled_ui(
+                                                !theme.os_reduced_transparency,
+                                                |ui| {
+                                                    if liquid_toggle(
+                                                        ui,
+                                                        &mut theme.nexusglass_enabled,
+                                                        is_glass,
+                                                    )
+                                                    .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                },
+                                            );
                                         },
                                     );
 
-                                    ui.add_enabled_ui(theme.use_crystal_glass_backdrop, |ui| {
+                                    ui.add_enabled_ui(is_glass, |ui| {
                                         draw_hairline(ui);
                                         let (hl, scr) = consume_row_highlight(&ctx, "hg.frost");
                                         settings_item_row(
@@ -8456,6 +9282,27 @@ pub fn draw_settings_view(
                                         );
                                     },
                                 );
+
+                                ui.add_space(SPACE_SM);
+
+                                settings_group_card(ui, |ui| {
+                                    let (hl, scr) =
+                                        consume_row_highlight(&ctx, "app.welcome_tour");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Sparkles),
+                                        "Welcome Tour",
+                                        Some("Walk through telemetry honesty, NexusGlass, everyday tools, and power-user opt-ins."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if ui.button("Replay Welcome Tour").clicked() {
+                                                *replay_welcome = true;
+                                            }
+                                        },
+                                    );
+                                });
                             }
                             SettingsTab::PopoutAndDisplay => {
                                 popout_display(ui, theme);
@@ -8578,6 +9425,73 @@ pub fn draw_settings_view(
                                             }
                                         },
                                     );
+                                    draw_hairline(ui);
+                                    let (hl, scr) =
+                                        consume_row_highlight(&ctx, "auto.auto_execute");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Automation),
+                                        "Execute automation actions automatically",
+                                        Some("Applies priority and Efficiency Mode (EcoQoS) changes to matching processes when enabled. Off by default."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                automation_auto_execute,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    if !runtime_state.recent_automation_actions.is_empty() {
+                                        draw_hairline(ui);
+                                        ui.add_space(SPACE_XS);
+                                        ui.label(
+                                            RichText::new("Recent Automated Executions")
+                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                .strong(),
+                                        );
+                                        for rec in runtime_state
+                                            .recent_automation_actions
+                                            .iter()
+                                            .rev()
+                                            .take(5)
+                                        {
+                                            let color = if rec.succeeded {
+                                                hig_green(ui)
+                                            } else {
+                                                hig_amber(ui)
+                                            };
+                                            ui.colored_label(
+                                                color,
+                                                RichText::new(format!(
+                                                    "• {} (PID {}): {} - {}",
+                                                    rec.process_name,
+                                                    rec.pid,
+                                                    rec.action,
+                                                    rec.detail
+                                                ))
+                                                .font(FontId::proportional(TEXT_CAPTION)),
+                                            );
+                                        }
+                                    } else {
+                                        ui.add_space(SPACE_XS);
+                                        let note = if *automation_auto_execute {
+                                            "Automatic execution is enabled; matching rules and throttles will apply live changes."
+                                        } else {
+                                            "Dry-run evaluation only: rules and throttles are evaluated without modifying live processes."
+                                        };
+                                        ui.label(
+                                            RichText::new(note)
+                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                    }
                                 });
 
                                 ui.add_space(SPACE_SM);
@@ -8930,6 +9844,203 @@ pub fn draw_settings_view(
 
                                 ui.add_space(SPACE_SM);
 
+                                // Sensors (Layer 2 Opt-In Bridge)
+                                settings_group_card(ui, |ui| {
+                                    let bridge_status = sensor_bridge_status();
+                                    let (bridge_pill, bridge_col) =
+                                        if let Some(ref src) = bridge_status.active_source {
+                                            (src.as_str(), hig_green(ui))
+                                        } else if sensor_ai.hwinfo_bridge_enabled
+                                            || sensor_ai.lhm_bridge_enabled
+                                        {
+                                            ("Configured", hig_amber(ui))
+                                        } else {
+                                            ("Off", hig_gray(ui))
+                                        };
+                                    settings_group_header(
+                                        ui,
+                                        SettingsIcon::Sliders,
+                                        "Sensors",
+                                        "Layer 2 Opt-In Hardware Sensor Bridge (Windows)",
+                                        accent,
+                                        |ui| {
+                                            hig_status_pill(ui, bridge_pill, bridge_col);
+                                        },
+                                    );
+                                    let mut bridge_changed = false;
+                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.sensors_hwinfo");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Sliders),
+                                        "HWiNFO Shared Memory (Windows)",
+                                        Some("Read temperatures, power, fans, and voltages from HWiNFO64 SM2 shared memory."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut sensor_ai.hwinfo_bridge_enabled,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                bridge_changed = true;
+                                            }
+                                        },
+                                    );
+                                    draw_hairline(ui);
+                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.sensors_lhm");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Sliders),
+                                        "LibreHardwareMonitor Local HTTP",
+                                        Some("Poll LibreHardwareMonitor JSON web server on loopback."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut sensor_ai.lhm_bridge_enabled,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                bridge_changed = true;
+                                            }
+                                        },
+                                    );
+                                    ui.add_space(SPACE_XS);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Localhost URL")
+                                                .font(FontId::proportional(TEXT_CAPTION))
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                        let url_w = (ui.available_width() - 90.0).clamp(160.0, 320.0);
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut sensor_ai.lhm_bridge_url,
+                                                )
+                                                .desired_width(url_w)
+                                                .hint_text("http://127.0.0.1:8085/data.json"),
+                                            )
+                                            .changed()
+                                        {
+                                            bridge_changed = true;
+                                        }
+                                        if ui.button("Reset").clicked() {
+                                            sensor_ai.lhm_bridge_url =
+                                                "http://127.0.0.1:8085/data.json".to_string();
+                                            bridge_changed = true;
+                                        }
+                                    });
+                                    if bridge_changed {
+                                        dirty = true;
+                                        set_sensor_bridge_config(SensorBridgeConfig {
+                                            hwinfo_enabled: sensor_ai.hwinfo_bridge_enabled,
+                                            lhm_enabled: sensor_ai.lhm_bridge_enabled,
+                                            lhm_url: sensor_ai.lhm_bridge_url.clone(),
+                                        });
+                                    }
+                                    let live_bridge = if bridge_changed {
+                                        sensor_bridge_status()
+                                    } else {
+                                        bridge_status
+                                    };
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Active Source: {} · Sensors: {} · {}",
+                                            live_bridge.active_source.as_deref().unwrap_or("None"),
+                                            live_bridge.sensor_count,
+                                            live_bridge.status_message
+                                        ))
+                                        .font(FontId::proportional(11.5))
+                                        .color(ui.visuals().weak_text_color()),
+                                    );
+                                });
+
+                                ui.add_space(SPACE_SM);
+
+                                // AI Access (nexus --mcp)
+                                settings_group_card(ui, |ui| {
+                                    let (ai_lbl, ai_col) = if sensor_ai.ai_mcp_enabled {
+                                        ("Enabled", hig_green(ui))
+                                    } else {
+                                        ("Off", hig_gray(ui))
+                                    };
+                                    settings_group_header(
+                                        ui,
+                                        SettingsIcon::Sparkles,
+                                        "AI Access",
+                                        "Local stdio Model Context Protocol server (nexus --mcp)",
+                                        accent,
+                                        |ui| {
+                                            hig_status_pill(ui, ai_lbl, ai_col);
+                                        },
+                                    );
+                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.ai_mcp");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Sparkles),
+                                        "Enable Local AI Access (MCP)",
+                                        Some("Expose read-only telemetry tools over local stdio MCP without network listeners."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            if liquid_toggle(
+                                                ui,
+                                                &mut sensor_ai.ai_mcp_enabled,
+                                                is_glass,
+                                            )
+                                            .changed()
+                                            {
+                                                dirty = true;
+                                            }
+                                        },
+                                    );
+                                    if sensor_ai.ai_mcp_enabled {
+                                        draw_hairline(ui);
+                                        ui.add_space(SPACE_XS);
+                                        ui.label(
+                                            RichText::new(
+                                                "Privacy Summary (Read-Only): strips startup commands, service binary paths/accounts, remote endpoints, and hostname.",
+                                            )
+                                            .font(FontId::proportional(TEXT_CAPTION))
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                        let exe_path = resolve_nexus_mcp_executable_for(
+                                            sensor_ai.screenshot_redact,
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!("Resolved Binary: {exe_path}"))
+                                                .font(FontId::monospace(11.5)),
+                                        );
+                                        let mut json_cfg = build_mcp_json_config(&exe_path);
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut json_cfg)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(ui.available_width())
+                                                .desired_rows(6)
+                                                .interactive(false),
+                                        );
+                                        ui.add_space(4.0);
+                                        if ui.button("Copy MCP JSON Config").clicked() {
+                                            ui.ctx().copy_text(json_cfg);
+                                            *status_out =
+                                                "Copied MCP JSON config to clipboard.".to_string();
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(SPACE_SM);
+
                                 settings_group_card(ui, |ui| {
                                     let (hl, scr) = consume_row_highlight(&ctx, "rem.updates");
                                     if scr {
@@ -9112,7 +10223,7 @@ pub fn draw_disk_space_extra_tabs(
                         StrokeKind::Inside,
                     );
                     if r.width() > 74.0 && r.height() > 21.0 {
-                        painter.text(
+                        ui.painter_at(r.shrink(2.0)).text(
                             r.min + Vec2::new(4.0, 3.0),
                             egui::Align2::LEFT_TOP,
                             tr.name.as_str(),
@@ -10435,6 +11546,631 @@ pub fn draw_column_catalog_window(
     dirty
 }
 
+/// UI actions emitted by `draw_file_lock_finder_modal` for the host shell to execute on worker threads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileLockModalAction {
+    PickFile,
+    PickFolder,
+    Recheck,
+    Terminate { pid: u32, key: ProcessKey },
+}
+
+/// Pure UI and async-channel state for the File Lock Finder modal.
+#[derive(Default)]
+pub struct FileLockFinderState {
+    pub open: bool,
+    pub target_paths: Vec<PathBuf>,
+    pub scanning: bool,
+    pub report: Option<FileLockReport>,
+    pub scan_rx: Option<std::sync::mpsc::Receiver<FileLockReport>>,
+    pub picker_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    pub terminate_rx: Option<std::sync::mpsc::Receiver<(u32, Result<ActionReceipt, ActionError>)>>,
+    pub terminating_pid: Option<u32>,
+    pub entry_feedback: HashMap<u32, (bool, String)>,
+}
+
+impl FileLockFinderState {
+    pub fn open_dialog(&mut self) {
+        self.open = true;
+    }
+
+    pub fn close_dialog(&mut self) {
+        self.open = false;
+    }
+
+    pub fn begin_scan(&mut self, paths: Vec<PathBuf>) {
+        self.open = true;
+        self.target_paths = paths;
+        self.scanning = !self.target_paths.is_empty();
+        self.report = None;
+        self.scan_rx = None;
+        self.entry_feedback.clear();
+        self.terminating_pid = None;
+    }
+
+    pub fn apply_report(&mut self, report: FileLockReport) {
+        self.scanning = false;
+        self.scan_rx = None;
+        self.report = Some(report);
+    }
+
+    pub fn apply_terminate_result(&mut self, pid: u32, result: Result<ActionReceipt, ActionError>) {
+        if self.terminating_pid == Some(pid) {
+            self.terminating_pid = None;
+        }
+        let feedback = match result {
+            Ok(receipt) => (
+                true,
+                format!(
+                    "{} (PID {}): {} - {}. Click Recheck to confirm release.",
+                    receipt.process_name, receipt.pid, receipt.action, receipt.detail
+                ),
+            ),
+            Err(ActionError::Refused { pid, reason }) => {
+                (false, format!("Refused (PID {pid}): {reason}"))
+            }
+            Err(err) => (false, crate::confirm::describe_error(&err)),
+        };
+        self.entry_feedback.insert(pid, feedback);
+    }
+
+    pub fn clear(&mut self) {
+        self.target_paths.clear();
+        self.scanning = false;
+        self.report = None;
+        self.scan_rx = None;
+        self.terminating_pid = None;
+        self.terminate_rx = None;
+        self.entry_feedback.clear();
+    }
+
+    /// Drains non-blocking worker channels for scan reports and process termination results.
+    /// Returns a newly picked path if a file/folder picker just completed.
+    pub fn poll_channels(&mut self) -> Option<PathBuf> {
+        let mut picked_path = None;
+        if let Some(rx) = &self.picker_rx {
+            match rx.try_recv() {
+                Ok(opt_path) => {
+                    self.picker_rx = None;
+                    picked_path = opt_path;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.picker_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.scan_rx {
+            match rx.try_recv() {
+                Ok(report) => self.apply_report(report),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.scanning = false;
+                    self.scan_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.terminate_rx {
+            match rx.try_recv() {
+                Ok((pid, res)) => {
+                    self.terminate_rx = None;
+                    self.apply_terminate_result(pid, res);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.terminating_pid = None;
+                    self.terminate_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        picked_path
+    }
+}
+
+/// Draws the File Lock Finder modal window and returns any requested async actions.
+pub fn draw_file_lock_finder_modal(
+    ctx: &egui::Context,
+    state: &mut FileLockFinderState,
+    accent: Color32,
+) -> Vec<FileLockModalAction> {
+    let mut actions = Vec::new();
+    if !state.open {
+        return actions;
+    }
+
+    let mut open = state.open;
+    let mut close_clicked = false;
+    let style = ctx.global_style();
+    let solid = egui::Frame::window(&style).fill(style.visuals.panel_fill.to_opaque());
+    egui::Window::new("File Lock Finder")
+        .frame(solid)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([680.0, 480.0])
+        .min_width(500.0)
+        .min_height(340.0)
+        .show(ctx, |ui| {
+            let picker_open = state.picker_rx.is_some();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!picker_open, egui::Button::new("Pick File..."))
+                    .clicked()
+                {
+                    actions.push(FileLockModalAction::PickFile);
+                }
+                if ui
+                    .add_enabled(!picker_open, egui::Button::new("Pick Folder..."))
+                    .clicked()
+                {
+                    actions.push(FileLockModalAction::PickFolder);
+                }
+                if ui
+                    .add_enabled(
+                        !state.target_paths.is_empty() && !state.scanning,
+                        egui::Button::new("Recheck"),
+                    )
+                    .clicked()
+                {
+                    actions.push(FileLockModalAction::Recheck);
+                }
+                if ui
+                    .add_enabled(
+                        !state.target_paths.is_empty() || state.report.is_some(),
+                        egui::Button::new("Clear"),
+                    )
+                    .clicked()
+                {
+                    state.clear();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+            ui.add_space(SPACE_XS);
+            ui.label(
+                RichText::new("Drop any file or folder onto the Nexus window to inspect locking processes.")
+                    .font(FontId::proportional(TEXT_CAPTION))
+                    .color(ui.visuals().weak_text_color()),
+            );
+            ui.separator();
+
+            if !state.target_paths.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Target:").strong());
+                    for p in state.target_paths.iter().take(4) {
+                        hig_status_pill(ui, &p.display().to_string(), accent);
+                    }
+                    if state.target_paths.len() > 4 {
+                        hig_status_pill(
+                            ui,
+                            &format!("+{} more", state.target_paths.len() - 4),
+                            hig_gray(ui),
+                        );
+                    }
+                });
+                ui.add_space(SPACE_XS);
+            }
+
+            if state.scanning {
+                ui.add_space(SPACE_SM);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Scanning for locking processes...")
+                            .font(FontId::proportional(TEXT_BODY))
+                            .strong(),
+                    );
+                });
+                return;
+            }
+
+            let Some(report) = state.report.as_ref() else {
+                ui.add_space(SPACE_SM);
+                ui.label(
+                    RichText::new("Select a file or folder above, or drop one onto the window.")
+                        .color(ui.visuals().weak_text_color()),
+                );
+                return;
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                hig_status_pill(
+                    ui,
+                    &format!("Scanned files: {}", report.scanned_files),
+                    hig_blue(ui),
+                );
+                hig_status_pill(
+                    ui,
+                    &format!("Locking processes: {}", report.entries.len()),
+                    if report.entries.is_empty() {
+                        hig_green(ui)
+                    } else {
+                        hig_amber(ui)
+                    },
+                );
+                if report.truncated {
+                    hig_status_pill(ui, "Truncated", hig_red(ui));
+                }
+            });
+
+            if report.truncated {
+                ui.add_space(SPACE_XS);
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        hig_status_pill(ui, "Warning", hig_amber(ui));
+                        ui.label("Scan results were truncated due to path limit or timeout; some locking processes may be omitted.");
+                    });
+                });
+            }
+
+            if let Some(note) = &report.privilege_note {
+                ui.add_space(SPACE_XS);
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        hig_status_pill(ui, "Privilege Note", hig_blue(ui));
+                        ui.label(note);
+                    });
+                });
+            }
+
+            if !report.warnings.is_empty() {
+                ui.add_space(SPACE_XS);
+                hig_card(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    for w in &report.warnings {
+                        ui.colored_label(
+                            hig_amber(ui),
+                            RichText::new(format!("Warning: {w}"))
+                                .font(FontId::proportional(TEXT_CAPTION)),
+                        );
+                    }
+                });
+            }
+
+            ui.add_space(SPACE_SM);
+            if report.entries.is_empty() {
+                ui.label(
+                    RichText::new("No locking processes found.")
+                        .font(FontId::proportional(TEXT_BODY))
+                        .strong(),
+                );
+                return;
+            }
+
+            egui::ScrollArea::vertical()
+                .id_salt("file_lock_entries_scroll")
+                .max_height((ui.available_height() - 8.0).max(160.0))
+                .show(ui, |ui| {
+                    for entry in &report.entries {
+                        hig_card(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(&entry.process_name)
+                                                .font(FontId::proportional(TEXT_BODY))
+                                                .strong(),
+                                        );
+                                        hig_status_pill(
+                                            ui,
+                                            &format!("PID {}", entry.pid),
+                                            hig_gray(ui),
+                                        );
+                                        let kind_label = match &entry.service_name {
+                                            Some(svc) => format!("{} ({svc})", entry.app_type),
+                                            None => entry.app_type.clone(),
+                                        };
+                                        hig_status_pill(ui, &kind_label, hig_blue(ui));
+                                    });
+                                    ui.label(
+                                        RichText::new(&entry.matched_path)
+                                            .font(FontId::proportional(TEXT_CAPTION))
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let can_end = entry.process_key.is_some()
+                                            && state.terminating_pid != Some(entry.pid);
+                                        let btn = ui.add_enabled(
+                                            can_end,
+                                            egui::Button::new("End Process"),
+                                        );
+                                        let btn = if entry.process_key.is_none() {
+                                            btn.on_disabled_hover_text(
+                                                "Process key unavailable (process may have exited or require elevation).",
+                                            )
+                                        } else {
+                                            btn.on_hover_text(
+                                                "Send Terminate (SIGTERM / TerminateProcess) via ActionCoordinator",
+                                            )
+                                        };
+                                        if btn.clicked()
+                                            && let Some(key) = entry.process_key
+                                        {
+                                            actions.push(FileLockModalAction::Terminate {
+                                                pid: entry.pid,
+                                                key,
+                                            });
+                                        }
+                                    },
+                                );
+                            });
+                            if let Some((ok, msg)) = state.entry_feedback.get(&entry.pid) {
+                                ui.add_space(SPACE_XS);
+                                let col = if *ok { hig_green(ui) } else { hig_red(ui) };
+                                ui.colored_label(
+                                    col,
+                                    RichText::new(msg).font(FontId::proportional(TEXT_CAPTION)),
+                                );
+                            }
+                        });
+                        ui.add_space(SPACE_XS);
+                    }
+                });
+        });
+
+    if close_clicked || !open {
+        state.close_dialog();
+    }
+    actions
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WelcomeTourState {
+    pub open: bool,
+    pub step: u8,
+}
+
+impl WelcomeTourState {
+    pub const STEP_COUNT: u8 = 4;
+
+    pub fn new(open: bool) -> Self {
+        Self { open, step: 0 }
+    }
+
+    pub fn replay(&mut self) {
+        self.open = true;
+        self.step = 0;
+    }
+
+    /// Advances to the next step; closes and returns `true` when finishing the final step.
+    pub fn advance(&mut self) -> bool {
+        if self.step + 1 < Self::STEP_COUNT {
+            self.step += 1;
+            false
+        } else {
+            self.open = false;
+            true
+        }
+    }
+
+    pub fn prev(&mut self) {
+        self.step = self.step.saturating_sub(1);
+    }
+
+    pub fn dismiss(&mut self) {
+        self.open = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WelcomeTourOutcome {
+    pub prefs_dirty: bool,
+    pub completed_or_skipped: bool,
+}
+
+/// Renders the 4-step first-launch Welcome & Feature Intro modal.
+pub fn draw_welcome_tour_modal(
+    ctx: &egui::Context,
+    state: &mut WelcomeTourState,
+    theme: &mut ThemeEngine,
+    accent: Color32,
+) -> WelcomeTourOutcome {
+    let mut outcome = WelcomeTourOutcome::default();
+    if !state.open {
+        return outcome;
+    }
+
+    let step = state.step.min(WelcomeTourState::STEP_COUNT - 1);
+    state.step = step;
+
+    let style = ctx.global_style();
+    let frame = egui::Frame::window(&style)
+        .fill(style.visuals.window_fill().to_opaque())
+        .inner_margin(egui::Margin::same(20));
+
+    let modal_resp = egui::Modal::new(egui::Id::unique("nexus_welcome_tour_modal"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(540.0);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Welcome to Nexus System Monitor")
+                        .font(FontId::proportional(TEXT_TITLE))
+                        .strong()
+                        .color(ui.visuals().strong_text_color()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    hig_status_pill(
+                        ui,
+                        &format!("Step {} of {}", step + 1, WelcomeTourState::STEP_COUNT),
+                        accent,
+                    );
+                });
+            });
+            ui.add_space(SPACE_XS);
+
+            // Step progress indicator
+            ui.horizontal(|ui| {
+                let titles = [
+                    "Honest Telemetry",
+                    "Themes & NexusGlass",
+                    "Everyday Tools",
+                    "Power-User Opt-Ins",
+                ];
+                for (idx, lbl) in titles.iter().enumerate() {
+                    let active = idx as u8 == step;
+                    let col = if active {
+                        accent
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    if ui
+                        .selectable_label(active, RichText::new(*lbl).font(FontId::proportional(TEXT_CAPTION)).color(col))
+                        .clicked()
+                    {
+                        state.step = idx as u8;
+                    }
+                }
+            });
+
+            ui.add_space(SPACE_SM);
+            draw_hairline(ui);
+            ui.add_space(SPACE_SM);
+
+            match step {
+                0 => {
+                    ui.label(
+                        RichText::new("1. Honest Telemetry")
+                            .font(FontId::proportional(TEXT_SECTION))
+                            .strong(),
+                    );
+                    ui.add_space(SPACE_XS);
+                    ui.label(
+                        "Every metric in Nexus carries a live ValueState badge (Measured, Unavailable, or Permission-Gated). Zero fake zeroes, zero placeholder curves.",
+                    );
+                    ui.add_space(SPACE_SM);
+                    ui.label(
+                        RichText::new("• CPU & Apple Silicon / x86 package telemetry from native OS collectors\n• GPU utilization, unified or discrete VRAM, and thermal states\n• Memory composition, swap pressure, and NVMe/SSD SMART health")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                1 => {
+                    ui.label(
+                        RichText::new("2. Themes & Opt-In NexusGlass")
+                            .font(FontId::proportional(TEXT_SECTION))
+                            .strong(),
+                    );
+                    ui.add_space(SPACE_XS);
+                    ui.label(
+                        "Nexus starts in crisp Standard visuals so text and charts stay sharp on every display. You can opt in to NexusGlass frosted refraction and edge bevels at any time.",
+                    );
+                    ui.add_space(SPACE_SM);
+                    ui.horizontal(|ui| {
+                        let glass_on = theme.effective_nexusglass_enabled();
+                        let btn_label = if glass_on {
+                            "NexusGlass: Active (Switch to Standard)"
+                        } else {
+                            "Try NexusGlass"
+                        };
+                        if ui
+                            .add_enabled(
+                                !theme.os_reduced_transparency,
+                                egui::Button::new(btn_label),
+                            )
+                            .clicked()
+                        {
+                            theme.nexusglass_enabled = !theme.nexusglass_enabled;
+                            outcome.prefs_dirty = true;
+                        }
+                        if theme.os_reduced_transparency {
+                            hig_status_pill(ui, "OS Reduce Transparency Active", hig_amber(ui));
+                        } else if glass_on {
+                            hig_status_pill(ui, "NexusGlass On", hig_green(ui));
+                        } else {
+                            hig_status_pill(ui, "Standard Visuals", hig_gray(ui));
+                        }
+                    });
+                    ui.add_space(SPACE_SM);
+                    ui.label(
+                        RichText::new(
+                            "Tip: Enabling Freeze Behind in Settings > Appearance holds the last backdrop frame so screenshots capture Nexus with live glass active.",
+                        )
+                        .font(FontId::proportional(TEXT_CAPTION))
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                2 => {
+                    ui.label(
+                        RichText::new("3. Everyday Tools")
+                            .font(FontId::proportional(TEXT_SECTION))
+                            .strong(),
+                    );
+                    ui.add_space(SPACE_XS);
+                    ui.label(
+                        "Inspect and manage running work without leaving one native window:",
+                    );
+                    ui.add_space(SPACE_SM);
+                    ui.label(
+                        RichText::new("• Processes + EcoQoS: inspect process trees, adjust priority, and apply Efficiency Mode\n• File Lock Finder: drag and drop any file or folder onto Nexus to see which process holds a lock\n• Disk Space Treemap & 3D Visualizer: spot large directories and duplicate files\n• Health Trends: click or drag across the SQLite history chart to time-travel to any spike")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                _ => {
+                    ui.label(
+                        RichText::new("4. Power-User Opt-Ins")
+                            .font(FontId::proportional(TEXT_SECTION))
+                            .strong(),
+                    );
+                    ui.add_space(SPACE_XS);
+                    ui.label(
+                        "Advanced integrations stay off by default until you turn them on in Settings:",
+                    );
+                    ui.add_space(SPACE_SM);
+                    ui.label(
+                        RichText::new("• Settings > Sensors: HWiNFO64 shared memory and LibreHardwareMonitor HTTP bridge\n• Settings > Automation: opt-in live process rules and Quiet Hours\n• Settings > AI Access: read-only local stdio MCP server (`nexus --mcp`) with privacy redaction\n• Popout HUD & Cmd+K Command Palette: jump to any page or action from anywhere")
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+            }
+
+            ui.add_space(SPACE_MD);
+            draw_hairline(ui);
+            ui.add_space(SPACE_SM);
+
+            ui.horizontal(|ui| {
+                if ui.button("Skip").clicked() {
+                    state.dismiss();
+                    outcome.completed_or_skipped = true;
+                    outcome.prefs_dirty = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let is_last = step + 1 >= WelcomeTourState::STEP_COUNT;
+                    let next_label = if is_last { "Finish" } else { "Next →" };
+                    if ui.button(RichText::new(next_label).strong()).clicked() && state.advance() {
+                        outcome.completed_or_skipped = true;
+                        outcome.prefs_dirty = true;
+                    }
+                    if step > 0 && ui.button("← Back").clicked() {
+                        state.prev();
+                    }
+                });
+            });
+        });
+
+    if modal_resp.should_close() {
+        state.dismiss();
+        outcome.completed_or_skipped = true;
+        outcome.prefs_dirty = true;
+    }
+
+    outcome
+}
+
 #[cfg(test)]
 mod scroll_perf_tests {
     use super::*;
@@ -11147,11 +12883,15 @@ mod layout_polish_tests {
         cache.record_traffic_at(&[mk_conn(1002, 300)], t3);
 
         assert!(
-            cache.connection_traffic.contains_key("TCP4:127.0.0.1:1000->10.0.0.1:443"),
+            cache
+                .connection_traffic
+                .contains_key("TCP4:127.0.0.1:1000->10.0.0.1:443"),
             "port 1000 refreshed at t2 should still be within 30s at t3"
         );
         assert!(
-            !cache.connection_traffic.contains_key("TCP4:127.0.0.1:1001->10.0.0.1:443"),
+            !cache
+                .connection_traffic
+                .contains_key("TCP4:127.0.0.1:1001->10.0.0.1:443"),
             "port 1001 unseen for 31s should be evicted"
         );
 
@@ -11168,11 +12908,15 @@ mod layout_polish_tests {
 
         assert_eq!(cache.connection_traffic.len(), 2048);
         assert!(
-            !cache.connection_traffic.contains_key("TCP4:127.0.0.1:1000->10.0.0.1:443"),
+            !cache
+                .connection_traffic
+                .contains_key("TCP4:127.0.0.1:1000->10.0.0.1:443"),
             "oldest entry from t2 should be evicted when exceeding 2048"
         );
         assert!(
-            cache.connection_traffic.contains_key("TCP4:127.0.0.1:4699->10.0.0.1:443"),
+            cache
+                .connection_traffic
+                .contains_key("TCP4:127.0.0.1:4699->10.0.0.1:443"),
             "newest entries from t5 should be retained"
         );
     }
@@ -11199,7 +12943,7 @@ mod layout_polish_tests {
         };
 
         let mut cache = PlatformDataCache {
-            hardware: Some(&HW),
+            hardware: Some(std::borrow::Cow::Borrowed(&HW)),
             service_filter: "ssh".to_string(),
             startup_filter: "agent".to_string(),
             connection_filter: "443".to_string(),
@@ -11321,9 +13065,10 @@ mod layout_polish_tests {
         });
         cache.health_trend_points.push((100, 95.0, 10.0, 20.0));
         cache.health_trend_loaded_at = Some(Instant::now());
-        cache
-            .app_live_usage
-            .insert(CompactString::from("/Applications/App.app"), AppLiveUsage::default());
+        cache.app_live_usage.insert(
+            CompactString::from("/Applications/App.app"),
+            AppLiveUsage::default(),
+        );
         cache.process_sparklines.insert(
             ProcessKey {
                 pid: 1,
@@ -11386,7 +13131,11 @@ mod layout_polish_tests {
     #[test]
     fn settings_search_matches_across_all_four_tabs() {
         let frost = search_settings_entries("frost");
-        assert!(frost.iter().any(|e| e.tab == SettingsTab::Appearance && e.row_id == "hg.frost"));
+        assert!(
+            frost
+                .iter()
+                .any(|e| e.tab == SettingsTab::Appearance && e.row_id == "hg.frost")
+        );
 
         let popout = search_settings_entries("popout opacity");
         assert!(
@@ -11397,9 +13146,9 @@ mod layout_polish_tests {
 
         let quiet = search_settings_entries("quiet");
         assert!(
-            quiet
-                .iter()
-                .any(|e| e.tab == SettingsTab::AutomationAndAlerts && e.row_id == "auto.quiet_hours")
+            quiet.iter().any(
+                |e| e.tab == SettingsTab::AutomationAndAlerts && e.row_id == "auto.quiet_hours"
+            )
         );
 
         let bonjour = search_settings_entries("bonjour");
@@ -11429,6 +13178,7 @@ mod layout_polish_tests {
         let mut quiet_hours = QuietHoursService::default();
         let mut autobalance = AutoBalanceService::default();
         let mut idle_throttle = IdleThrottleService::default();
+        let mut automation_auto_execute = false;
         let mut cpu_t = 95.0;
         let mut mem_t = 90.0;
         let mut temp_t = 105.0;
@@ -11438,7 +13188,9 @@ mod layout_polish_tests {
         let mut remote_srv = None;
         let mut allow_cgnat = false;
         let mut adv_bonjour = false;
+        let mut sensor_ai = SensorAndAiSettings::default();
         let mut status = String::new();
+        let mut replay_welcome = false;
 
         for width in [960.0_f32, 600.0_f32] {
             let mut out = ctx.run_ui(
@@ -11461,6 +13213,7 @@ mod layout_polish_tests {
                         &mut quiet_hours,
                         &mut autobalance,
                         &mut idle_throttle,
+                        &mut automation_auto_execute,
                         &mut cpu_t,
                         &mut mem_t,
                         &mut temp_t,
@@ -11470,8 +13223,10 @@ mod layout_polish_tests {
                         &mut remote_srv,
                         &mut allow_cgnat,
                         &mut adv_bonjour,
+                        &mut sensor_ai,
                         rt.handle(),
                         &mut status,
+                        &mut replay_welcome,
                         Color32::from_rgb(10, 132, 255),
                         &mut |_, _| {},
                         &mut |_| {},
@@ -11481,5 +13236,244 @@ mod layout_polish_tests {
             );
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn file_lock_finder_state_transitions_open_report_and_clear() {
+        let mut state = FileLockFinderState::default();
+        assert!(!state.open);
+        assert!(!state.scanning);
+        assert!(state.report.is_none());
+
+        let dropped = vec![PathBuf::from("/tmp/locked.db")];
+        state.begin_scan(dropped.clone());
+        assert!(state.open);
+        assert!(state.scanning);
+        assert_eq!(state.target_paths, dropped);
+        assert!(state.report.is_none());
+
+        let report = FileLockReport {
+            target_paths: vec!["/tmp/locked.db".to_string()],
+            entries: vec![nexus_core::FileLockEntry {
+                pid: 4242,
+                process_name: "sqlite3".to_string(),
+                matched_path: "/tmp/locked.db".to_string(),
+                app_type: "Process".to_string(),
+                service_name: None,
+                process_key: Some(ProcessKey {
+                    pid: 4242,
+                    creation_token_us: 99,
+                    uid: Some(501),
+                }),
+            }],
+            scanned_files: 1,
+            truncated: true,
+            privilege_note: Some("Run elevated for root locks.".to_string()),
+            warnings: vec!["Sample warning".to_string()],
+        };
+        state.apply_report(report.clone());
+        assert!(state.open);
+        assert!(!state.scanning);
+        assert_eq!(state.report.as_ref(), Some(&report));
+
+        state.apply_terminate_result(
+            4242,
+            Err(ActionError::Refused {
+                pid: 4242,
+                reason: "protected".to_string(),
+            }),
+        );
+        let (ok, msg) = state.entry_feedback.get(&4242).expect("feedback recorded");
+        assert!(!ok);
+        assert!(msg.contains("Refused"));
+
+        state.clear();
+        assert!(state.target_paths.is_empty());
+        assert!(state.report.is_none());
+        assert!(!state.scanning);
+        assert!(state.entry_feedback.is_empty());
+
+        state.close_dialog();
+        assert!(!state.open);
+    }
+
+    #[test]
+    fn mcp_json_config_generator_formats_valid_mcp_servers_block() {
+        let unix_json = build_mcp_json_config("/usr/local/bin/nexus");
+        let parsed: serde_json::Value = serde_json::from_str(&unix_json).expect("valid json");
+        assert_eq!(
+            parsed["mcpServers"]["nexus"]["command"],
+            "/usr/local/bin/nexus"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["nexus"]["args"],
+            serde_json::json!(["--mcp"])
+        );
+
+        let win_json = build_mcp_json_config(r"C:\Program Files\Nexus\nexus.exe");
+        let parsed_win: serde_json::Value =
+            serde_json::from_str(&win_json).expect("valid win json");
+        assert_eq!(
+            parsed_win["mcpServers"]["nexus"]["command"],
+            r"C:\Program Files\Nexus\nexus.exe"
+        );
+        assert_eq!(
+            parsed_win["mcpServers"]["nexus"]["args"],
+            serde_json::json!(["--mcp"])
+        );
+    }
+
+    #[test]
+    fn health_time_travel_state_transitions_pin_range_and_return_to_live() {
+        let mut tt = HealthTimeTravelState::default();
+        assert_eq!(tt.selection, HealthTimeTravelSelection::Live);
+        assert!(!tt.loading);
+
+        // Pin moment
+        let req1 = tt.pin_moment(1_700_000_050);
+        assert!(tt.loading);
+        assert_eq!(
+            tt.selection,
+            HealthTimeTravelSelection::PinnedMoment {
+                target_ts: 1_700_000_050,
+                resolved_bucket_ts: None,
+            }
+        );
+
+        let sample_row = ProcessRollupRow {
+            bucket_ts: 1_700_000_060,
+            pid: 4242,
+            process_name: "rustc".to_string(),
+            cpu_percent: 78.5,
+            memory_bytes: 512 * 1024 * 1024,
+            gpu_percent: 0.0,
+            disk_bps: 1024,
+            net_bps: 0,
+        };
+        // Stale request id is ignored.
+        tt.apply_moment_response(req1.saturating_sub(1), Some(1_700_000_000), vec![]);
+        assert!(tt.loading);
+        tt.apply_moment_response(req1, Some(1_700_000_060), vec![sample_row.clone()]);
+        assert!(!tt.loading);
+        assert_eq!(
+            tt.selection,
+            HealthTimeTravelSelection::PinnedMoment {
+                target_ts: 1_700_000_050,
+                resolved_bucket_ts: Some(1_700_000_060),
+            }
+        );
+        assert_eq!(tt.moment_rows, vec![sample_row]);
+
+        // Drag range (even with reversed endpoints) normalizes [from_ts, to_ts] and clears moment rows.
+        let req2 = tt.select_range(1_700_000_200, 1_700_000_000);
+        assert!(tt.loading);
+        assert!(tt.moment_rows.is_empty());
+        assert_eq!(
+            tt.selection,
+            HealthTimeTravelSelection::Range {
+                from_ts: 1_700_000_000,
+                to_ts: 1_700_000_200,
+            }
+        );
+
+        let summary = ProcessRangeSummary {
+            process_name: "cargo".to_string(),
+            sample_count: 5,
+            avg_cpu_percent: 45.0,
+            peak_cpu_percent: 92.0,
+            peak_memory_bytes: 1024 * 1024 * 1024,
+            avg_gpu_percent: 1.5,
+            peak_disk_bps: 4096,
+            peak_net_bps: 2048,
+        };
+        tt.apply_range_response(req2, vec![summary.clone()]);
+        assert!(!tt.loading);
+        assert_eq!(tt.range_rows, vec![summary]);
+
+        // Return to live clears selection and cached historical rows.
+        tt.return_to_live();
+        assert_eq!(tt.selection, HealthTimeTravelSelection::Live);
+        assert!(!tt.loading);
+        assert!(tt.moment_rows.is_empty());
+        assert!(tt.range_rows.is_empty());
+    }
+
+    #[test]
+    fn settings_search_finds_sensors_and_ai_access() {
+        assert!(
+            search_settings_entries("hwinfo")
+                .iter()
+                .any(|e| e.tab == SettingsTab::RemoteAndUpdates && e.row_id == "rem.sensors_hwinfo")
+        );
+        assert!(
+            search_settings_entries("librehardwaremonitor")
+                .iter()
+                .any(|e| e.tab == SettingsTab::RemoteAndUpdates && e.row_id == "rem.sensors_lhm")
+        );
+        assert!(
+            search_settings_entries("mcp")
+                .iter()
+                .any(|e| e.tab == SettingsTab::RemoteAndUpdates && e.row_id == "rem.ai_mcp")
+        );
+        assert!(
+            search_settings_entries("welcome")
+                .iter()
+                .any(|e| e.tab == SettingsTab::Appearance && e.row_id == "app.welcome_tour")
+        );
+    }
+
+    #[test]
+    fn welcome_tour_state_transitions_cover_steps_skip_finish_and_replay() {
+        let mut tour = WelcomeTourState::new(true);
+        assert!(tour.open);
+        assert_eq!(tour.step, 0);
+
+        assert!(!tour.advance());
+        assert_eq!(tour.step, 1);
+        assert!(tour.open);
+
+        assert!(!tour.advance());
+        assert_eq!(tour.step, 2);
+
+        tour.prev();
+        assert_eq!(tour.step, 1);
+
+        assert!(!tour.advance());
+        assert!(!tour.advance());
+        assert_eq!(tour.step, 3);
+        assert!(tour.open);
+
+        // Advancing from final step (3) finishes and closes.
+        assert!(tour.advance());
+        assert!(!tour.open);
+
+        // Replay resets to step 0 and reopens.
+        tour.replay();
+        assert!(tour.open);
+        assert_eq!(tour.step, 0);
+
+        // Skip / Esc dismisses immediately.
+        tour.advance();
+        tour.dismiss();
+        assert!(!tour.open);
+    }
+
+    #[test]
+    fn screenshot_redact_masks_mcp_path_and_platform_cache() {
+        let path = resolve_nexus_mcp_executable_for(true);
+        if cfg!(windows) {
+            assert_eq!(path, r"C:\Program Files\Nexus\nexus-cli.exe");
+        } else {
+            assert_eq!(path, "/usr/local/bin/nexus");
+        }
+
+        let mut cache = PlatformDataCache::new();
+        cache.apply_screenshot_redaction();
+        assert_eq!(cache.primary_ip.as_deref(), Some("192.0.2.10"));
+        assert_eq!(cache.subnet_input, "192.0.2.0/24");
+        assert_eq!(
+            cache.ensure_hardware().hostname.as_str(),
+            "workstation-demo"
+        );
     }
 }

@@ -37,11 +37,14 @@ pub fn early_action(args: &[String]) -> EarlyAction {
             None => EarlyAction::HelperMalformed,
         };
     }
-    const VALUE_FLAGS: [&str; 5] = [
+    const VALUE_FLAGS: [&str; 8] = [
         "--screenshot-out",
         "--auto-exit-ms",
         "--disk-mode",
         "--view",
+        "--page",
+        "--preset",
+        "--theme",
         "--window-size",
     ];
     let mut it = args.iter();
@@ -63,6 +66,7 @@ pub fn usage_text() -> String {
         "{APP} {CURRENT_VERSION}\n\nUsage: nexus-monitor [OPTIONS]\n\n\
 Options:\n  \
 --screenshot-out <PATH>   Save a screenshot to PATH and exit\n  \
+--screenshot-redact       Mask IP, hostname, and local paths in screenshots\n  \
 --auto-exit-ms <MS>       Exit after MS milliseconds\n  \
 --disk-mode <1-3>         Initial disk view mode\n  \
 --no-single-instance      Do not use the single-instance guard\n  \
@@ -560,6 +564,7 @@ mod tests {
         let u = usage_text();
         for f in [
             "--screenshot-out",
+            "--screenshot-redact",
             "--auto-exit-ms",
             "--disk-mode",
             "--no-single-instance",

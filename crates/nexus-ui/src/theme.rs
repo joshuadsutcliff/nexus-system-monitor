@@ -740,6 +740,36 @@ pub fn detect_system_dark_mode() -> bool {
         .unwrap_or(true)
 }
 
+/// Default opt-in state for NexusGlass translucent backdrop on fresh installs.
+pub const DEFAULT_NEXUSGLASS_ENABLED: bool = false;
+
+/// Queries whether the OS prefers reduced transparency.
+/// On macOS, checks `defaults read com.apple.universalaccess reduceTransparency` once at startup
+/// via `Command::new("defaults")`, returning `false` on error.
+pub fn os_prefers_reduced_transparency() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("defaults")
+                .args(["read", "com.apple.universalaccess", "reduceTransparency"])
+                .output()
+                .map(|o| {
+                    o.status.success()
+                        && matches!(
+                            String::from_utf8_lossy(&o.stdout).trim(),
+                            "1" | "true" | "YES" | "yes"
+                        )
+                })
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    })
+}
+
 /// Nexus BT.601 `WallpaperLuminanceAnalyzer` ($Y = 0.299R + 0.587G + 0.114B$)
 /// computing adaptive glass surface opacity in `[0.50, 0.87]` with `0.15s` cubic adaptation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -875,7 +905,8 @@ pub struct ThemeEngine {
     pub vfd_text_color: VfdTextColor,
     pub glass_preset: CrystalGlassPreset,
     pub custom_preset: Option<ThemePresetMetadata>,
-    pub use_crystal_glass_backdrop: bool,
+    pub nexusglass_enabled: bool,
+    pub os_reduced_transparency: bool,
     pub nexusglass_frost: u8,
     pub nexusglass_tint: u8,
     pub nexusglass_refraction: u8,
@@ -918,7 +949,8 @@ impl ThemeEngine {
             vfd_text_color: VfdTextColor::Automatic,
             glass_preset: CrystalGlassPreset::CrystalGlass,
             custom_preset: None,
-            use_crystal_glass_backdrop: true,
+            nexusglass_enabled: DEFAULT_NEXUSGLASS_ENABLED,
+            os_reduced_transparency: os_prefers_reduced_transparency(),
             nexusglass_frost: ng.frost,
             nexusglass_tint: ng.tint,
             nexusglass_refraction: ng.refraction,
@@ -944,6 +976,10 @@ impl ThemeEngine {
             font_system: std::sync::OnceLock::new(),
             kde_user_scheme: std::sync::OnceLock::new(),
         }
+    }
+
+    pub fn effective_nexusglass_enabled(&self) -> bool {
+        self.nexusglass_enabled && !self.os_reduced_transparency
     }
 
     pub fn reset_nexusglass(&mut self) {
@@ -1019,7 +1055,7 @@ impl ThemeEngine {
         raw_json: &str,
     ) -> Result<ThemePresetMetadata, serde_json::Error> {
         let parsed = ThemePresetMetadata::from_json(raw_json)?;
-        self.use_crystal_glass_backdrop = parsed.is_glass_enabled;
+        self.nexusglass_enabled = parsed.is_glass_enabled && !self.os_reduced_transparency;
         self.custom_preset = Some(parsed.clone());
         Ok(parsed)
     }
@@ -1252,5 +1288,20 @@ mod tests {
         assert_eq!(theme.nexusglass_saturation, 62);
         assert_eq!(theme.nexusglass_surface_wash, 50);
         assert!(!theme.nexusglass_freeze_behind);
+        assert!(!theme.nexusglass_enabled);
+    }
+
+    #[test]
+    fn theme_engine_defaults_to_standard_visuals_and_clamps_reduced_transparency() {
+        const { assert!(!DEFAULT_NEXUSGLASS_ENABLED) };
+        let mut theme = ThemeEngine::new();
+        assert!(!theme.nexusglass_enabled);
+
+        theme.nexusglass_enabled = true;
+        theme.os_reduced_transparency = false;
+        assert!(theme.effective_nexusglass_enabled());
+
+        theme.os_reduced_transparency = true;
+        assert!(!theme.effective_nexusglass_enabled());
     }
 }

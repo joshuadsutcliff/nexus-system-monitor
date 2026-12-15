@@ -533,3 +533,25 @@ pub struct SystemHardwareSummary {
     pub gpu_cores: Option<u32>,
     pub firmware_version: CompactString,
 }
+
+/// Process holding an open file handle or lock on a target path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLockEntry {
+    pub pid: u32,
+    pub process_name: String,
+    pub matched_path: String,
+    pub app_type: String,
+    pub service_name: Option<String>,
+    pub process_key: Option<ProcessKey>,
+}
+
+/// Result of scanning one or more paths for locking processes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLockReport {
+    pub target_paths: Vec<String>,
+    pub entries: Vec<FileLockEntry>,
+    pub scanned_files: usize,
+    pub truncated: bool,
+    pub privilege_note: Option<String>,
+    pub warnings: Vec<String>,
+}

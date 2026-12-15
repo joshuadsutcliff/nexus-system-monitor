@@ -1,22 +1,21 @@
 use compact_str::CompactString;
 use nexus_core::{
-    ConnectionProtocol, Metric, MetricProvenance, MetricQuality, NetworkConnectionEntry,
-    ProcessKey, ProcessSnapshot, ProviderHealth, ProviderHealthState, ServiceEntry,
-    ServiceStartType, ServiceState, SourceId, StartupItem, StartupItemType, SystemSnapshot,
-    TcpState, UnavailableReason, UnitTag, WifiBand, WifiNetworkEntry, WirelessScanReport,
-    repair_snapshot_coherence,
+    ConnectionProtocol, FileLockReport, LogicalProcessorClass, Metric, MetricProvenance,
+    MetricQuality, NetworkConnectionEntry, ProcessKey, ProcessSnapshot, ProviderHealth,
+    ProviderHealthState, ServiceEntry, ServiceStartType, ServiceState, SourceId, StartupItem,
+    StartupItemType, SystemSnapshot, TcpState, UnavailableReason, UnitTag, WifiBand,
+    WifiNetworkEntry, WirelessScanReport, repair_snapshot_coherence,
 };
 #[cfg(target_os = "linux")]
 use nexus_core::{
-    CoreTelemetry, DiskSnapshot, LogicalProcessorClass, MetricReading, NetworkSnapshot,
+    CoreTelemetry, DiskSnapshot, FileLockEntry, MetricReading, NetworkSnapshot,
     ThermalSensorReading,
 };
 use parking_lot::Mutex;
-use std::collections::HashMap;
-#[cfg(target_os = "linux")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Retains exited processes for `5,000,000,000` ns (5.0 s).
@@ -84,6 +83,7 @@ struct LinuxCollectorInner {
     exited_procs: HashMap<ProcessKey, ProcessSnapshot>,
     prev_disks: HashMap<CompactString, PrevIoCounter>,
     prev_nets: HashMap<CompactString, PrevIoCounter>,
+    prev_rapl: Option<(u64, u64)>,
 }
 
 /// Cross-platform Linux collector (`/proc/stat`, `/proc/meminfo`, `/proc/[pid]/stat`, `/proc/net/*`, `systemctl`, `nmcli`/`iw`).
@@ -109,6 +109,7 @@ impl LinuxCollector {
                 exited_procs: HashMap::new(),
                 prev_disks: HashMap::new(),
                 prev_nets: HashMap::new(),
+                prev_rapl: None,
             }),
         }
     }
@@ -783,8 +784,17 @@ impl LinuxCollector {
             }
 
             cur_cores.sort_by_key(|(idx, _)| *idx);
-            snap.system.performance_core_count = cur_cores.len() as u32;
-            snap.system.efficiency_core_count = 0;
+            let p_cpus = std::fs::read_to_string("/sys/devices/cpu_core/cpus")
+                .ok()
+                .map(|s| parse_linux_cpu_list(&s));
+            let e_cpus = std::fs::read_to_string("/sys/devices/cpu_atom/cpus")
+                .ok()
+                .map(|s| parse_linux_cpu_list(&s));
+            let core_ids: Vec<u32> = cur_cores.iter().map(|(idx, _)| *idx).collect();
+            let (core_classes, p_count, e_count) =
+                classify_linux_hybrid_cores(&core_ids, p_cpus.as_ref(), e_cpus.as_ref());
+            snap.system.performance_core_count = p_count;
+            snap.system.efficiency_core_count = e_count;
 
             let mut next_cores = HashMap::with_capacity(cur_cores.len());
             for (idx, cur) in cur_cores {
@@ -816,9 +826,13 @@ impl LinuxCollector {
                     let p = Metric::unavailable(UnavailableReason::NotYetAvailable, pct_prov);
                     (p, p, p, p)
                 };
+                let class = core_classes
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(LogicalProcessorClass::Performance);
                 snap.system.cores.push(CoreTelemetry {
                     core_index: idx,
-                    class: LogicalProcessorClass::Performance,
+                    class,
                     total_percent: tot_m,
                     user_percent: usr_m,
                     system_percent: sys_m,
@@ -1252,9 +1266,16 @@ impl LinuxCollector {
             .extend(state.exited_procs.values().cloned());
         state.prev_procs = next_procs;
 
-        // 6. Thermals (/sys/class/thermal/thermal_zone* + /sys/class/hwmon), GPU (/sys/class/drm/card*) & Power (/sys/class/power_supply/BAT*)
+        // 6. Thermals (/sys/class/thermal/thermal_zone* + /sys/class/hwmon + NVMe/SSD), GPU (/sys/class/drm/card*) & Power (RAPL + BAT*)
         collect_linux_thermals(snap, sampled_at_ns, src_therm);
         collect_linux_drm_gpu(snap, sampled_at_ns);
+        let src_rapl = snap.intern_source("linux.sysfs.powercap_rapl");
+        snap.hardware_telemetry.soc_power.package_watts = collect_rapl_package_watts(
+            Path::new("/sys/class/powercap/intel-rapl/intel-rapl:0"),
+            &mut state.prev_rapl,
+            sampled_at_ns,
+            src_rapl,
+        );
         if let Some(watts) = read_linux_battery_watts() {
             snap.hardware_telemetry.soc_power.system_power_in_watts = Metric::measured(
                 watts,
@@ -1439,6 +1460,270 @@ pub fn parse_thermal_millidegrees(content: &str) -> Option<f64> {
         Some(celsius)
     } else {
         None
+    }
+}
+
+/// Parses a Linux sysfs CPU list specification such as `"0-7,16-23"` into CPU indices.
+pub fn parse_linux_cpu_list(spec: &str) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for raw in spec.trim().split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some((a_str, b_str)) = tok.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a_str.trim().parse::<u32>(), b_str.trim().parse::<u32>())
+                && b >= a
+                && b - a <= 4096
+            {
+                out.extend(a..=b);
+            }
+        } else if let Ok(v) = tok.parse::<u32>() {
+            out.insert(v);
+        }
+    }
+    out
+}
+
+/// Classifies Linux logical CPU indices into Performance / Efficiency classes from
+/// `/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus`.
+pub fn classify_linux_hybrid_cores(
+    core_indices: &[u32],
+    p_cpus: Option<&HashSet<u32>>,
+    e_cpus: Option<&HashSet<u32>>,
+) -> (HashMap<u32, LogicalProcessorClass>, u32, u32) {
+    let has_p = p_cpus.is_some_and(|s| !s.is_empty());
+    let has_e = e_cpus.is_some_and(|s| !s.is_empty());
+    let mut map = HashMap::with_capacity(core_indices.len());
+    if !has_p && !has_e {
+        for &idx in core_indices {
+            map.insert(idx, LogicalProcessorClass::Performance);
+        }
+        return (map, core_indices.len() as u32, 0);
+    }
+
+    let mut p_count = 0u32;
+    let mut e_count = 0u32;
+    for &idx in core_indices {
+        let is_e = e_cpus.is_some_and(|s| s.contains(&idx));
+        let class = if is_e {
+            e_count = e_count.saturating_add(1);
+            LogicalProcessorClass::Efficiency
+        } else {
+            p_count = p_count.saturating_add(1);
+            LogicalProcessorClass::Performance
+        };
+        map.insert(idx, class);
+    }
+    (map, p_count, e_count)
+}
+
+/// Computes Linux powercap RAPL package power (watts) from microjoule counters over `dt_ns`,
+/// handling `max_energy_range_uj` counter wraparound.
+pub fn compute_rapl_watts_delta(
+    prev_uj: u64,
+    cur_uj: u64,
+    max_energy_range_uj: Option<u64>,
+    dt_ns: u64,
+) -> Option<f64> {
+    if dt_ns == 0 {
+        return None;
+    }
+    let delta_uj = if cur_uj >= prev_uj {
+        cur_uj - prev_uj
+    } else if let Some(max_uj) = max_energy_range_uj
+        && max_uj >= prev_uj
+    {
+        (max_uj - prev_uj).saturating_add(cur_uj)
+    } else {
+        return None;
+    };
+    let watts = (delta_uj as f64) * 1_000.0 / (dt_ns as f64);
+    (watts.is_finite() && (0.0..=2_000.0).contains(&watts)).then_some(watts)
+}
+
+/// Reads a Linux powercap RAPL domain directory (`energy_uj` + `max_energy_range_uj`),
+/// encoding `EACCES`/`EPERM` honestly as `UnavailableReason::AccessDenied`.
+pub fn collect_rapl_package_watts(
+    rapl_dir: &Path,
+    prev_rapl: &mut Option<(u64, u64)>,
+    sampled_at_ns: u64,
+    src_rapl: SourceId,
+) -> Metric<f64> {
+    let base_prov = MetricProvenance {
+        source: src_rapl,
+        unit_tag: Some(UnitTag::WATTS),
+        sampled_at_ns,
+        window_ns: 0,
+        quality: MetricQuality::Authoritative,
+        contributed_by_stale: false,
+    };
+    let energy_path = rapl_dir.join("energy_uj");
+    match std::fs::read_to_string(&energy_path) {
+        Ok(txt) => {
+            let Ok(cur_uj) = txt.trim().parse::<u64>() else {
+                return Metric::unavailable(UnavailableReason::TransientError, base_prov);
+            };
+            let max_uj = std::fs::read_to_string(rapl_dir.join("max_energy_range_uj"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some((prev_uj, prev_ns)) = prev_rapl.replace((cur_uj, sampled_at_ns)) {
+                let dt_ns = sampled_at_ns.saturating_sub(prev_ns);
+                if let Some(watts) = compute_rapl_watts_delta(prev_uj, cur_uj, max_uj, dt_ns) {
+                    return Metric::measured(
+                        watts,
+                        MetricProvenance {
+                            window_ns: dt_ns,
+                            ..base_prov
+                        },
+                    );
+                }
+            }
+            Metric::unavailable(UnavailableReason::NotYetAvailable, base_prov)
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Metric::unavailable(
+            UnavailableReason::AccessDenied,
+            MetricProvenance {
+                quality: MetricQuality::Unknown,
+                ..base_prov
+            },
+        ),
+        Err(e) if e.kind() == ErrorKind::NotFound => Metric::unavailable(
+            UnavailableReason::Unsupported,
+            MetricProvenance {
+                quality: MetricQuality::Unknown,
+                ..base_prov
+            },
+        ),
+        Err(_) => Metric::unavailable(
+            UnavailableReason::TransientError,
+            MetricProvenance {
+                quality: MetricQuality::Unknown,
+                ..base_prov
+            },
+        ),
+    }
+}
+
+/// Unprivileged Linux NVMe / SSD health and hwmon temperature snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinuxDiskSmart {
+    pub device: CompactString,
+    pub model: CompactString,
+    pub health_status: CompactString,
+    pub temperature_celsius: Option<f64>,
+}
+
+fn read_hwmon_temp1(hwmon_container: &Path) -> Option<f64> {
+    let entries = std::fs::read_dir(hwmon_container).ok()?;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if let Ok(txt) = std::fs::read_to_string(dir.join("temp1_input"))
+            && let Some(c) = parse_thermal_millidegrees(&txt)
+        {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Reads unprivileged NVMe / block hwmon temperatures and model/health from sysfs roots
+/// (`/sys/class/nvme` and `/sys/class/block`).
+pub fn read_linux_disk_smart_from_roots(
+    nvme_root: &Path,
+    block_root: &Path,
+) -> Vec<LinuxDiskSmart> {
+    let mut out = Vec::new();
+    let mut seen_models: HashSet<String> = HashSet::new();
+
+    if let Ok(entries) = std::fs::read_dir(nvme_root) {
+        let mut nvme_dirs: Vec<_> = entries.flatten().collect();
+        nvme_dirs.sort_by_key(|e| e.file_name());
+        for entry in nvme_dirs {
+            let fname = entry.file_name();
+            let Some(dev_name) = fname.to_str() else {
+                continue;
+            };
+            if !dev_name.starts_with("nvme") {
+                continue;
+            }
+            let dir = entry.path();
+            let model = std::fs::read_to_string(dir.join("model"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dev_name.to_string());
+            let state = std::fs::read_to_string(dir.join("state"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let health_status = if state.eq_ignore_ascii_case("live") {
+                CompactString::const_new("Verified")
+            } else if state.is_empty() {
+                CompactString::const_new("Unknown")
+            } else {
+                CompactString::from(state)
+            };
+            let temp = read_hwmon_temp1(&dir.join("hwmon"))
+                .or_else(|| read_hwmon_temp1(&dir.join("device/hwmon")));
+            seen_models.insert(model.to_ascii_lowercase());
+            out.push(LinuxDiskSmart {
+                device: CompactString::from(dev_name),
+                model: CompactString::from(model),
+                health_status,
+                temperature_celsius: temp,
+            });
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(block_root) {
+        let mut block_dirs: Vec<_> = entries.flatten().collect();
+        block_dirs.sort_by_key(|e| e.file_name());
+        for entry in block_dirs {
+            let fname = entry.file_name();
+            let Some(dev_name) = fname.to_str() else {
+                continue;
+            };
+            if dev_name.starts_with("loop") || dev_name.starts_with("ram") {
+                continue;
+            }
+            let dev_dir = entry.path().join("device");
+            let temp = read_hwmon_temp1(&dev_dir.join("hwmon"));
+            let Some(c) = temp else {
+                continue;
+            };
+            let model = std::fs::read_to_string(dev_dir.join("model"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dev_name.to_string());
+            if !seen_models.insert(model.to_ascii_lowercase()) {
+                continue;
+            }
+            out.push(LinuxDiskSmart {
+                device: CompactString::from(dev_name),
+                model: CompactString::from(model),
+                health_status: CompactString::const_new("Verified"),
+                temperature_celsius: Some(c),
+            });
+        }
+    }
+
+    out
+}
+
+/// Reads unprivileged Linux NVMe/SSD SMART status and temperature from sysfs.
+pub fn read_linux_disk_smart() -> Vec<LinuxDiskSmart> {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_disk_smart_from_roots(
+            Path::new("/sys/class/nvme"),
+            Path::new("/sys/class/block"),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
     }
 }
 
@@ -2057,6 +2342,35 @@ fn collect_linux_thermals(snap: &mut SystemSnapshot, sampled_at_ns: u64, src_the
             celsius: Metric::measured(t, prov),
         });
     }
+
+    // Unprivileged NVMe / SSD temperatures from /sys/class/nvme & /sys/class/block/*/device/hwmon
+    let disk_smarts = read_linux_disk_smart();
+    if !disk_smarts.is_empty() {
+        let ssd_prov = MetricProvenance {
+            source: src_therm,
+            unit_tag: Some(UnitTag::CELSIUS),
+            sampled_at_ns,
+            window_ns: 0,
+            quality: MetricQuality::Authoritative,
+            contributed_by_stale: false,
+        };
+        let mut seen_ssd: HashSet<String> = sensors
+            .iter()
+            .map(|s| s.name.to_ascii_lowercase().to_string())
+            .collect();
+        for d in disk_smarts {
+            if let Some(c) = d.temperature_celsius {
+                let label = format!("SSD ({})", d.model);
+                if seen_ssd.insert(label.to_ascii_lowercase()) {
+                    sensors.push(ThermalSensorReading {
+                        name: CompactString::from(label),
+                        celsius: Metric::measured(c, ssd_prov),
+                    });
+                }
+            }
+        }
+    }
+
     let max_temp = cpu_temp.or(max_temp);
     snap.hardware_telemetry.thermals.sensors = sensors;
     snap.hardware_telemetry.thermals.max_die_celsius = match max_temp {
@@ -2467,6 +2781,300 @@ fn freq_mhz_to_band_channel(freq: u32) -> (WifiBand, u32) {
     }
 }
 
+/// Checks if a `/proc/[pid]/fd` symlink target matches any canonical target file or directory prefix.
+pub fn match_proc_fd_target(link_target: &Path, canonical_targets: &[PathBuf]) -> Option<String> {
+    let raw_str = link_target.to_string_lossy();
+    let cleaned = raw_str.strip_suffix(" (deleted)").unwrap_or(&raw_str);
+    let candidate = Path::new(cleaned);
+    for target in canonical_targets {
+        if candidate == target || candidate.starts_with(target) {
+            return Some(cleaned.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn format_linux_errno(op: &str) -> String {
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EPERM) | Some(libc::EACCES) => format!("EPERM: {op}: {err}"),
+        Some(libc::ESRCH) => format!("ESRCH: {op}: {err}"),
+        Some(libc::EINVAL) => format!("EINVAL: {op}: {err}"),
+        _ => format!("{op}: {err}"),
+    }
+}
+
+/// Sets nice priority on Linux via `libc::setpriority(PRIO_PROCESS, pid, nice)`.
+pub fn set_process_priority_linux(pid: i32, nice_value: i32) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if pid <= 0 {
+            return Err("EPERM: invalid PID".to_string());
+        }
+        // SAFETY: `pid` is positive and `PRIO_PROCESS` applies to that PID.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice_value) };
+        if rc != 0 {
+            return Err(format_linux_errno("setpriority"));
+        }
+        Ok(format!("nice {nice_value}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, nice_value);
+        Err("ENOTSUP: Linux priority control is unavailable on this host".to_string())
+    }
+}
+
+/// Sets Efficiency Mode fallback on Linux via nice `+19` (enabled) or `0` (disabled).
+pub fn set_efficiency_mode_linux(pid: i32, enabled: bool) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let target_nice = if enabled { 19 } else { 0 };
+        set_process_priority_linux(pid, target_nice)?;
+        if enabled {
+            Ok("nice +19 (Linux efficiency fallback)".to_string())
+        } else {
+            Ok("nice 0 (Linux efficiency mode cleared)".to_string())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, enabled);
+        Err("ENOTSUP: Linux efficiency mode is unavailable on this host".to_string())
+    }
+}
+
+/// Sets CPU affinity on Linux via `libc::sched_setaffinity`.
+pub fn set_process_affinity_linux(pid: i32, cores: &[usize]) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if pid <= 0 {
+            return Err("EPERM: invalid PID".to_string());
+        }
+        if cores.is_empty() {
+            return Err("EINVAL: CPU core list cannot be empty".to_string());
+        }
+        // SAFETY: `cpu_set_t` is plain-old-data initialized by `zeroed` + `CPU_ZERO` + `CPU_SET`.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::CPU_ZERO(&mut set) };
+        let mut sorted = cores.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        for &cpu in &sorted {
+            if cpu >= libc::CPU_SETSIZE as usize {
+                return Err(format!(
+                    "EINVAL: CPU index {cpu} exceeds CPU_SETSIZE ({})",
+                    libc::CPU_SETSIZE
+                ));
+            }
+            // SAFETY: `cpu < CPU_SETSIZE` was verified above.
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+        }
+        // SAFETY: `set` is an initialized `cpu_set_t` of size `size_of::<libc::cpu_set_t>()`.
+        let rc = unsafe {
+            libc::sched_setaffinity(
+                pid as libc::pid_t,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &raw const set,
+            )
+        };
+        if rc != 0 {
+            return Err(format_linux_errno("sched_setaffinity"));
+        }
+        let list = sorted
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(format!("Affinity CPUs: {list}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, cores);
+        Err("ENOTSUP: Linux CPU affinity is unavailable on this host".to_string())
+    }
+}
+
+/// Reads current CPU affinity on Linux via `libc::sched_getaffinity`.
+pub fn get_process_affinity_linux(pid: i32) -> Option<Vec<usize>> {
+    #[cfg(target_os = "linux")]
+    {
+        if pid <= 0 {
+            return None;
+        }
+        // SAFETY: `cpu_set_t` is plain-old-data initialized by `zeroed` + `CPU_ZERO`.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::CPU_ZERO(&mut set) };
+        // SAFETY: `set` is valid writable storage for `sched_getaffinity`.
+        let rc = unsafe {
+            libc::sched_getaffinity(
+                pid as libc::pid_t,
+                std::mem::size_of::<libc::cpu_set_t>(),
+                &raw mut set,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let mut cpus = Vec::new();
+        for cpu in 0..(libc::CPU_SETSIZE as usize) {
+            // SAFETY: `cpu < CPU_SETSIZE`.
+            if unsafe { libc::CPU_ISSET(cpu, &set) } {
+                cpus.push(cpu);
+            }
+        }
+        if cpus.is_empty() { None } else { Some(cpus) }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Sends a POSIX signal on Linux via `libc::kill`.
+pub fn send_process_signal_linux(pid: i32, signal: i32) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if pid <= 0 {
+            return Err("EPERM: invalid PID".to_string());
+        }
+        // SAFETY: `pid > 0` targets a single process.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
+        if rc != 0 {
+            return Err(format_linux_errno("kill"));
+        }
+        Ok(format!("Signal {signal} sent"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, signal);
+        Err("ENOTSUP: Linux kill is unavailable on this host".to_string())
+    }
+}
+
+/// Scans `/proc/[pid]/fd` symlinks on Linux to find processes holding handles to `paths`.
+pub fn find_file_locks_linux(paths: &[PathBuf]) -> FileLockReport {
+    #[cfg(target_os = "linux")]
+    {
+        let start = Instant::now();
+        let budget = std::time::Duration::from_secs(5);
+        let target_paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        let mut warnings = Vec::new();
+        let mut canonical_targets = Vec::new();
+        for p in paths {
+            match std::fs::canonicalize(p) {
+                Ok(c) => canonical_targets.push(c),
+                Err(err) => warnings.push(format!("Cannot canonicalize {}: {err}", p.display())),
+            }
+        }
+
+        let mut entries = Vec::new();
+        let mut seen: HashSet<(u32, String)> = HashSet::new();
+        let mut truncated = false;
+
+        if !canonical_targets.is_empty()
+            && let Ok(proc_rd) = std::fs::read_dir("/proc")
+        {
+            for proc_entry in proc_rd.flatten() {
+                if start.elapsed() >= budget {
+                    truncated = true;
+                    break;
+                }
+                let fname = proc_entry.file_name();
+                let Some(pid_str) = fname.to_str() else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == 0 {
+                    continue;
+                }
+                let fd_dir = proc_entry.path().join("fd");
+                let Ok(fd_rd) = std::fs::read_dir(&fd_dir) else {
+                    continue;
+                };
+                let mut proc_info_loaded = false;
+                let mut cached_key: Option<ProcessKey> = None;
+                let mut cached_name = String::new();
+
+                for fd_entry in fd_rd.flatten() {
+                    if start.elapsed() >= budget {
+                        truncated = true;
+                        break;
+                    }
+                    let Ok(link_target) = std::fs::read_link(fd_entry.path()) else {
+                        continue;
+                    };
+                    let resolved_link = std::fs::canonicalize(&link_target).unwrap_or(link_target);
+                    let Some(matched_path) =
+                        match_proc_fd_target(&resolved_link, &canonical_targets)
+                    else {
+                        continue;
+                    };
+                    if !seen.insert((pid, matched_path.clone())) {
+                        continue;
+                    }
+                    if !proc_info_loaded {
+                        proc_info_loaded = true;
+                        if let Some((key, _, name)) = read_process_key(pid as i32) {
+                            cached_key = Some(key);
+                            cached_name = name.to_string();
+                        } else {
+                            cached_name = std::fs::read_to_string(proc_entry.path().join("comm"))
+                                .map(|s| s.trim().to_string())
+                                .unwrap_or_default();
+                        }
+                    }
+                    entries.push(FileLockEntry {
+                        pid,
+                        process_name: cached_name.clone(),
+                        matched_path,
+                        app_type: "Process".to_string(),
+                        service_name: None,
+                        process_key: cached_key,
+                    });
+                }
+                if truncated {
+                    break;
+                }
+            }
+        }
+
+        // SAFETY: `geteuid()` is always safe and returns the effective UID.
+        let privilege_note = if unsafe { libc::geteuid() } != 0 {
+            Some(
+                "Standard permissions inspect only your user's /proc/[pid]/fd entries. Run as root to inspect other users' processes."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        FileLockReport {
+            target_paths,
+            entries,
+            scanned_files: canonical_targets.len(),
+            truncated,
+            privilege_note,
+            warnings,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        FileLockReport {
+            target_paths: paths.iter().map(|p| p.display().to_string()).collect(),
+            entries: Vec::new(),
+            scanned_files: 0,
+            truncated: false,
+            privilege_note: None,
+            warnings: vec!["/proc/[pid]/fd lock scanning is only available on Linux hosts.".into()],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2852,5 +3460,97 @@ Inter-|   Receive                                                |  Transmit
 
         assert_eq!(parse_thermal_millidegrees("45250\n"), Some(45.25));
         assert_eq!(parse_thermal_millidegrees("not-a-num"), None);
+
+        let targets = vec![PathBuf::from("/var/log/app"), PathBuf::from("/tmp/data.db")];
+        assert_eq!(
+            match_proc_fd_target(Path::new("/tmp/data.db"), &targets).as_deref(),
+            Some("/tmp/data.db")
+        );
+        assert_eq!(
+            match_proc_fd_target(Path::new("/var/log/app/worker.log (deleted)"), &targets)
+                .as_deref(),
+            Some("/var/log/app/worker.log")
+        );
+        assert_eq!(
+            match_proc_fd_target(Path::new("/etc/passwd"), &targets),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_rapl_delta_wraparound_eacces_and_hybrid_topology_work() {
+        // Hybrid CPU list parsing + classification
+        let p_set = parse_linux_cpu_list("0-3,8");
+        let e_set = parse_linux_cpu_list("4-7");
+        assert_eq!(p_set.len(), 5);
+        assert_eq!(e_set.len(), 4);
+        let cores = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let (classes, p_cnt, e_cnt) =
+            classify_linux_hybrid_cores(&cores, Some(&p_set), Some(&e_set));
+        assert_eq!(p_cnt, 5);
+        assert_eq!(e_cnt, 4);
+        assert_eq!(classes.get(&0), Some(&LogicalProcessorClass::Performance));
+        assert_eq!(classes.get(&4), Some(&LogicalProcessorClass::Efficiency));
+        assert_eq!(classes.get(&8), Some(&LogicalProcessorClass::Performance));
+
+        // RAPL delta and max_energy_range_uj wraparound
+        let w = compute_rapl_watts_delta(10_000_000, 35_000_000, Some(100_000_000), 1_000_000_000)
+            .expect("normal delta");
+        assert!((w - 25.0).abs() < 1e-6);
+
+        let wrapped =
+            compute_rapl_watts_delta(95_000_000, 10_000_000, Some(100_000_000), 500_000_000)
+                .expect("wrapped delta");
+        // (100M - 95M + 10M) = 15M uJ = 15 J over 0.5 s = 30 W
+        assert!((wrapped - 30.0).abs() < 1e-6);
+
+        // EACCES / missing RAPL handling via collect_rapl_package_watts
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("nexus_linux_rapl_test_{unique}"));
+        let nvme_root = tmp.join("nvme");
+        let block_root = tmp.join("block");
+        let rapl_dir = tmp.join("rapl");
+        let _ = std::fs::create_dir_all(&rapl_dir);
+
+        // Missing file -> Unsupported
+        let mut prev_rapl = None;
+        let missing_m = collect_rapl_package_watts(&rapl_dir, &mut prev_rapl, 1_000, SourceId(1));
+        assert_eq!(missing_m.state(), ValueState::Unsupported);
+
+        // Two consecutive samples -> Measured
+        std::fs::write(rapl_dir.join("max_energy_range_uj"), "100000000\n").unwrap();
+        std::fs::write(rapl_dir.join("energy_uj"), "50000000\n").unwrap();
+        let m1 = collect_rapl_package_watts(&rapl_dir, &mut prev_rapl, 1_000_000_000, SourceId(1));
+        assert_eq!(m1.state(), ValueState::NotYetAvailable);
+        std::fs::write(rapl_dir.join("energy_uj"), "70000000\n").unwrap();
+        let m2 = collect_rapl_package_watts(&rapl_dir, &mut prev_rapl, 2_000_000_000, SourceId(1));
+        assert_eq!(m2.state(), ValueState::Valid);
+        assert_eq!(m2.format_with_unit(1, "W"), "20.0 W");
+
+        // NVMe + block hwmon temp & health reader
+        let nvme0 = nvme_root.join("nvme0");
+        let nvme0_hw = nvme0.join("hwmon/hwmon3");
+        std::fs::create_dir_all(&nvme0_hw).unwrap();
+        std::fs::write(nvme0.join("model"), "Samsung SSD 990 PRO 2TB\n").unwrap();
+        std::fs::write(nvme0.join("state"), "live\n").unwrap();
+        std::fs::write(nvme0_hw.join("temp1_input"), "41500\n").unwrap();
+
+        let sda_hw = block_root.join("sda/device/hwmon/hwmon4");
+        std::fs::create_dir_all(&sda_hw).unwrap();
+        std::fs::write(block_root.join("sda/device/model"), "Crucial MX500\n").unwrap();
+        std::fs::write(sda_hw.join("temp1_input"), "36000\n").unwrap();
+
+        let smart = read_linux_disk_smart_from_roots(&nvme_root, &block_root);
+        assert_eq!(smart.len(), 2);
+        assert_eq!(smart[0].model.as_str(), "Samsung SSD 990 PRO 2TB");
+        assert_eq!(smart[0].health_status.as_str(), "Verified");
+        assert!((smart[0].temperature_celsius.unwrap() - 41.5).abs() < 1e-6);
+        assert_eq!(smart[1].model.as_str(), "Crucial MX500");
+        assert!((smart[1].temperature_celsius.unwrap() - 36.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

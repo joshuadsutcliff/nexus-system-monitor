@@ -2,6 +2,32 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.12.0] - 2026-12-15
+
+### Added
+- **First-Launch Welcome Tour & Screenshot Privacy Flag (`desktop_views.rs`, `desktop.rs`, `update_ui.rs`):** Added a dismissible 4-step welcome tour for fresh installs (`welcome_seen: false` on new profiles, `true` on migrated profiles) with a live **Try NexusGlass** toggle and replay actions in Settings and `Cmd+K`. Added `--screenshot-redact` (`NEXUS_SCREENSHOT_REDACT=1`) to mask local IPs, hostnames, and user paths during documentation captures.
+- **NexusGlass Optical Backdrop (`nexus-glass`, `nexusglass.wgsl`, `liquid.rs`):** Added real-time optical glass window refraction backed by `NSGlassEffectView` / vibrancy on macOS, DXGI Desktop Duplication capture or DWM Acrylic on Windows, and compositor translucency on Linux. Added frameless Windows chrome, liquid Settings controls, 5 optical sliders (`Frost`, `Tint`, `Edge refraction`, `Color saturation`, `Surface wash`), and **Freeze glass while not in front** ("Freeze Behind") to hold the backdrop frame and clear `WDA_EXCLUDEFROMCAPTURE` for clean screenshots.
+- **Read-Only MCP Server (`nexus --mcp`, `nexus mcp`):** Added a local stdio JSON-RPC 2.0 Model Context Protocol server (`crates/nexus-cli/src/mcp.rs`, `crates/nexus-core/src/mcp.rs`) supporting MCP protocol versions `2024-11-05` through `2025-11-25` with 8 read-only tools (`get_overview`, `list_processes`, `get_process`, `query_history`, `get_history_processes`, `list_services`, `list_startup_items`, `list_disks`). Added strict DTO privacy redaction (`redact_user_paths`) and an **AI Access** card in Settings > Remote & Updates with one-click JSON config copy.
+- **File Lock Finder (`file_locks.rs`, `system_ops.rs`, `nexus-collectors-linux`):** Added a drag-and-drop and picker-driven File Lock Finder modal querying Windows Restart Manager (with binary-split batching), macOS `lsof -F pcn`, and Linux `/proc/*/fd`, with inline `ProcessKey`-verified End Process and recheck support.
+- **Health Trends Historical Time-Travel (`desktop_views.rs`, `stores.rs`):** Added click-to-pin (`query_process_moment` within ±120s) and drag-to-select range (`query_process_range`) historical process inspection backed by SQLite process rollups in `telemetry.db`.
+- **Unprivileged Disk SMART & SSD Temperatures (`smart.rs`, `system_ops.rs`, `nexus-collectors-linux`):** Added unprivileged physical disk SMART health and NVMe/SSD temperature reporting on Windows (`DeviceIoControl` with an explicit `stornvme` / `storahci` / `atapi` controller allowlist that skips proprietary RAID/VMD drivers), Linux sysfs/`hwmon`, and macOS `ioreg`.
+- **Opt-In Layer 2 Windows Sensor Bridges (`hwinfo.rs`):** Added opt-in read-only bridges for HWiNFO64 shared memory (`Global\HWiNFO_SENS_SM2`) and LibreHardwareMonitor local HTTP JSON (`http://127.0.0.1:8085/data.json`) to surface CPU die, RAM DIMM, VRM, voltage, and fan RPM sensors without bundling kernel drivers.
+- **Efficiency Mode (EcoQoS) & Cross-Platform Process Control (`nexus-automation`, OS collectors):** Added Efficiency Mode toggling across Windows (`SetProcessInformation(ProcessPowerThrottling)` + `IDLE_PRIORITY_CLASS`), macOS (`setpriority(PRIO_DARWIN_BG)`), and Linux (`nice +19`), Windows CPU affinity (`SetProcessAffinityMask` / `GetProcessAffinityMask`), Win32 priority class mapping, and unified `check_critical_process_for_os` critical-PID protection.
+- **Native Windows Topology, Power, Connections & Services (`nexus-collectors-windows`):** Added hybrid P/E/LP-E core classification (`GetLogicalProcessorInformationEx` + `CPUID.1A.0`), Windows EMI RAPL package power via PDH, SetupAPI GPU D3 power-state checks so sleeping Optimus/MUXless dGPUs stay asleep, native `GetExtendedTcpTable` / `GetExtendedUdpTable` socket listing, and Win32 SCM service enumeration (`OpenSCManagerW` / `EnumServicesStatusExW`).
+- **Full-Range SQLite Export & DB Path Override (`nexus-cli`, `nexus-disk`):** Updated `nexus export` to query full-range SQLite history (`query_range` up to 100,000 rows, supporting `d`/`h`/`m`/`s` durations) and added `NEXUS_TELEMETRY_DB_PATH` environment override.
+
+### Changed
+- **Standard Visuals Default & Reduced-Transparency Clamp (`theme.rs`, `prefs.rs`):** Fresh installs now default to Standard visuals (`nexusglass_enabled = false`) while preserving existing users' NexusGlass preference on upgrade and clamping glass effects when OS Reduced Transparency is enabled.
+- **Opt-In Live Automation Gate (`prefs.rs`, `desktop.rs`):** Added `automation_auto_execute` (default `false`, `SCHEMA_REVISION = 6`) so background priority and EcoQoS automation only runs when explicitly enabled, paired with bounded action deduplication (`BoundedAppliedActions`).
+- **Release Signing Targets (`.github/workflows/release.yml`):** Added `nexus-gui.exe` and `nexus-cli.exe` aliases to Windows Authenticode signing targets.
+
+### Fixed
+- **Visual Clipping & Legend Overlaps (`desktop.rs`, `desktop_views.rs`):** Fixed `SoC & Thermals` scrolled thread labels overflowing onto adjacent cards (`shrink_clip_rect`), moved the `Health Trends` legend above the plot area so high curves never cross text, and clipped `Disk Space` treemap labels inside each tile.
+
+### Security
+- **Windows DLL-Hijack Mitigation (`nexus-ui/build.rs`, `nexus-cli/build.rs`):** Linked MSVC binaries with `/DEPENDENTLOADFLAG:0x800`.
+- **Single-Instance IPC Isolation (`ipc_pipe.rs`, `ipc.rs`):** Replaced Windows localhost TCP single-instance IPC with a per-user Named Pipe (`\\.\pipe\NexusSystemMonitor.<sid>`) protected by a current-user SID SDDL DACL and `PIPE_REJECT_REMOTE_CLIENTS`, and enforced `0600` permissions on Unix domain sockets.
+
 ## [v0.11.1] - 2026-12-10
 
 ### Changed

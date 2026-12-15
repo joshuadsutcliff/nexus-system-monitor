@@ -130,9 +130,7 @@ impl PlatformGlassState {
             let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
         }
 
-        self.sync_affinity(hwnd_val, enabled);
-
-        let capture_active = {
+        let (capture_active, freeze_behind) = {
             let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             s.hwnd = hwnd_val;
             s.enabled = enabled;
@@ -140,8 +138,13 @@ impl PlatformGlassState {
                 s.latest_frame = None;
                 s.capture_active = false;
             }
-            s.capture_active && s.latest_frame.is_some()
+            (s.capture_active && s.latest_frame.is_some(), s.freeze_behind)
         };
+
+        // Keep `WDA_EXCLUDEFROMCAPTURE` only while live DXGI capture is active.
+        // Once Freeze Behind holds a captured backdrop frame, clear the affinity
+        // so screenshots (Snipping Tool, PrintScreen) capture the glass window.
+        self.sync_affinity(hwnd_val, enabled && !(freeze_behind && capture_active));
 
         if enabled {
             self.ensure_worker_started();
@@ -169,7 +172,6 @@ impl PlatformGlassState {
             return None;
         };
         let hwnd_val = win32.hwnd.get();
-        self.sync_affinity(hwnd_val, enabled);
 
         if enabled {
             self.ensure_worker_started();
@@ -191,6 +193,10 @@ impl PlatformGlassState {
                 None
             }
         };
+
+        // Clear `WDA_EXCLUDEFROMCAPTURE` once Freeze Behind has a clean frame
+        // so screenshots work while NexusGlass stays visible.
+        self.sync_affinity(hwnd_val, enabled && !(freeze_behind && frame.is_some()));
 
         self.kind = if !enabled {
             GlassBackendKind::Solid
@@ -578,12 +584,10 @@ fn capture_loop(shared: Arc<Mutex<CaptureShared>>, stop: Arc<AtomicBool>) {
             continue;
         };
 
-        if freeze_behind
-            && !is_foreground
-            && last_rect == Some(cur_rect)
-            && last_mon_key == Some(slot.mon_key)
-            && has_published_frame
-        {
+        // When Freeze Behind is enabled and we already have a clean backdrop frame,
+        // hold it without recapturing (WDA_EXCLUDEFROMCAPTURE is cleared so
+        // screenshots capture the glass window without feedback).
+        if freeze_behind && has_published_frame {
             sleep_interruptible(&stop, Duration::from_millis(80));
             continue;
         }

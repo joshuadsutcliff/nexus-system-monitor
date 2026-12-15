@@ -10,14 +10,17 @@ use compact_str::CompactString;
 use core_foundation_sys::base::kCFAllocatorDefault;
 #[cfg(target_os = "macos")]
 use core_foundation_sys::dictionary::{CFDictionaryRef, CFMutableDictionaryRef};
+#[cfg(not(target_os = "windows"))]
+use nexus_core::ServiceState;
 use nexus_core::{
     ConnectionProtocol, DriverEntry, DriverKind, DriverScope, DriverState, InstalledAppEntry,
     LanHostEntry, LanPortEntry, LanRadarReport, Metric, MetricProvenance, MetricQuality,
     NetworkConnectionEntry, ProcessKey, RelatedFileEntry, ServiceActionResult, ServiceEntry,
-    ServiceStartType, ServiceState, SourceId, StartupItem, StartupItemType, SystemHardwareSummary,
-    TcpState, UnavailableReason, UncachedDiskIo, UninstallReceipt, UnitTag, UserSessionEntry,
+    ServiceStartType, SourceId, StartupItem, StartupItemType, SystemHardwareSummary, TcpState,
+    UnavailableReason, UncachedDiskIo, UninstallReceipt, UnitTag, UserSessionEntry,
     VolumeSpaceSummary, WifiBand, WifiNetworkEntry, WirelessScanReport,
 };
+pub use nexus_core::{FileLockEntry, FileLockReport};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
@@ -452,36 +455,7 @@ pub fn list_services() -> Vec<ServiceEntry> {
     }
     #[cfg(target_os = "windows")]
     {
-        let mut services = Command::new("sc")
-            .args(["queryex", "type=", "service", "state=", "all"])
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .map(|o| {
-                nexus_collectors_windows::WindowsCollector::parse_windows_sc_query(
-                    &String::from_utf8_lossy(&o.stdout),
-                )
-            })
-            .unwrap_or_default();
-
-        if services.is_empty()
-            && let Ok(o) = Command::new("sc")
-                .args(["query", "state=", "all"])
-                .creation_flags(WIN_CREATE_NO_WINDOW)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-        {
-            services = nexus_collectors_windows::WindowsCollector::parse_windows_sc_query(
-                &String::from_utf8_lossy(&o.stdout),
-            );
-        }
-
-        if services.is_empty() {
-            services = win32_ops::list_registry_services();
-        }
+        let mut services = nexus_collectors_windows::list_windows_services();
         services.sort_by(|a, b| a.name.cmp(&b.name));
         services
     }
@@ -1248,17 +1222,7 @@ pub fn list_network_connections() -> Vec<NetworkConnectionEntry> {
     };
 
     #[cfg(target_os = "windows")]
-    let mut entries = {
-        let out = Command::new("netstat")
-            .args(["-ano"])
-            .creation_flags(WIN_CREATE_NO_WINDOW)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok();
-        out.map(|o| parse_windows_netstat_output(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default()
-    };
+    let mut entries = nexus_collectors_windows::list_windows_network_connections();
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let mut entries: Vec<NetworkConnectionEntry> = Vec::new();
@@ -1278,31 +1242,10 @@ pub fn list_network_connections() -> Vec<NetworkConnectionEntry> {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    if !entries.iter().any(|c| c.process_key.is_some()) {
-        let self_pid = std::process::id() as i32;
-        if let Some((key, _, name)) = MacCollector::read_process_key(self_pid) {
-            entries.push(NetworkConnectionEntry {
-                protocol: ConnectionProtocol::Tcp4,
-                local_address: CompactString::const_new("127.0.0.1"),
-                local_port: 0,
-                remote_address: CompactString::const_new("0.0.0.0"),
-                remote_port: 0,
-                state: TcpState::Listen,
-                pid: Some(self_pid),
-                process_key: Some(key),
-                process_name: name,
-                rx_bytes: None,
-                tx_bytes: None,
-            });
-        }
-    }
-
     entries
 }
 
-#[cfg(any(target_os = "windows", test))]
-#[allow(dead_code)]
+#[cfg(test)]
 fn parse_windows_netstat_output(output: &str) -> Vec<NetworkConnectionEntry> {
     let mut out = Vec::new();
     for raw in output.lines() {
@@ -3848,6 +3791,11 @@ pub fn collect_storage_inspector() -> Vec<StorageInspectorEntry> {
     #[cfg(not(target_os = "macos"))]
     {
         #[cfg(target_os = "linux")]
+        let linux_smarts = nexus_collectors_linux::read_linux_disk_smart();
+        #[cfg(target_os = "windows")]
+        let windows_smarts = nexus_collectors_windows::smart::read_windows_disk_smart();
+
+        #[cfg(target_os = "linux")]
         let block_models: Vec<(String, String, bool)> = fs::read_dir("/sys/block")
             .ok()
             .into_iter()
@@ -3907,13 +3855,34 @@ pub fn collect_storage_inspector() -> Vec<StorageInspectorEntry> {
                 vol.mount_point.clone(),
                 false,
             );
+            #[cfg(target_os = "linux")]
+            let smart_status = linux_smarts
+                .iter()
+                .find(|s| {
+                    bsd_name.as_str().starts_with(s.device.as_str())
+                        || s.model.eq_ignore_ascii_case(model_name.as_str())
+                })
+                .or_else(|| linux_smarts.first())
+                .map(|s| s.health_status.clone())
+                .unwrap_or_else(|| CompactString::const_new("Unknown"));
+            #[cfg(target_os = "windows")]
+            let smart_status = windows_smarts
+                .iter()
+                .find(|s| {
+                    s.health_status.starts_with("Warning") || s.health_status.starts_with("Failing")
+                })
+                .or_else(|| windows_smarts.first())
+                .map(|s| s.health_status.clone())
+                .unwrap_or_else(|| CompactString::const_new("Unknown"));
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            let smart_status = CompactString::const_new("Unknown");
             let _ = idx;
             entries.push(StorageInspectorEntry {
                 bsd_name,
                 device_node: CompactString::from(mount.as_str()),
                 model_name,
                 protocol: CompactString::const_new("Logical Volume"),
-                smart_status: CompactString::const_new("Unknown"),
+                smart_status,
                 mount_point: Some(vol.mount_point),
                 volume_name: None,
                 file_system: Some(vol.filesystem),
@@ -3927,6 +3896,382 @@ pub fn collect_storage_inspector() -> Vec<StorageInspectorEntry> {
         }
     }
     entries
+}
+
+/// Parsed macOS NVMe/storage device temperature & SMART metadata from `ioreg`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacOsNvmeIoregInfo {
+    pub model: CompactString,
+    pub temperature_celsius: Option<f64>,
+    pub smart_capable: bool,
+    pub wear_pct: Option<u8>,
+}
+
+fn decode_ioreg_smart_temp(raw: i64) -> Option<f64> {
+    if (200..=450).contains(&raw) {
+        let c = (raw as f64) - 273.15;
+        (0.0..=125.0).contains(&c).then_some(c)
+    } else if (1..=125).contains(&raw) {
+        Some(raw as f64)
+    } else if (1_500..=12_500).contains(&raw) {
+        let c = (raw as f64) / 100.0;
+        (15.0..=125.0).contains(&c).then_some(c)
+    } else if (15_000..=125_000).contains(&raw) {
+        let c = (raw as f64) / 1000.0;
+        (15.0..=125.0).contains(&c).then_some(c)
+    } else {
+        None
+    }
+}
+
+fn parse_ioreg_hex_bytes(raw: &str) -> Option<Vec<u8>> {
+    let start = raw.find('<')?;
+    let end = raw[start + 1..].find('>')? + start + 1;
+    let hex: String = raw[start + 1..end]
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex.len() < 12 || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).ok()?;
+        let b = u8::from_str_radix(s, 16).ok()?;
+        out.push(b);
+    }
+    Some(out)
+}
+
+/// Parses unprivileged `ioreg -r -c IONVMeController` / `IOBlockStorageDevice` text into
+/// NVMe temperature and SMART capability entries.
+pub fn parse_macos_ioreg_nvme_temps(output: &str) -> Vec<MacOsNvmeIoregInfo> {
+    let mut entries = Vec::new();
+    let mut current_model: Option<String> = None;
+    let mut current_temp: Option<f64> = None;
+    let mut current_smart_capable = false;
+    let mut current_wear: Option<u8> = None;
+
+    let flush = |entries: &mut Vec<MacOsNvmeIoregInfo>,
+                 model: &mut Option<String>,
+                 temp: &mut Option<f64>,
+                 smart_capable: &mut bool,
+                 wear: &mut Option<u8>| {
+        if model.is_some() || temp.is_some() || *smart_capable || wear.is_some() {
+            entries.push(MacOsNvmeIoregInfo {
+                model: CompactString::from(model.as_deref().unwrap_or("NVMe Controller")),
+                temperature_celsius: *temp,
+                smart_capable: *smart_capable,
+                wear_pct: *wear,
+            });
+        }
+        *model = None;
+        *temp = None;
+        *smart_capable = false;
+        *wear = None;
+    };
+
+    for raw in output.lines() {
+        if raw.starts_with("+-o ") {
+            flush(
+                &mut entries,
+                &mut current_model,
+                &mut current_temp,
+                &mut current_smart_capable,
+                &mut current_wear,
+            );
+            continue;
+        }
+        let trimmed = raw.trim().trim_start_matches('|').trim();
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().trim_matches('"');
+        let val = v_raw.trim();
+        match key {
+            "Model Number" | "Product Name" | "Device / Media Name" => {
+                let clean = val.trim_matches('"').trim();
+                if !clean.is_empty() {
+                    current_model = Some(clean.to_string());
+                }
+            }
+            "NVMe SMART Capable" => {
+                current_smart_capable = val.eq_ignore_ascii_case("Yes") || val == "true";
+            }
+            "Temperature" => {
+                if let Ok(n) = val.parse::<i64>()
+                    && let Some(c) = decode_ioreg_smart_temp(n)
+                {
+                    current_temp = Some(c);
+                }
+            }
+            "SMART Data" => {
+                if let Some(bytes) = parse_ioreg_hex_bytes(val)
+                    && bytes.len() >= 6
+                {
+                    let raw_k = u16::from_le_bytes([bytes[1], bytes[2]]);
+                    if (180..=450).contains(&raw_k) {
+                        let c = (raw_k as f64) - 273.15;
+                        if (0.0..=125.0).contains(&c) && current_temp.is_none() {
+                            current_temp = Some(c);
+                        }
+                    }
+                    current_wear = Some(bytes[5].min(100));
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(
+        &mut entries,
+        &mut current_model,
+        &mut current_temp,
+        &mut current_smart_capable,
+        &mut current_wear,
+    );
+    entries
+}
+
+/// Cross-platform unprivileged SMART health & SSD temperature summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiskSmartSummary {
+    pub device: CompactString,
+    pub model: CompactString,
+    pub driver_or_protocol: CompactString,
+    pub health_status: CompactString,
+    pub temperature_celsius: Option<f64>,
+    pub wear_pct: Option<u8>,
+    pub media_errors: Option<u64>,
+}
+
+/// Collects unprivileged physical disk SMART health and SSD temperature telemetry across
+/// Windows, Linux, and macOS.
+pub fn collect_disk_smart_summaries() -> Vec<DiskSmartSummary> {
+    #[cfg(target_os = "windows")]
+    {
+        nexus_collectors_windows::smart::read_windows_disk_smart()
+            .into_iter()
+            .map(|d| DiskSmartSummary {
+                device: d.device_path,
+                model: d.model,
+                driver_or_protocol: d.driver_service,
+                health_status: d.health_status,
+                temperature_celsius: d.temperature_celsius,
+                wear_pct: d.wear_pct,
+                media_errors: d.media_errors,
+            })
+            .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nexus_collectors_linux::read_linux_disk_smart()
+            .into_iter()
+            .map(|d| DiskSmartSummary {
+                device: d.device,
+                model: d.model,
+                driver_or_protocol: CompactString::const_new("sysfs"),
+                health_status: d.health_status,
+                temperature_celsius: d.temperature_celsius,
+                wear_pct: None,
+                media_errors: None,
+            })
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut ioreg_infos = Vec::new();
+        for class_name in ["IONVMeController", "IOBlockStorageDevice"] {
+            if let Ok(out) = Command::new("/usr/sbin/ioreg")
+                .args(["-r", "-c", class_name])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                && out.status.success()
+            {
+                ioreg_infos.extend(parse_macos_ioreg_nvme_temps(&String::from_utf8_lossy(
+                    &out.stdout,
+                )));
+            }
+        }
+        let inspector = collect_storage_inspector();
+        let mut out = Vec::new();
+        let mut seen_models = HashSet::new();
+        for dev in inspector {
+            let key = dev.model_name.to_ascii_lowercase();
+            if !seen_models.insert(key.clone()) {
+                continue;
+            }
+            let matched = ioreg_infos.iter().find(|info| {
+                let m = info.model.to_ascii_lowercase();
+                !m.is_empty() && (key.contains(m.as_str()) || m.contains(key.as_str()))
+            });
+            out.push(DiskSmartSummary {
+                device: dev.bsd_name,
+                model: dev.model_name,
+                driver_or_protocol: dev.protocol,
+                health_status: dev.smart_status,
+                temperature_celsius: matched.and_then(|m| m.temperature_celsius),
+                wear_pct: matched.and_then(|m| m.wear_pct),
+                media_errors: None,
+            });
+        }
+        for info in ioreg_infos {
+            let key = info.model.to_ascii_lowercase();
+            if seen_models.insert(key) {
+                out.push(DiskSmartSummary {
+                    device: CompactString::const_new("nvme"),
+                    model: info.model,
+                    driver_or_protocol: CompactString::const_new("IONVMeController"),
+                    health_status: if info.smart_capable {
+                        CompactString::const_new("Verified")
+                    } else {
+                        CompactString::const_new("Unknown")
+                    },
+                    temperature_celsius: info.temperature_celsius,
+                    wear_pct: info.wear_pct,
+                    media_errors: None,
+                });
+            }
+        }
+        out
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use nexus_collectors_windows::hwinfo::{
+    BridgeReadingKind, BridgeSensorReading, SensorBridgeConfig, SensorBridgeStatus,
+    sensor_bridge_config, sensor_bridge_readings, sensor_bridge_status, set_sensor_bridge_config,
+};
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensorBridgeConfig {
+    pub hwinfo_enabled: bool,
+    pub lhm_enabled: bool,
+    pub lhm_url: String,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Default for SensorBridgeConfig {
+    fn default() -> Self {
+        Self {
+            hwinfo_enabled: false,
+            lhm_enabled: false,
+            lhm_url: "http://127.0.0.1:8085/data.json".to_string(),
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SensorBridgeStatus {
+    pub active_source: Option<String>,
+    pub sensor_count: usize,
+    pub status_message: String,
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeReadingKind {
+    TemperatureCelsius,
+    PowerWatts,
+    FanRpm,
+    VoltageVolts,
+}
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeSensorReading {
+    pub source_name: &'static str,
+    pub sensor_group: CompactString,
+    pub label: CompactString,
+    pub display_name: CompactString,
+    pub kind: BridgeReadingKind,
+    pub value: f64,
+}
+
+#[cfg(not(target_os = "windows"))]
+static NON_WIN_BRIDGE_STATE: parking_lot::Mutex<Option<(SensorBridgeConfig, SensorBridgeStatus)>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_sensor_bridge_config(mut cfg: SensorBridgeConfig) {
+    if cfg.lhm_url.trim().is_empty() {
+        cfg.lhm_url = "http://127.0.0.1:8085/data.json".to_string();
+    }
+    let status = if !cfg.hwinfo_enabled && !cfg.lhm_enabled {
+        SensorBridgeStatus {
+            active_source: None,
+            sensor_count: 0,
+            status_message: "Disabled (opt-in Layer 2 off)".to_string(),
+        }
+    } else {
+        SensorBridgeStatus {
+            active_source: None,
+            sensor_count: 0,
+            status_message: "Windows-only Layer 2 sensor bridge".to_string(),
+        }
+    };
+    *NON_WIN_BRIDGE_STATE.lock() = Some((cfg, status));
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sensor_bridge_config() -> SensorBridgeConfig {
+    NON_WIN_BRIDGE_STATE
+        .lock()
+        .as_ref()
+        .map(|(cfg, _)| cfg.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sensor_bridge_status() -> SensorBridgeStatus {
+    NON_WIN_BRIDGE_STATE
+        .lock()
+        .as_ref()
+        .map(|(_, st)| st.clone())
+        .unwrap_or_else(|| SensorBridgeStatus {
+            active_source: None,
+            sensor_count: 0,
+            status_message: "Disabled (opt-in Layer 2 off)".to_string(),
+        })
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sensor_bridge_readings() -> Vec<BridgeSensorReading> {
+    Vec::new()
+}
+
+#[cfg(target_os = "windows")]
+pub use nexus_collectors_windows::ipc_pipe::{
+    WindowsIpcServerGuard, default_windows_ipc_pipe_name, spawn_windows_ipc_server,
+    try_send_windows_ipc_command,
+};
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug)]
+pub struct WindowsIpcServerGuard;
+
+#[cfg(not(target_os = "windows"))]
+pub fn default_windows_ipc_pipe_name() -> String {
+    "\\\\.\\pipe\\NexusSystemMonitor".to_string()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn try_send_windows_ipc_command(_pipe_name: &str, _cmd: &str) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn spawn_windows_ipc_server(
+    _pipe_name: String,
+    _on_command: std::sync::Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<WindowsIpcServerGuard, String> {
+    Err("Windows named pipe IPC is only supported on Windows".to_string())
 }
 
 /// Returns local `(weekday_0_sun_to_6_sat, minutes_since_midnight)`.
@@ -4337,84 +4682,6 @@ mod win32_ops {
         None
     }
 
-    pub(super) fn list_registry_services() -> Vec<ServiceEntry> {
-        let mut out = Vec::new();
-        let sk_w = to_wide_z("SYSTEM\\CurrentControlSet\\Services");
-        let mut hkey: *mut c_void = ptr::null_mut();
-        // SAFETY: Registry enumeration under `HKLM\SYSTEM\CurrentControlSet\Services`.
-        unsafe {
-            if RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                sk_w.as_ptr(),
-                0,
-                KEY_READ,
-                &raw mut hkey,
-            ) != 0
-                || hkey.is_null()
-            {
-                return out;
-            }
-            let _guard = RegKeyGuard(hkey);
-            let mut idx = 0u32;
-            loop {
-                let mut name_buf = [0u16; 256];
-                let mut name_len = name_buf.len() as u32;
-                let rc = RegEnumKeyExW(
-                    hkey,
-                    idx,
-                    name_buf.as_mut_ptr(),
-                    &raw mut name_len,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                );
-                if rc != 0 {
-                    break;
-                }
-                idx += 1;
-                let name = String::from_utf16_lossy(&name_buf[..(name_len as usize).min(256)]);
-                if !name.is_empty() {
-                    let sub = format!("SYSTEM\\CurrentControlSet\\Services\\{name}");
-                    let display_name = reg_read_string(HKEY_LOCAL_MACHINE, &sub, "DisplayName")
-                        .unwrap_or_else(|| name.clone());
-                    let description = reg_read_string(HKEY_LOCAL_MACHINE, &sub, "Description")
-                        .unwrap_or_default();
-                    let image_path =
-                        reg_read_string(HKEY_LOCAL_MACHINE, &sub, "ImagePath").unwrap_or_default();
-                    let obj_name = reg_read_string(HKEY_LOCAL_MACHINE, &sub, "ObjectName")
-                        .unwrap_or_else(|| "LocalSystem".to_string());
-                    let start_dword = reg_read_dword(HKEY_LOCAL_MACHINE, &sub, "Start");
-                    let start_type = match start_dword {
-                        Some(0..=2) => ServiceStartType::Automatic,
-                        Some(3) => ServiceStartType::Manual,
-                        Some(4) => ServiceStartType::Disabled,
-                        _ => ServiceStartType::Manual,
-                    };
-                    let state = if matches!(
-                        name.as_str(),
-                        "RpcSs" | "PlugPlay" | "Eventlog" | "MountMgr" | "NDIS" | "Winmgmt"
-                    ) {
-                        ServiceState::Running
-                    } else {
-                        ServiceState::Stopped
-                    };
-                    out.push(ServiceEntry {
-                        name: CompactString::from(name.as_str()),
-                        display_name: CompactString::from(display_name),
-                        description: CompactString::from(description),
-                        state,
-                        start_type,
-                        pid: None,
-                        binary_path: CompactString::from(image_path),
-                        user_account: CompactString::from(obj_name),
-                    });
-                }
-            }
-        }
-        out
-    }
-
     pub(super) fn list_registry_run_items() -> Vec<StartupItem> {
         let mut out = Vec::new();
         for (root, label) in [
@@ -4689,19 +4956,50 @@ mod win32_ops {
         )
         .unwrap_or_else(|| "Windows Display Adapter".to_string());
 
+        let topo = nexus_collectors_windows::query_windows_cpu_topology();
+        let (
+            physical_cores,
+            logical_cores,
+            p_cores,
+            e_cores,
+            perf_levels,
+            l2_cache_kb,
+            l3_cache_kb,
+        ) = if let Some(t) = topo {
+            (
+                t.physical_cores.max(1),
+                t.logical_cores.max(logical_cores).max(1),
+                t.p_cores,
+                t.e_cores.saturating_add(t.lpe_cores),
+                t.perf_levels,
+                t.l2_cache_kb,
+                t.l3_cache_kb,
+            )
+        } else {
+            (
+                logical_cores,
+                logical_cores,
+                logical_cores,
+                0,
+                Vec::new(),
+                0,
+                0,
+            )
+        };
+
         SystemHardwareSummary {
             hostname: CompactString::from(hostname),
             os_name: CompactString::const_new("Windows"),
             os_version: CompactString::from(os_version),
             architecture: CompactString::from(std::env::consts::ARCH),
             chip_model: CompactString::from(chip_model),
-            physical_cores: logical_cores,
+            physical_cores,
             logical_cores,
-            p_cores: logical_cores,
-            e_cores: 0,
-            perf_levels: Vec::new(),
-            l2_cache_kb: 0,
-            l3_cache_kb: 0,
+            p_cores,
+            e_cores,
+            perf_levels,
+            l2_cache_kb,
+            l3_cache_kb,
             total_ram_bytes,
             gpu_model: CompactString::from(gpu_model),
             gpu_cores: None,
@@ -4715,6 +5013,408 @@ fn unix_now_ns() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(1)
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_errno(op: &str) -> String {
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EPERM) | Some(libc::EACCES) => format!("EPERM: {op}: {err}"),
+        Some(libc::ESRCH) => format!("ESRCH: {op}: {err}"),
+        Some(libc::EINVAL) => format!("EINVAL: {op}: {err}"),
+        _ => format!("{op}: {err}"),
+    }
+}
+
+/// Sets process scheduling priority across macOS, Linux, and Windows.
+pub fn set_process_priority(pid: i32, nice_value: i32) -> Result<String, String> {
+    if pid <= 0 {
+        return Err("EPERM: invalid PID".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `pid > 0` targets a single process via `PRIO_PROCESS`.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice_value) };
+        if rc != 0 {
+            return Err(format_macos_errno("setpriority"));
+        }
+        Ok(format!("nice {nice_value}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nexus_collectors_linux::set_process_priority_linux(pid, nice_value)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        nexus_collectors_windows::set_process_priority_win32(pid as u32, nice_value)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = nice_value;
+        Err("ENOTSUP: unsupported platform".to_string())
+    }
+}
+
+/// Toggles Efficiency Mode / background throttling across macOS (`PRIO_DARWIN_BG`),
+/// Windows (`EcoQoS` + `IDLE_PRIORITY_CLASS`), and Linux (`nice +19` fallback).
+pub fn set_efficiency_mode(pid: i32, enabled: bool) -> Result<String, String> {
+    if pid <= 0 {
+        return Err("EPERM: invalid PID".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin `sys/resource.h` constants for per-process background throttling.
+        const PRIO_DARWIN_PROCESS: libc::c_int = 4;
+        const PRIO_DARWIN_BG: libc::c_int = 0x1000;
+        let prio = if enabled { PRIO_DARWIN_BG } else { 0 };
+        // SAFETY: `pid > 0` targets a single process using Darwin `PRIO_DARWIN_PROCESS`.
+        let rc = unsafe { libc::setpriority(PRIO_DARWIN_PROCESS, pid as libc::id_t, prio) };
+        if rc != 0 {
+            return Err(format_macos_errno("setpriority(PRIO_DARWIN_BG)"));
+        }
+        if enabled {
+            Ok("Efficiency Mode (PRIO_DARWIN_BG)".to_string())
+        } else {
+            Ok("Normal Mode (PRIO_DARWIN_BG cleared)".to_string())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nexus_collectors_linux::set_efficiency_mode_linux(pid, enabled)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        nexus_collectors_windows::set_efficiency_mode_win32(pid as u32, enabled)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = enabled;
+        Err("ENOTSUP: unsupported platform".to_string())
+    }
+}
+
+/// Sets CPU affinity across Linux (`sched_setaffinity`) and Windows (`SetProcessAffinityMask`).
+pub fn set_process_affinity(pid: i32, cores: &[usize]) -> Result<String, String> {
+    if pid <= 0 {
+        return Err("EPERM: invalid PID".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nexus_collectors_linux::set_process_affinity_linux(pid, cores)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        nexus_collectors_windows::set_process_affinity_win32(pid as u32, cores)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = cores;
+        Err("ENOTSUP: macOS does not support cross-process CPU affinity".to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = cores;
+        Err("ENOTSUP: unsupported platform".to_string())
+    }
+}
+
+/// Reads current CPU affinity core indices across Linux and Windows.
+pub fn get_process_affinity(pid: i32) -> Option<Vec<usize>> {
+    if pid <= 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nexus_collectors_linux::get_process_affinity_linux(pid)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        nexus_collectors_windows::get_process_affinity_win32(pid as u32)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Sends a POSIX signal on macOS/Linux (`libc::kill`).
+pub fn send_process_signal(pid: i32, signal: i32) -> Result<String, String> {
+    if pid <= 0 {
+        return Err("EPERM: invalid PID".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `pid > 0` targets a single process.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
+        if rc != 0 {
+            return Err(format_macos_errno("kill"));
+        }
+        Ok(format!("Signal {signal} sent"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nexus_collectors_linux::send_process_signal_linux(pid, signal)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        match signal {
+            15 => terminate_process(pid, false),
+            9 => terminate_process(pid, true),
+            _ => Err(
+                "ENOTSUP: POSIX signals other than TERM/KILL are unsupported on Windows"
+                    .to_string(),
+            ),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = signal;
+        Err("ENOTSUP: unsupported platform".to_string())
+    }
+}
+
+/// Terminates (`SIGTERM` / `TerminateProcess`) or force-kills (`SIGKILL` / `TerminateProcess`) a process.
+pub fn terminate_process(pid: i32, force: bool) -> Result<String, String> {
+    if pid <= 0 {
+        return Err("EPERM: invalid PID".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        send_process_signal(pid, sig)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        nexus_collectors_linux::send_process_signal_linux(pid, sig)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        nexus_collectors_windows::terminate_process_win32(pid as u32, force)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = force;
+        Err("ENOTSUP: unsupported platform".to_string())
+    }
+}
+
+/// Parses `lsof -F pcn` output into `(pid, command, matched_path)` records.
+pub fn parse_lsof_pcn(output: &str) -> Vec<(u32, String, String)> {
+    let mut records = Vec::new();
+    let mut current_pid: Option<u32> = None;
+    let mut current_cmd = String::new();
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix('p') {
+            current_pid = rest.trim().parse::<u32>().ok();
+            current_cmd.clear();
+        } else if let Some(rest) = line.strip_prefix('c') {
+            current_cmd = rest.to_string();
+        } else if let Some(rest) = line.strip_prefix('n')
+            && let Some(pid) = current_pid
+            && !rest.is_empty()
+        {
+            records.push((pid, current_cmd.clone(), rest.to_string()));
+        }
+    }
+    records
+}
+
+#[cfg(target_os = "macos")]
+fn expand_macos_lsof_paths(paths: &[PathBuf], cap: usize) -> (Vec<PathBuf>, bool, Vec<String>) {
+    let start = Instant::now();
+    let budget = Duration::from_secs(2);
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    let mut truncated = false;
+    let mut stack: Vec<PathBuf> = paths.iter().rev().cloned().collect();
+
+    while let Some(path) = stack.pop() {
+        if out.len() >= cap || start.elapsed() >= budget {
+            truncated = true;
+            break;
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                out.push(path.clone());
+                if meta.is_dir() {
+                    match fs::read_dir(&path) {
+                        Ok(rd) => {
+                            let mut children: Vec<PathBuf> =
+                                rd.flatten().map(|e| e.path()).collect();
+                            children.sort();
+                            for c in children.into_iter().rev() {
+                                stack.push(c);
+                            }
+                        }
+                        Err(err) => {
+                            warnings
+                                .push(format!("Cannot read directory {}: {err}", path.display()));
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("Cannot access {}: {err}", path.display()));
+            }
+        }
+    }
+
+    (out, truncated, warnings)
+}
+
+/// Finds processes holding open file handles or locks on `paths` across Windows, macOS, and Linux.
+pub fn find_file_locks(paths: &[PathBuf]) -> FileLockReport {
+    #[cfg(target_os = "windows")]
+    {
+        nexus_collectors_windows::find_file_locks_win32(paths)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nexus_collectors_linux::find_file_locks_linux(paths)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        const MAX_LSOF_PATHS: usize = 500;
+        let target_paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        let (expanded, mut truncated, mut warnings) =
+            expand_macos_lsof_paths(paths, MAX_LSOF_PATHS);
+        let scanned_files = expanded.len();
+        let mut entries = Vec::new();
+
+        // SAFETY: `geteuid()` is always safe and returns the effective UID.
+        let privilege_note = if unsafe { libc::geteuid() } != 0 {
+            Some(
+                "Standard permissions show processes owned by your user. Run elevated to inspect root-owned lockers."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        if !expanded.is_empty() {
+            let mut cmd = Command::new("/usr/sbin/lsof");
+            cmd.args(["-F", "pcn", "--"]);
+            for p in &expanded {
+                cmd.arg(p);
+            }
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    let stdout_handle = child.stdout.take();
+                    let stderr_handle = child.stderr.take();
+                    let stdout_thread = std::thread::spawn(move || {
+                        let mut buf = String::new();
+                        if let Some(mut out) = stdout_handle {
+                            use std::io::Read;
+                            let _ = out.read_to_string(&mut buf);
+                        }
+                        buf
+                    });
+                    let stderr_thread = std::thread::spawn(move || {
+                        let mut buf = String::new();
+                        if let Some(mut err) = stderr_handle {
+                            use std::io::Read;
+                            let _ = err.read_to_string(&mut buf);
+                        }
+                        buf
+                    });
+
+                    let start = Instant::now();
+                    let timeout = Duration::from_secs(5);
+                    let mut exit_status = None;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                exit_status = Some(status);
+                                break;
+                            }
+                            Ok(None) => {
+                                if start.elapsed() >= timeout {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    truncated = true;
+                                    warnings.push(
+                                        "lsof timed out after 5 seconds; results may be incomplete."
+                                            .to_string(),
+                                    );
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            Err(err) => {
+                                warnings.push(format!("Failed waiting for lsof: {err}"));
+                                break;
+                            }
+                        }
+                    }
+
+                    let stdout_str = stdout_thread.join().unwrap_or_default();
+                    let stderr_str = stderr_thread.join().unwrap_or_default();
+                    if let Some(st) = exit_status
+                        && !st.success()
+                        && stdout_str.is_empty()
+                        && !stderr_str.trim().is_empty()
+                    {
+                        warnings.push(format!("lsof: {}", stderr_str.trim()));
+                    }
+
+                    let parsed = parse_lsof_pcn(&stdout_str);
+                    let mut seen: HashSet<(u32, String)> = HashSet::new();
+                    let mut proc_cache: HashMap<u32, Option<(ProcessKey, String)>> = HashMap::new();
+                    for (pid, cmd_name, matched_path) in parsed {
+                        if !seen.insert((pid, matched_path.clone())) {
+                            continue;
+                        }
+                        let cached = proc_cache.entry(pid).or_insert_with(|| {
+                            MacCollector::read_process_key(pid as i32)
+                                .map(|(k, _, n)| (k, n.to_string()))
+                        });
+                        let (process_key, proc_name) = match cached {
+                            Some((k, n)) => {
+                                (Some(*k), if n.is_empty() { cmd_name } else { n.clone() })
+                            }
+                            None => (None, cmd_name),
+                        };
+                        entries.push(FileLockEntry {
+                            pid,
+                            process_name: proc_name,
+                            matched_path,
+                            app_type: "Process".to_string(),
+                            service_name: None,
+                            process_key,
+                        });
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!("Failed to invoke /usr/sbin/lsof: {err}"));
+                }
+            }
+        }
+
+        FileLockReport {
+            target_paths,
+            entries,
+            scanned_files,
+            truncated,
+            privilege_note,
+            warnings,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        FileLockReport {
+            target_paths: paths.iter().map(|p| p.display().to_string()).collect(),
+            entries: Vec::new(),
+            scanned_files: 0,
+            truncated: false,
+            privilege_note: None,
+            warnings: vec!["File lock scanning is unsupported on this platform.".into()],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4970,5 +5670,81 @@ Active Connections
         let (wday, mins) = local_weekday_and_minutes();
         assert!(wday < 7);
         assert!(mins < 24 * 60);
+    }
+
+    #[test]
+    fn parse_lsof_pcn_handles_spaces_special_chars_and_multiple_files() {
+        let sample = "\
+p1234\n\
+cCode Helper (Renderer)\n\
+n/Users/josh/My Project/file with spaces (1).lock\n\
+n/Users/josh/My Project/sub dir/data & log.sqlite\n\
+p5678\n\
+cdaemon-worker\n\
+n/tmp/app [v2].sock\n\
+";
+        let rows = parse_lsof_pcn(sample);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0],
+            (
+                1234,
+                "Code Helper (Renderer)".to_string(),
+                "/Users/josh/My Project/file with spaces (1).lock".to_string()
+            )
+        );
+        assert_eq!(
+            rows[1],
+            (
+                1234,
+                "Code Helper (Renderer)".to_string(),
+                "/Users/josh/My Project/sub dir/data & log.sqlite".to_string()
+            )
+        );
+        assert_eq!(
+            rows[2],
+            (
+                5678,
+                "daemon-worker".to_string(),
+                "/tmp/app [v2].sock".to_string()
+            )
+        );
+        assert!(parse_lsof_pcn("").is_empty());
+    }
+
+    #[test]
+    fn macos_ioreg_nvme_smart_temp_and_sensor_bridge_defaults_work() {
+        let ioreg_sample = "\
++-o AppleANS3CGv2Controller  <class AppleANS3CGv2Controller, id 0x10000058a, registered, active>
+  | {
+  |   \"Model Number\" = \"APPLE SSD AP0512Z\"
+  |   \"Temperature\" = 311
+  | }
++-o NS_01@1  <class IOEmbeddedNVMeBlockDevice, id 0x100000971, registered, active>
+  | {
+  |   \"Model Number\" = \"Samsung SSD 990 PRO\"
+  |   \"NVMe SMART Capable\" = Yes
+  |   \"SMART Data\" = <00380164 00040000>
+  | }
+";
+        let infos = parse_macos_ioreg_nvme_temps(ioreg_sample);
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].model.as_str(), "APPLE SSD AP0512Z");
+        let t0 = infos[0].temperature_celsius.expect("kelvin temp");
+        assert!((t0 - 37.85).abs() < 0.01);
+        assert_eq!(infos[1].model.as_str(), "Samsung SSD 990 PRO");
+        assert!(infos[1].smart_capable);
+        let t1 = infos[1].temperature_celsius.expect("smart data temp");
+        assert!((t1 - 38.85).abs() < 0.01);
+        assert_eq!(infos[1].wear_pct, Some(4));
+
+        set_sensor_bridge_config(SensorBridgeConfig::default());
+        let cfg = sensor_bridge_config();
+        assert!(!cfg.hwinfo_enabled);
+        assert!(!cfg.lhm_enabled);
+        assert_eq!(cfg.lhm_url, "http://127.0.0.1:8085/data.json");
+        let st = sensor_bridge_status();
+        assert!(st.active_source.is_none());
+        assert_eq!(st.sensor_count, 0);
     }
 }

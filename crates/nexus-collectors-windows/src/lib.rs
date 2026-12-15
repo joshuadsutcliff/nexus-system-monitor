@@ -1,17 +1,37 @@
+pub mod file_locks;
+pub mod hwinfo;
+pub mod ipc_pipe;
+pub mod smart;
+
 use compact_str::CompactString;
+pub use file_locks::find_file_locks_win32;
+pub use hwinfo::{
+    BridgeReadingKind, BridgeSensorReading, DEFAULT_LHM_URL, SensorBridgeConfig,
+    SensorBridgeStatus, sensor_bridge_config, sensor_bridge_readings, sensor_bridge_status,
+    set_sensor_bridge_config,
+};
+pub use ipc_pipe::{
+    WindowsIpcServerGuard, build_current_user_pipe_sddl, default_windows_ipc_pipe_name,
+    format_windows_ipc_pipe_name, spawn_windows_ipc_server, try_send_windows_ipc_command,
+    validate_windows_sid, windows_current_user_sid_string,
+};
 #[cfg(target_os = "windows")]
 use nexus_core::{
-    ClusterClockMetric, CoreTelemetry, DiskSnapshot, LogicalProcessorClass, MediaEngineBlockMetric,
-    MetricReading, NetworkSnapshot, ThermalSensorReading,
+    ClusterClockMetric, CoreTelemetry, DiskSnapshot, MediaEngineBlockMetric, MetricReading,
+    NetworkSnapshot, ThermalSensorReading,
 };
 use nexus_core::{
-    ConnectionProtocol, Metric, MetricProvenance, MetricQuality, NetworkConnectionEntry,
-    ProcessKey, ProcessSnapshot, ProviderHealth, ProviderHealthState, ServiceEntry,
-    ServiceStartType, ServiceState, SourceId, StartupItem, StartupItemType, SystemSnapshot,
-    TcpState, UnavailableReason, UnitTag, WifiBand, WifiNetworkEntry, WirelessScanReport,
-    repair_snapshot_coherence,
+    ConnectionProtocol, LogicalProcessorClass, Metric, MetricProvenance, MetricQuality,
+    NetworkConnectionEntry, PerfLevelCount, ProcessKey, ProcessSnapshot, ProviderHealth,
+    ProviderHealthState, ServiceEntry, ServiceStartType, ServiceState, SourceId, StartupItem,
+    StartupItemType, SystemSnapshot, TcpState, UnavailableReason, UnitTag, WifiBand,
+    WifiNetworkEntry, WirelessScanReport, repair_snapshot_coherence,
 };
 use parking_lot::Mutex;
+pub use smart::{
+    NvmeHealthLogSummary, WindowsDiskSmart, is_allowed_smart_driver_service, parse_nvme_health_log,
+    read_windows_disk_smart,
+};
 #[cfg(not(target_os = "windows"))]
 use std::collections::HashMap;
 #[cfg(target_os = "windows")]
@@ -78,6 +98,8 @@ struct WindowsCollectorInner {
     exited_procs: HashMap<ProcessKey, ProcessSnapshot>,
     prev_disks: HashMap<CompactString, PrevIoCounter>,
     prev_nets: HashMap<CompactString, PrevIoCounter>,
+    cached_smart: Vec<WindowsDiskSmart>,
+    last_smart_poll_ns: Option<u64>,
     #[cfg(target_os = "windows")]
     nvml: Option<win32::NvmlSession>,
     #[cfg(target_os = "windows")]
@@ -90,6 +112,10 @@ struct WindowsCollectorInner {
     pdh: Option<win32::PdhSession>,
     #[cfg(target_os = "windows")]
     pdh_probed: bool,
+    #[cfg(target_os = "windows")]
+    pcw_freq: Option<win32::PcwFreqSampler>,
+    #[cfg(target_os = "windows")]
+    pcw_freq_probed: bool,
 }
 
 /// Cross-platform Windows collector (`GetSystemTimes`, `GlobalMemoryStatusEx`, `NtQuerySystemInformation`, `CreateToolhelp32Snapshot`, NVML/DXGI/PDH, `GetIfTable2`, `IOCTL_DISK_PERFORMANCE`, SCM, `netsh wlan`).
@@ -116,6 +142,8 @@ impl WindowsCollector {
                 exited_procs: HashMap::new(),
                 prev_disks: HashMap::new(),
                 prev_nets: HashMap::new(),
+                cached_smart: Vec::new(),
+                last_smart_poll_ns: None,
                 #[cfg(target_os = "windows")]
                 nvml: None,
                 #[cfg(target_os = "windows")]
@@ -128,6 +156,10 @@ impl WindowsCollector {
                 pdh: None,
                 #[cfg(target_os = "windows")]
                 pdh_probed: false,
+                #[cfg(target_os = "windows")]
+                pcw_freq: None,
+                #[cfg(target_os = "windows")]
+                pcw_freq_probed: false,
             }),
         }
     }
@@ -724,6 +756,256 @@ impl WindowsCollector {
         }
         Some(celsius)
     }
+
+    /// Selects and converts Windows PDH `\Energy Meter(*)\Power` (milliwatts) into CPU package watts.
+    ///
+    /// Prefers explicit package rails (`RAPL_Package*_PKG*`), then generic `CPU`/`Package` rails
+    /// (excluding sub-rails like `PP0`/`PP1`/`DRAM`), then `_Total` only if no specific rail exists.
+    pub fn select_windows_rapl_package_watts<'a, I>(instances: I) -> Option<f64>
+    where
+        I: IntoIterator<Item = (&'a str, f64)>,
+    {
+        let mut pkg_sum_mw = 0.0f64;
+        let mut has_pkg_rail = false;
+        let mut cpu_sum_mw = 0.0f64;
+        let mut has_cpu_rail = false;
+        let mut total_mw: Option<f64> = None;
+
+        for (raw_name, val_mw) in instances {
+            if !val_mw.is_finite() || val_mw <= 0.0 {
+                continue;
+            }
+            let low = raw_name.trim().to_ascii_lowercase();
+            if low == "_total" {
+                total_mw = Some(val_mw);
+                continue;
+            }
+            if low.contains("rapl_package")
+                && (low.ends_with("_pkg")
+                    || low.contains("_pkg_")
+                    || (!low.contains("_pp0")
+                        && !low.contains("_pp1")
+                        && !low.contains("_dram")
+                        && !low.contains("_psys")))
+            {
+                pkg_sum_mw += val_mw;
+                has_pkg_rail = true;
+            } else if (low == "cpu" || low.contains("package"))
+                && !low.contains("dram")
+                && !low.contains("pp0")
+                && !low.contains("pp1")
+                && !low.contains("gpu")
+            {
+                cpu_sum_mw += val_mw;
+                has_cpu_rail = true;
+            }
+        }
+
+        let mw = if has_pkg_rail && pkg_sum_mw > 0.0 {
+            pkg_sum_mw
+        } else if has_cpu_rail && cpu_sum_mw > 0.0 {
+            cpu_sum_mw
+        } else if let Some(tot) = total_mw
+            && tot > 0.0
+        {
+            tot
+        } else {
+            return None;
+        };
+
+        let watts = mw / 1000.0;
+        (watts.is_finite() && watts > 0.0 && watts < 2000.0).then_some(watts)
+    }
+
+    /// Computes CPU frequency (MHz) from consecutive `Processor Information` counters 33 & 34.
+    pub fn compute_pcw_mhz_delta(prev: (u64, u64), cur: (u64, u64)) -> Option<f64> {
+        if cur.0 <= prev.0 || cur.1 <= prev.1 {
+            return None;
+        }
+        let d33 = (cur.0 - prev.0) as f64;
+        let d34 = (cur.1 - prev.1) as f64;
+        let mhz = d33 / d34;
+        (mhz.is_finite() && (200.0..=15_000.0).contains(&mhz)).then_some(mhz)
+    }
+}
+
+/// Physical core input descriptor for hybrid P/E/LP-E classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsCoreTopologyInput {
+    pub efficiency_class: u8,
+    pub cpuid_core_type: Option<u8>,
+    pub shares_l3_cache: bool,
+    pub logical_indices: Vec<u32>,
+}
+
+/// Classified Windows CPU topology across physical/logical cores and cache tiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsCpuTopologySummary {
+    pub physical_cores: u32,
+    pub logical_cores: u32,
+    pub p_cores: u32,
+    pub e_cores: u32,
+    pub lpe_cores: u32,
+    pub perf_levels: Vec<PerfLevelCount>,
+    pub logical_classes: HashMap<u32, LogicalProcessorClass>,
+    pub l2_cache_kb: u64,
+    pub l3_cache_kb: u64,
+}
+
+/// Classifies physical cores into P / E / LP-E tiers using `EfficiencyClass`, `CPUID.1A.0`
+/// (`0x40` = Core/P-core, `0x20` = Atom/E-core), and L3 cache membership.
+pub fn classify_windows_hybrid_cores(
+    cores: &[WindowsCoreTopologyInput],
+    has_l3_cache: bool,
+    l2_cache_kb: u64,
+    l3_cache_kb: u64,
+) -> WindowsCpuTopologySummary {
+    if cores.is_empty() {
+        return WindowsCpuTopologySummary {
+            physical_cores: 0,
+            logical_cores: 0,
+            p_cores: 0,
+            e_cores: 0,
+            lpe_cores: 0,
+            perf_levels: Vec::new(),
+            logical_classes: HashMap::new(),
+            l2_cache_kb,
+            l3_cache_kb,
+        };
+    }
+
+    let max_eff = cores.iter().map(|c| c.efficiency_class).max().unwrap_or(0);
+    let min_eff = cores.iter().map(|c| c.efficiency_class).min().unwrap_or(0);
+    let eff_uniform = max_eff == min_eff;
+
+    let has_cpuid_p = cores.iter().any(|c| c.cpuid_core_type == Some(0x40));
+    let has_cpuid_e = cores.iter().any(|c| c.cpuid_core_type == Some(0x20));
+    let use_cpuid = eff_uniform && has_cpuid_p && has_cpuid_e;
+    let is_hybrid = !eff_uniform || use_cpuid;
+
+    let mut p_phys = 0u32;
+    let mut p_log = 0u32;
+    let mut e_phys = 0u32;
+    let mut e_log = 0u32;
+    let mut lpe_phys = 0u32;
+    let mut lpe_log = 0u32;
+    let mut logical_classes = HashMap::new();
+    let mut total_log = 0u32;
+
+    for core in cores {
+        let log_n = core.logical_indices.len() as u32;
+        total_log = total_log.saturating_add(log_n);
+
+        let is_p = if !is_hybrid {
+            true
+        } else if !eff_uniform {
+            core.efficiency_class == max_eff
+        } else {
+            core.cpuid_core_type != Some(0x20)
+        };
+
+        let is_lpe = if is_p || !is_hybrid {
+            false
+        } else {
+            let distinct_lowest_tier =
+                !eff_uniform && max_eff >= min_eff + 2 && core.efficiency_class == min_eff;
+            distinct_lowest_tier || (has_l3_cache && !core.shares_l3_cache)
+        };
+
+        let class = if is_p {
+            p_phys = p_phys.saturating_add(1);
+            p_log = p_log.saturating_add(log_n);
+            LogicalProcessorClass::Performance
+        } else if is_lpe {
+            lpe_phys = lpe_phys.saturating_add(1);
+            lpe_log = lpe_log.saturating_add(log_n);
+            LogicalProcessorClass::Efficiency
+        } else {
+            e_phys = e_phys.saturating_add(1);
+            e_log = e_log.saturating_add(log_n);
+            LogicalProcessorClass::Efficiency
+        };
+
+        for &idx in &core.logical_indices {
+            logical_classes.insert(idx, class);
+        }
+    }
+
+    let mut perf_levels = Vec::new();
+    if is_hybrid {
+        if p_phys > 0 {
+            perf_levels.push(PerfLevelCount {
+                name: CompactString::const_new("Performance"),
+                physical_cores: p_phys,
+                logical_cores: p_log,
+            });
+        }
+        if e_phys > 0 {
+            perf_levels.push(PerfLevelCount {
+                name: CompactString::const_new("Efficiency"),
+                physical_cores: e_phys,
+                logical_cores: e_log,
+            });
+        }
+        if lpe_phys > 0 {
+            perf_levels.push(PerfLevelCount {
+                name: CompactString::const_new("LP-Efficiency"),
+                physical_cores: lpe_phys,
+                logical_cores: lpe_log,
+            });
+        }
+    }
+
+    WindowsCpuTopologySummary {
+        physical_cores: cores.len() as u32,
+        logical_cores: total_log,
+        p_cores: p_phys,
+        e_cores: e_phys.saturating_add(lpe_phys),
+        lpe_cores: lpe_phys,
+        perf_levels,
+        logical_classes,
+        l2_cache_kb,
+        l3_cache_kb,
+    }
+}
+
+/// Queries Windows hybrid CPU topology (`GetLogicalProcessorInformationEx` + `CPUID.1A.0` fallback).
+/// Returns `None` on non-Windows hosts or if Win32 topology enumeration fails.
+pub fn query_windows_cpu_topology() -> Option<WindowsCpuTopologySummary> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::cached_windows_cpu_topology().cloned()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Lists active TCP/UDP IPv4 and IPv6 connections natively via `GetExtendedTcpTable` / `GetExtendedUdpTable`.
+/// Returns an empty vector on non-Windows hosts.
+pub fn list_windows_network_connections() -> Vec<NetworkConnectionEntry> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::list_network_connections_win32()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Lists Windows services natively via Win32 Service Control Manager (`OpenSCManagerW` + `EnumServicesStatusExW`).
+/// Returns an empty vector on non-Windows hosts.
+pub fn list_windows_services() -> Vec<ServiceEntry> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::list_services_win32()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
 }
 
 /// Reads a PID-reuse-safe `ProcessKey(pid, creation_token_us, None)`, `ppid`, and `name` on Windows.
@@ -739,16 +1021,144 @@ pub fn read_process_key(pid: i32) -> Option<(ProcessKey, i32, CompactString)> {
     }
 }
 
+/// Maps a Unix nice value (`-20..=20`) to `(win32_priority_class, label)`.
+pub const fn nice_to_win32_priority_class(nice_value: i32) -> (u32, &'static str) {
+    if nice_value <= -18 {
+        (0x0000_0100, "Realtime")
+    } else if nice_value <= -10 {
+        (0x0000_0080, "High")
+    } else if nice_value <= -1 {
+        (0x0000_8000, "Above Normal")
+    } else if nice_value <= 4 {
+        (0x0000_0020, "Normal")
+    } else if nice_value <= 14 {
+        (0x0000_4000, "Below Normal")
+    } else {
+        (0x0000_0040, "Idle")
+    }
+}
+
+/// Maps a Win32 priority class constant to a human-readable label.
+pub const fn win32_priority_class_name(priority_class: u32) -> &'static str {
+    match priority_class {
+        0x0000_0100 => "Realtime",
+        0x0000_0080 => "High",
+        0x0000_8000 => "Above Normal",
+        0x0000_0020 => "Normal",
+        0x0000_4000 => "Below Normal",
+        0x0000_0040 => "Idle",
+        _ => "Unknown",
+    }
+}
+
+/// Builds a `usize` CPU affinity bitmask from 0-based core indices, rejecting empty or out-of-range lists.
+pub fn build_affinity_bitmask(cores: &[usize], max_bits: u32) -> Result<usize, String> {
+    if cores.is_empty() {
+        return Err("EINVAL: CPU core list cannot be empty".to_string());
+    }
+    let limit = max_bits.min(usize::BITS) as usize;
+    let mut mask: usize = 0;
+    for &core in cores {
+        if core >= limit {
+            return Err(format!(
+                "EINVAL: CPU core index {core} is out of range (0..{limit})"
+            ));
+        }
+        mask |= 1usize << core;
+    }
+    if mask == 0 {
+        return Err("EINVAL: affinity bitmask cannot be zero".to_string());
+    }
+    Ok(mask)
+}
+
+/// Sets process scheduling priority on Windows via `SetPriorityClass` and reads back `GetPriorityClass`.
+pub fn set_process_priority_win32(pid: u32, nice_value: i32) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_process_priority_win32(pid, nice_value)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pid, nice_value);
+        Err("ENOTSUP: Windows priority control is unavailable on this host".to_string())
+    }
+}
+
+/// Toggles Windows EcoQoS (`ProcessPowerThrottling`) paired with `IDLE_PRIORITY_CLASS` / `NORMAL_PRIORITY_CLASS`.
+pub fn set_efficiency_mode_win32(pid: u32, enabled: bool) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_efficiency_mode_win32(pid, enabled)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pid, enabled);
+        Err("ENOTSUP: Windows Efficiency Mode is unavailable on this host".to_string())
+    }
+}
+
+/// Sets CPU affinity on Windows via `SetProcessAffinityMask`.
+pub fn set_process_affinity_win32(pid: u32, cores: &[usize]) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::set_process_affinity_win32(pid, cores)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pid, cores);
+        Err("ENOTSUP: Windows CPU affinity is unavailable on this host".to_string())
+    }
+}
+
+/// Reads current CPU affinity core indices on Windows via `GetProcessAffinityMask`.
+pub fn get_process_affinity_win32(pid: u32) -> Option<Vec<usize>> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::get_process_affinity_win32(pid)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Terminates a Windows process via `OpenProcess(PROCESS_TERMINATE, ...)` + `TerminateProcess`.
+pub fn terminate_process_win32(pid: u32, force: bool) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::terminate_process_win32(pid, force)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (pid, force);
+        Err("ENOTSUP: Windows process termination is unavailable on this host".to_string())
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[allow(clippy::upper_case_acronyms)]
 mod win32 {
     use super::*;
     use std::ffi::{c_char, c_int, c_uint, c_void};
     use std::mem::size_of;
+    use std::net::Ipv6Addr;
     use std::path::PathBuf;
     use std::ptr;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, HDEVINFO, SP_DEVINFO_DATA, SPDRP_HARDWAREID,
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+        SetupDiGetDevicePropertyW, SetupDiGetDeviceRegistryPropertyW,
+    };
+    use windows_sys::Win32::Devices::Properties::DEVPKEY_Device_PowerData;
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
+        FreeMibTable, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable2, MIB_IF_TABLE2,
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
+        MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -757,22 +1167,59 @@ mod win32 {
     use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
     use windows_sys::Win32::System::Performance::{
         PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
-        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-        PdhOpenQueryW,
+        PERF_COUNTER_DATA, PERF_COUNTER_HEADER, PERF_COUNTER_IDENTIFIER, PERF_DATA_HEADER,
+        PERF_SINGLE_COUNTER, PERF_WILDCARD_COUNTER, PdhAddEnglishCounterW, PdhCloseQuery,
+        PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW, PerfAddCounters,
+        PerfCloseQueryHandle, PerfOpenQueryHandle, PerfQueryCounterData,
     };
-    use windows_sys::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
+    use windows_sys::Win32::System::Power::{
+        CM_POWER_DATA, CallNtPowerInformation, PowerDeviceD0, PowerDeviceD1, PowerDeviceD2,
+        PowerDeviceD3, ProcessorInformation,
+    };
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
-    use windows_sys::Win32::System::Threading::{GetProcessIoCounters, IO_COUNTERS};
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
+        OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SC_ENUM_PROCESS_INFO, SC_HANDLE,
+        SC_MANAGER_ENUMERATE_SERVICE, SERVICE_AUTO_START, SERVICE_BOOT_START,
+        SERVICE_CONTINUE_PENDING, SERVICE_DEMAND_START, SERVICE_DISABLED, SERVICE_PAUSE_PENDING,
+        SERVICE_PAUSED, SERVICE_QUERY_CONFIG, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATE_ALL, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_SYSTEM_START,
+        SERVICE_WIN32,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationCache, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, GetPriorityClass, GetProcessAffinityMask, GetProcessIoCounters,
+        IDLE_PRIORITY_CLASS, IO_COUNTERS, NORMAL_PRIORITY_CLASS,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
+        ProcessPowerThrottling, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation,
+        SetThreadGroupAffinity, TerminateProcess,
+    };
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_RAMDISK: u32 = 6;
     const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION_CLASS: u32 = 8;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct PROCESS_BASIC_INFORMATION {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: isize,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -900,6 +1347,286 @@ mod win32 {
             system_information_length: u32,
             return_length: *mut u32,
         ) -> i32;
+        fn NtQueryInformationProcess(
+            process_handle: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    fn format_win32_error(err: u32, op: &str, open_pid: bool) -> String {
+        if err == ERROR_ACCESS_DENIED {
+            format!("EPERM: {op} access denied (Win32 error {err})")
+        } else if err == ERROR_INVALID_PARAMETER && open_pid {
+            format!("ESRCH: {op} process not found (Win32 error {err})")
+        } else if err == ERROR_INVALID_PARAMETER {
+            format!("EINVAL: {op} invalid parameter (Win32 error {err})")
+        } else {
+            format!("{op} failed (Win32 error {err})")
+        }
+    }
+
+    pub(super) fn set_process_priority_win32(pid: u32, nice_value: i32) -> Result<String, String> {
+        if pid == 0 {
+            return Err("EPERM: cannot modify PID 0".to_string());
+        }
+        // SAFETY: Opens target process with set-information + query-limited rights.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format_win32_error(err, "OpenProcess", true));
+        }
+        let _guard = HandleGuard(handle);
+
+        let (target_class, target_label) = super::nice_to_win32_priority_class(nice_value);
+        if unsafe { SetPriorityClass(handle, target_class) } == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format_win32_error(err, "SetPriorityClass", false));
+        }
+        let actual_class = unsafe { GetPriorityClass(handle) };
+        if actual_class != 0 {
+            Ok(super::win32_priority_class_name(actual_class).to_string())
+        } else {
+            Ok(target_label.to_string())
+        }
+    }
+
+    pub(super) fn set_efficiency_mode_win32(pid: u32, enabled: bool) -> Result<String, String> {
+        if pid == 0 {
+            return Err("EPERM: cannot modify PID 0".to_string());
+        }
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format_win32_error(err, "OpenProcess", true));
+        }
+        let _guard = HandleGuard(handle);
+
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: if enabled {
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            } else {
+                0
+            },
+        };
+        if unsafe {
+            SetProcessInformation(
+                handle,
+                ProcessPowerThrottling,
+                (&raw const state).cast::<c_void>(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        } == 0
+        {
+            let err = unsafe { GetLastError() };
+            return Err(format_win32_error(
+                err,
+                "SetProcessInformation(EcoQoS)",
+                false,
+            ));
+        }
+
+        if enabled {
+            let _ = unsafe { SetPriorityClass(handle, IDLE_PRIORITY_CLASS) };
+        } else {
+            let cur = unsafe { GetPriorityClass(handle) };
+            if cur == IDLE_PRIORITY_CLASS {
+                let _ = unsafe { SetPriorityClass(handle, NORMAL_PRIORITY_CLASS) };
+            }
+        }
+
+        let actual_class = unsafe { GetPriorityClass(handle) };
+        let class_name = if actual_class != 0 {
+            super::win32_priority_class_name(actual_class)
+        } else if enabled {
+            "Idle"
+        } else {
+            "Normal"
+        };
+        if enabled {
+            Ok(format!("EcoQoS ON ({class_name})"))
+        } else {
+            Ok(format!("EcoQoS OFF ({class_name})"))
+        }
+    }
+
+    pub(super) fn set_process_affinity_win32(pid: u32, cores: &[usize]) -> Result<String, String> {
+        if pid == 0 {
+            return Err("EPERM: cannot modify PID 0".to_string());
+        }
+        let mask = super::build_affinity_bitmask(cores, usize::BITS)?;
+        let handle = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format_win32_error(err, "OpenProcess", true));
+        }
+        let _guard = HandleGuard(handle);
+
+        if unsafe { SetProcessAffinityMask(handle, mask) } == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format_win32_error(err, "SetProcessAffinityMask", false));
+        }
+        Ok(format!("Affinity mask 0x{mask:X}"))
+    }
+
+    pub(super) fn get_process_affinity_win32(pid: u32) -> Option<Vec<usize>> {
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let _guard = HandleGuard(handle);
+        let mut proc_mask: usize = 0;
+        let mut sys_mask: usize = 0;
+        if unsafe { GetProcessAffinityMask(handle, &raw mut proc_mask, &raw mut sys_mask) } == 0 {
+            return None;
+        }
+        let mut cpus = Vec::new();
+        for bit in 0..(usize::BITS as usize) {
+            if (proc_mask & (1usize << bit)) != 0 {
+                cpus.push(bit);
+            }
+        }
+        if cpus.is_empty() { None } else { Some(cpus) }
+    }
+
+    pub(super) fn terminate_process_win32(pid: u32, force: bool) -> Result<String, String> {
+        if pid == 0 {
+            return Err("EPERM: cannot terminate PID 0".to_string());
+        }
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format_win32_error(err, "OpenProcess", true));
+        }
+        let _guard = HandleGuard(handle);
+
+        if unsafe { TerminateProcess(handle, 1) } == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format_win32_error(err, "TerminateProcess", false));
+        }
+        Ok(if force {
+            "Terminated (forced)".to_string()
+        } else {
+            "Terminated".to_string()
+        })
+    }
+
+    struct DevInfoGuard(HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != -1 {
+                unsafe {
+                    let _ = SetupDiDestroyDeviceInfoList(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn is_nvidia_gpu_awake_d0() -> bool {
+        let display_guid = GUID_DEVCLASS_DISPLAY;
+        let hdevinfo = unsafe {
+            SetupDiGetClassDevsW(
+                &raw const display_guid,
+                ptr::null(),
+                ptr::null_mut(),
+                DIGCF_PRESENT,
+            )
+        };
+        if hdevinfo == 0 || hdevinfo == -1 {
+            return true;
+        }
+        let _guard = DevInfoGuard(hdevinfo);
+
+        let power_pkey = DEVPKEY_Device_PowerData;
+        let mut saw_sleeping_nvidia = false;
+        let mut index: u32 = 0;
+        loop {
+            let mut devinfo = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ClassGuid: windows_sys::core::GUID::from_u128(0),
+                DevInst: 0,
+                Reserved: 0,
+            };
+            if unsafe { SetupDiEnumDeviceInfo(hdevinfo, index, &raw mut devinfo) } == 0 {
+                break;
+            }
+            index += 1;
+
+            let mut hw_buf = [0u8; 2048];
+            let mut req_size: u32 = 0;
+            let got_hw = unsafe {
+                SetupDiGetDeviceRegistryPropertyW(
+                    hdevinfo,
+                    &raw const devinfo,
+                    SPDRP_HARDWAREID,
+                    ptr::null_mut(),
+                    hw_buf.as_mut_ptr(),
+                    hw_buf.len() as u32,
+                    &raw mut req_size,
+                )
+            };
+            if got_hw == 0 {
+                continue;
+            }
+            let byte_len = (req_size as usize).min(hw_buf.len()) & !1;
+            let u16_slice: Vec<u16> = hw_buf[..byte_len]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let hw_id = String::from_utf16_lossy(&u16_slice).to_ascii_uppercase();
+            if !hw_id.contains("VEN_10DE") {
+                continue;
+            }
+
+            let mut prop_type: u32 = 0;
+            let mut power_data = CM_POWER_DATA::default();
+            let mut power_req_size: u32 = 0;
+            let got_power = unsafe {
+                SetupDiGetDevicePropertyW(
+                    hdevinfo,
+                    &raw const devinfo,
+                    &raw const power_pkey,
+                    &raw mut prop_type,
+                    (&raw mut power_data).cast::<u8>(),
+                    size_of::<CM_POWER_DATA>() as u32,
+                    &raw mut power_req_size,
+                    0,
+                )
+            };
+            if got_power == 0 {
+                continue;
+            }
+            let state = power_data.PD_MostRecentPowerState;
+            if state == PowerDeviceD0 {
+                return true;
+            }
+            if state == PowerDeviceD1 || state == PowerDeviceD2 || state == PowerDeviceD3 {
+                saw_sleeping_nvidia = true;
+            }
+        }
+
+        !saw_sleeping_nvidia
     }
 
     pub(super) fn trim_working_set() {
@@ -1407,7 +2134,7 @@ mod win32 {
     }
 
     // -------------------------------------------------------------------------
-    // Persistent PDH Session (`pdh.dll`) for Disk Rates, GPU Engine/VRAM Fallback & Thermal Zones
+    // Persistent PDH Session (`pdh.dll`) for Disk Rates, GPU Engine/VRAM Fallback & RAPL Energy Meter
     // -------------------------------------------------------------------------
     pub(super) struct PdhSession {
         query: PDH_HQUERY,
@@ -1417,7 +2144,7 @@ mod win32 {
         c_disk_write_ops: Option<PDH_HCOUNTER>,
         c_gpu_engine: Option<PDH_HCOUNTER>,
         c_gpu_vram_used: Option<PDH_HCOUNTER>,
-        c_thermal_temp: Option<PDH_HCOUNTER>,
+        pub(super) c_energy_power: Option<PDH_HCOUNTER>,
         primed: bool,
         scratch_buf: Vec<u64>,
     }
@@ -1440,7 +2167,7 @@ mod win32 {
         pub disk_rates: HashMap<CompactString, (f64, f64, f64, f64)>,
         pub gpu_engines: Option<GpuEngineBreakdown>,
         pub gpu_dedicated_vram_used_bytes: Option<f64>,
-        pub thermal_zones: Vec<(CompactString, f64)>,
+        pub rapl_package_watts: Option<f64>,
     }
 
     impl PdhSession {
@@ -1476,7 +2203,7 @@ mod win32 {
                 } else {
                     None
                 };
-                let c_thermal_temp = add_counter("\\Thermal Zone Information(*)\\Temperature");
+                let c_energy_power = add_counter("\\Energy Meter(*)\\Power");
 
                 // Prime baseline sample for rate counters
                 let _ = PdhCollectQueryData(query);
@@ -1489,7 +2216,7 @@ mod win32 {
                     c_disk_write_ops,
                     c_gpu_engine,
                     c_gpu_vram_used,
-                    c_thermal_temp,
+                    c_energy_power,
                     primed: false,
                     scratch_buf: Vec::with_capacity(2048),
                 })
@@ -1621,20 +2348,13 @@ mod win32 {
                 }
             }
 
-            if let Some(hc) = self.c_thermal_temp {
-                for (inst, val) in self.read_counter_array(hc) {
-                    if let Some(c) = WindowsCollector::acpi_kelvin_to_valid_celsius(val) {
-                        let clean = inst
-                            .trim_start_matches("\\_TZ.")
-                            .trim_start_matches("\\_SB.")
-                            .trim();
-                        let label = if clean.is_empty() {
-                            CompactString::const_new("ACPI Thermal Zone")
-                        } else {
-                            CompactString::from(format!("ACPI Thermal ({clean})"))
-                        };
-                        res.thermal_zones.push((label, c));
-                    }
+            if let Some(hc) = self.c_energy_power {
+                let arr = self.read_counter_array(hc);
+                if !arr.is_empty() {
+                    let pairs: Vec<(&str, f64)> =
+                        arr.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+                    res.rapl_package_watts =
+                        WindowsCollector::select_windows_rapl_package_watts(pairs);
                 }
             }
 
@@ -1718,12 +2438,806 @@ mod win32 {
         None
     }
 
+    // -------------------------------------------------------------------------
+    // PCW / PerfLib V2 CPU Frequency (`Processor Information` counters 33 & 34)
+    // -------------------------------------------------------------------------
+    const PROCESSOR_INFO_GUID: windows_sys::core::GUID =
+        windows_sys::core::GUID::from_u128(0xB4FC_721A_0378_476F_89BA_A5A7_9F81_0B36);
+
+    #[repr(C, align(8))]
+    struct PerfCounterIdentTotal {
+        header: PERF_COUNTER_IDENTIFIER,
+        instance: [u16; 8],
+    }
+
+    pub(super) struct PcwFreqSampler {
+        query: windows_sys::Win32::Foundation::HANDLE,
+        prev_sample: Option<(u64, u64)>,
+        buf: Vec<u64>,
+    }
+
+    // SAFETY: `PcwFreqSampler` owns a Win32 PerfLib query handle accessed exclusively under `WindowsCollector::inner`.
+    unsafe impl Send for PcwFreqSampler {}
+
+    impl Drop for PcwFreqSampler {
+        fn drop(&mut self) {
+            if !self.query.is_null() {
+                // SAFETY: `self.query` was opened by `PerfOpenQueryHandle`.
+                unsafe {
+                    let _ = PerfCloseQueryHandle(self.query);
+                }
+            }
+        }
+    }
+
+    impl PcwFreqSampler {
+        pub(super) fn try_open() -> Option<Self> {
+            let mut query: windows_sys::Win32::Foundation::HANDLE = ptr::null_mut();
+            // SAFETY: Opens local PerfLib V2 query handle (backed by kernelbase PCW).
+            if unsafe { PerfOpenQueryHandle(ptr::null(), &raw mut query) } != 0 || query.is_null() {
+                return None;
+            }
+
+            let make_ident = |counter_id: u32| PerfCounterIdentTotal {
+                header: PERF_COUNTER_IDENTIFIER {
+                    CounterSetGuid: PROCESSOR_INFO_GUID,
+                    Status: 0,
+                    Size: size_of::<PerfCounterIdentTotal>() as u32,
+                    CounterId: counter_id,
+                    InstanceId: PERF_WILDCARD_COUNTER,
+                    Index: 0,
+                    Reserved: 0,
+                },
+                instance: [
+                    b'_' as u16,
+                    b'T' as u16,
+                    b'o' as u16,
+                    b't' as u16,
+                    b'a' as u16,
+                    b'l' as u16,
+                    0,
+                    0,
+                ],
+            };
+            let mut idents = [make_ident(33), make_ident(34)];
+            let total_bytes = (idents.len() * size_of::<PerfCounterIdentTotal>()) as u32;
+            // SAFETY: `idents` is 8-byte aligned and contiguous for `total_bytes`.
+            let add_rc = unsafe {
+                PerfAddCounters(
+                    query,
+                    idents.as_mut_ptr().cast::<PERF_COUNTER_IDENTIFIER>(),
+                    total_bytes,
+                )
+            };
+            if add_rc != 0 || idents[0].header.Status != 0 || idents[1].header.Status != 0 {
+                unsafe {
+                    let _ = PerfCloseQueryHandle(query);
+                }
+                return None;
+            }
+
+            let mut sampler = Self {
+                query,
+                prev_sample: None,
+                buf: vec![0u64; 128],
+            };
+            let _ = sampler.sample_mhz();
+            Some(sampler)
+        }
+
+        pub(super) fn sample_mhz(&mut self) -> Option<f64> {
+            const ERROR_NOT_ENOUGH_MEMORY_U32: u32 = 8;
+            let mut actual = 0u32;
+            for _ in 0..2 {
+                let byte_cap = (self.buf.len() * size_of::<u64>()) as u32;
+                // SAFETY: `self.buf` is 8-byte aligned (`Vec<u64>`) for `PERF_DATA_HEADER`.
+                let rc = unsafe {
+                    PerfQueryCounterData(
+                        self.query,
+                        self.buf.as_mut_ptr().cast::<PERF_DATA_HEADER>(),
+                        byte_cap,
+                        &raw mut actual,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                if rc == ERROR_NOT_ENOUGH_MEMORY_U32 && actual > byte_cap && actual <= 65_536 {
+                    self.buf
+                        .resize((actual as usize).div_ceil(size_of::<u64>()), 0);
+                    continue;
+                }
+                return None;
+            }
+
+            let bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    self.buf.as_ptr().cast::<u8>(),
+                    self.buf.len() * size_of::<u64>(),
+                )
+            };
+            if bytes.len() < size_of::<PERF_DATA_HEADER>() {
+                return None;
+            }
+            let hdr = unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<PERF_DATA_HEADER>()) };
+            let total_size = (hdr.dwTotalSize as usize).min(bytes.len());
+            if hdr.dwNumCounters < 2 || total_size < size_of::<PERF_DATA_HEADER>() {
+                return None;
+            }
+
+            let mut vals = [0u64; 2];
+            let mut offset = size_of::<PERF_DATA_HEADER>();
+            for slot in &mut vals {
+                if offset + size_of::<PERF_COUNTER_HEADER>() > total_size {
+                    return None;
+                }
+                let ch = unsafe {
+                    ptr::read_unaligned(bytes[offset..].as_ptr().cast::<PERF_COUNTER_HEADER>())
+                };
+                if ch.dwStatus != 0
+                    || ch.dwType != PERF_SINGLE_COUNTER
+                    || (ch.dwSize as usize)
+                        < size_of::<PERF_COUNTER_HEADER>() + size_of::<PERF_COUNTER_DATA>()
+                {
+                    return None;
+                }
+                let next_offset = offset.checked_add(ch.dwSize as usize)?;
+                if next_offset > total_size {
+                    return None;
+                }
+                let data_off = offset + size_of::<PERF_COUNTER_HEADER>();
+                let cd = unsafe {
+                    ptr::read_unaligned(bytes[data_off..].as_ptr().cast::<PERF_COUNTER_DATA>())
+                };
+                let val_off = data_off + size_of::<PERF_COUNTER_DATA>();
+                if cd.dwDataSize == 8 && val_off + 8 <= next_offset {
+                    *slot = u64::from_le_bytes(bytes[val_off..val_off + 8].try_into().ok()?);
+                } else if cd.dwDataSize == 4 && val_off + 4 <= next_offset {
+                    *slot = u64::from(u32::from_le_bytes(
+                        bytes[val_off..val_off + 4].try_into().ok()?,
+                    ));
+                } else {
+                    return None;
+                }
+                offset = next_offset;
+            }
+
+            let cur = (vals[0], vals[1]);
+            let prev = self.prev_sample.replace(cur)?;
+            WindowsCollector::compute_pcw_mhz_delta(prev, cur)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Hybrid CPU Topology (`GetLogicalProcessorInformationEx` + `CPUID.1A.0`)
+    // -------------------------------------------------------------------------
+    #[cfg(target_arch = "x86_64")]
+    fn probe_cpuid_hybrid_core_types(
+        group_masks: &[Vec<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY>],
+    ) -> Vec<Option<u8>> {
+        let leaf0 = std::arch::x86_64::__cpuid_count(0, 0);
+        if leaf0.eax < 0x1A {
+            return vec![None; group_masks.len()];
+        }
+        let leaf7 = std::arch::x86_64::__cpuid_count(7, 0);
+        if (leaf7.edx & (1 << 15)) == 0 {
+            return vec![None; group_masks.len()];
+        }
+
+        let thread = unsafe { GetCurrentThread() };
+        let mut out = Vec::with_capacity(group_masks.len());
+        for masks in group_masks {
+            let Some(first_mask) = masks.first().copied() else {
+                out.push(None);
+                continue;
+            };
+            let bit = first_mask.Mask.trailing_zeros();
+            if bit >= usize::BITS {
+                out.push(None);
+                continue;
+            }
+            let target = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY {
+                Mask: 1usize << bit,
+                Group: first_mask.Group,
+                Reserved: [0; 3],
+            };
+            let mut prev = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY::default();
+            if unsafe { SetThreadGroupAffinity(thread, &raw const target, &raw mut prev) } != 0 {
+                let leaf1a = std::arch::x86_64::__cpuid_count(0x1A, 0);
+                unsafe {
+                    let _ = SetThreadGroupAffinity(thread, &raw const prev, ptr::null_mut());
+                }
+                let core_type = ((leaf1a.eax >> 24) & 0xFF) as u8;
+                out.push(Some(core_type));
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn probe_cpuid_hybrid_core_types(
+        group_masks: &[Vec<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY>],
+    ) -> Vec<Option<u8>> {
+        vec![None; group_masks.len()]
+    }
+
+    fn query_windows_cpu_topology_uncached() -> Option<WindowsCpuTopologySummary> {
+        let mut proc_len = 0u32;
+        unsafe {
+            let _ = GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                ptr::null_mut(),
+                &raw mut proc_len,
+            );
+        }
+        if proc_len == 0 || proc_len > 262_144 {
+            return None;
+        }
+        let mut proc_buf = vec![0u64; (proc_len as usize).div_ceil(size_of::<u64>())];
+        if unsafe {
+            GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                proc_buf
+                    .as_mut_ptr()
+                    .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+                &raw mut proc_len,
+            )
+        } == 0
+        {
+            return None;
+        }
+
+        let mut l2_kb = 0u64;
+        let mut l3_kb = 0u64;
+        let mut l3_cpus: HashSet<(u16, u32)> = HashSet::new();
+        let mut has_l3 = false;
+
+        let mut cache_len = 0u32;
+        unsafe {
+            let _ = GetLogicalProcessorInformationEx(
+                RelationCache,
+                ptr::null_mut(),
+                &raw mut cache_len,
+            );
+        }
+        if cache_len > 0 && cache_len <= 262_144 {
+            let mut cache_buf = vec![0u64; (cache_len as usize).div_ceil(size_of::<u64>())];
+            if unsafe {
+                GetLogicalProcessorInformationEx(
+                    RelationCache,
+                    cache_buf
+                        .as_mut_ptr()
+                        .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+                    &raw mut cache_len,
+                )
+            } != 0
+            {
+                let cbytes = unsafe {
+                    std::slice::from_raw_parts(cache_buf.as_ptr().cast::<u8>(), cache_len as usize)
+                };
+                let mut off = 0usize;
+                while off + 8 <= cbytes.len() {
+                    let item = unsafe {
+                        ptr::read_unaligned(
+                            cbytes[off..]
+                                .as_ptr()
+                                .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+                        )
+                    };
+                    let sz = item.Size as usize;
+                    if sz < 8 || off + sz > cbytes.len() {
+                        break;
+                    }
+                    if item.Relationship == RelationCache {
+                        let cache = unsafe { item.Anonymous.Cache };
+                        let kb = u64::from(cache.CacheSize) / 1024;
+                        if cache.Level == 2 {
+                            l2_kb = l2_kb.max(kb);
+                        } else if cache.Level == 3 {
+                            has_l3 = true;
+                            l3_kb = l3_kb.max(kb);
+                            let gcount = cache.GroupCount.max(1) as usize;
+                            let masks_off = off
+                                + core::mem::offset_of!(
+                                    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+                                    Anonymous
+                                )
+                                + core::mem::offset_of!(
+                                    windows_sys::Win32::System::SystemInformation::CACHE_RELATIONSHIP,
+                                    Anonymous
+                                );
+                            let ga_sz = size_of::<
+                                windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+                            >();
+                            for g in 0..gcount {
+                                if masks_off + (g + 1) * ga_sz <= off + sz {
+                                    let ga = unsafe {
+                                        ptr::read_unaligned(
+                                            cbytes[masks_off + g * ga_sz..]
+                                                .as_ptr()
+                                                .cast::<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY>(),
+                                        )
+                                    };
+                                    let mut m = ga.Mask;
+                                    while m != 0 {
+                                        let bit = m.trailing_zeros();
+                                        l3_cpus.insert((ga.Group, bit));
+                                        m &= m - 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    off += sz;
+                }
+            }
+        }
+
+        let pbytes = unsafe {
+            std::slice::from_raw_parts(proc_buf.as_ptr().cast::<u8>(), proc_len as usize)
+        };
+        let mut raw_cores = Vec::new();
+        let mut raw_masks = Vec::new();
+        let mut off = 0usize;
+        while off + 8 <= pbytes.len() {
+            let item = unsafe {
+                ptr::read_unaligned(
+                    pbytes[off..]
+                        .as_ptr()
+                        .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+                )
+            };
+            let sz = item.Size as usize;
+            if sz < 8 || off + sz > pbytes.len() {
+                break;
+            }
+            if item.Relationship == RelationProcessorCore {
+                let proc_rel = unsafe { item.Anonymous.Processor };
+                let gcount = proc_rel.GroupCount.max(1) as usize;
+                let masks_off = off + 32;
+                let ga_sz =
+                    size_of::<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY>();
+                let mut ga_list = Vec::with_capacity(gcount);
+                let mut logical_indices = Vec::new();
+                let mut shares_l3 = false;
+                for g in 0..gcount {
+                    if masks_off + (g + 1) * ga_sz <= off + sz {
+                        let ga = unsafe {
+                            ptr::read_unaligned(
+                                pbytes[masks_off + g * ga_sz..]
+                                    .as_ptr()
+                                    .cast::<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY>(),
+                            )
+                        };
+                        let mut m = ga.Mask;
+                        while m != 0 {
+                            let bit = m.trailing_zeros();
+                            if l3_cpus.contains(&(ga.Group, bit)) {
+                                shares_l3 = true;
+                            }
+                            let seq_idx = u32::from(ga.Group) * 64 + bit;
+                            logical_indices.push(seq_idx);
+                            m &= m - 1;
+                        }
+                        ga_list.push(ga);
+                    }
+                }
+                raw_cores.push((proc_rel.EfficiencyClass, shares_l3, logical_indices));
+                raw_masks.push(ga_list);
+            }
+            off += sz;
+        }
+
+        if raw_cores.is_empty() {
+            return None;
+        }
+        let max_eff = raw_cores.iter().map(|c| c.0).max().unwrap_or(0);
+        let min_eff = raw_cores.iter().map(|c| c.0).min().unwrap_or(0);
+        let cpuid_types = if max_eff == min_eff {
+            probe_cpuid_hybrid_core_types(&raw_masks)
+        } else {
+            vec![None; raw_cores.len()]
+        };
+
+        let inputs: Vec<WindowsCoreTopologyInput> = raw_cores
+            .into_iter()
+            .zip(cpuid_types)
+            .map(|((eff, l3, idxs), cpuid_ty)| WindowsCoreTopologyInput {
+                efficiency_class: eff,
+                cpuid_core_type: cpuid_ty,
+                shares_l3_cache: l3,
+                logical_indices: idxs,
+            })
+            .collect();
+
+        Some(classify_windows_hybrid_cores(&inputs, has_l3, l2_kb, l3_kb))
+    }
+
+    pub(super) fn cached_windows_cpu_topology() -> Option<&'static WindowsCpuTopologySummary> {
+        static TOPO: OnceLock<Option<WindowsCpuTopologySummary>> = OnceLock::new();
+        TOPO.get_or_init(query_windows_cpu_topology_uncached)
+            .as_ref()
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Win32 Connections (`GetExtendedTcpTable` / `GetExtendedUdpTable`)
+    // -------------------------------------------------------------------------
+    pub(super) fn list_network_connections_win32() -> Vec<NetworkConnectionEntry> {
+        const AF_INET_U32: u32 = 2;
+        const AF_INET6_U32: u32 = 23;
+        let mut out = Vec::new();
+
+        let query_tcp = |af: u32| -> Option<Vec<u8>> {
+            let mut size = 0u32;
+            unsafe {
+                let _ = GetExtendedTcpTable(
+                    ptr::null_mut(),
+                    &raw mut size,
+                    0,
+                    af,
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                );
+            }
+            if size == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            for _ in 0..3 {
+                let mut cur_sz = buf.len() as u32;
+                let rc = unsafe {
+                    GetExtendedTcpTable(
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        &raw mut cur_sz,
+                        0,
+                        af,
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    )
+                };
+                if rc == 0 {
+                    buf.truncate(cur_sz as usize);
+                    return Some(buf);
+                }
+                if rc == ERROR_INSUFFICIENT_BUFFER
+                    && cur_sz > buf.len() as u32
+                    && cur_sz <= 16_777_216
+                {
+                    buf.resize(cur_sz as usize, 0);
+                    continue;
+                }
+                break;
+            }
+            None
+        };
+
+        let query_udp = |af: u32| -> Option<Vec<u8>> {
+            let mut size = 0u32;
+            unsafe {
+                let _ = GetExtendedUdpTable(
+                    ptr::null_mut(),
+                    &raw mut size,
+                    0,
+                    af,
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                );
+            }
+            if size == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            for _ in 0..3 {
+                let mut cur_sz = buf.len() as u32;
+                let rc = unsafe {
+                    GetExtendedUdpTable(
+                        buf.as_mut_ptr().cast::<c_void>(),
+                        &raw mut cur_sz,
+                        0,
+                        af,
+                        UDP_TABLE_OWNER_PID,
+                        0,
+                    )
+                };
+                if rc == 0 {
+                    buf.truncate(cur_sz as usize);
+                    return Some(buf);
+                }
+                if rc == ERROR_INSUFFICIENT_BUFFER
+                    && cur_sz > buf.len() as u32
+                    && cur_sz <= 16_777_216
+                {
+                    buf.resize(cur_sz as usize, 0);
+                    continue;
+                }
+                break;
+            }
+            None
+        };
+
+        if let Some(buf) = query_tcp(AF_INET_U32)
+            && buf.len() >= size_of::<u32>()
+        {
+            let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+            let row_sz = size_of::<MIB_TCPROW_OWNER_PID>();
+            let rows_off = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+            for i in 0..count {
+                let off = rows_off + i * row_sz;
+                if off + row_sz > buf.len() {
+                    break;
+                }
+                let row = unsafe {
+                    ptr::read_unaligned(buf[off..].as_ptr().cast::<MIB_TCPROW_OWNER_PID>())
+                };
+                out.push(WindowsCollector::from_mib_tcp_row(
+                    row.dwLocalAddr,
+                    row.dwLocalPort as u16,
+                    row.dwRemoteAddr,
+                    row.dwRemotePort as u16,
+                    row.dwState,
+                    row.dwOwningPid,
+                    "",
+                ));
+            }
+        }
+
+        if let Some(buf) = query_tcp(AF_INET6_U32)
+            && buf.len() >= size_of::<u32>()
+        {
+            let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+            let row_sz = size_of::<MIB_TCP6ROW_OWNER_PID>();
+            let rows_off = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+            for i in 0..count {
+                let off = rows_off + i * row_sz;
+                if off + row_sz > buf.len() {
+                    break;
+                }
+                let row = unsafe {
+                    ptr::read_unaligned(buf[off..].as_ptr().cast::<MIB_TCP6ROW_OWNER_PID>())
+                };
+                let state = match row.dwState {
+                    1 => TcpState::Closed,
+                    2 => TcpState::Listen,
+                    3 => TcpState::SynSent,
+                    4 => TcpState::SynReceived,
+                    5 => TcpState::Established,
+                    6 => TcpState::FinWait1,
+                    7 => TcpState::FinWait2,
+                    8 => TcpState::CloseWait,
+                    9 => TcpState::Closing,
+                    10 => TcpState::LastAck,
+                    11 => TcpState::TimeWait,
+                    _ => TcpState::Unknown,
+                };
+                out.push(NetworkConnectionEntry {
+                    protocol: ConnectionProtocol::Tcp6,
+                    local_address: CompactString::from(Ipv6Addr::from(row.ucLocalAddr).to_string()),
+                    local_port: u16::from_be(row.dwLocalPort as u16),
+                    remote_address: CompactString::from(
+                        Ipv6Addr::from(row.ucRemoteAddr).to_string(),
+                    ),
+                    remote_port: u16::from_be(row.dwRemotePort as u16),
+                    state,
+                    pid: (row.dwOwningPid > 0).then_some(row.dwOwningPid as i32),
+                    process_key: None,
+                    process_name: CompactString::const_new(""),
+                    rx_bytes: None,
+                    tx_bytes: None,
+                });
+            }
+        }
+
+        if let Some(buf) = query_udp(AF_INET_U32)
+            && buf.len() >= size_of::<u32>()
+        {
+            let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+            let row_sz = size_of::<MIB_UDPROW_OWNER_PID>();
+            let rows_off = std::mem::offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+            for i in 0..count {
+                let off = rows_off + i * row_sz;
+                if off + row_sz > buf.len() {
+                    break;
+                }
+                let row = unsafe {
+                    ptr::read_unaligned(buf[off..].as_ptr().cast::<MIB_UDPROW_OWNER_PID>())
+                };
+                out.push(NetworkConnectionEntry {
+                    protocol: ConnectionProtocol::Udp4,
+                    local_address: CompactString::from(
+                        Ipv4Addr::from(row.dwLocalAddr.to_be()).to_string(),
+                    ),
+                    local_port: u16::from_be(row.dwLocalPort as u16),
+                    remote_address: CompactString::const_new("0.0.0.0"),
+                    remote_port: 0,
+                    state: TcpState::Unknown,
+                    pid: (row.dwOwningPid > 0).then_some(row.dwOwningPid as i32),
+                    process_key: None,
+                    process_name: CompactString::const_new(""),
+                    rx_bytes: None,
+                    tx_bytes: None,
+                });
+            }
+        }
+
+        if let Some(buf) = query_udp(AF_INET6_U32)
+            && buf.len() >= size_of::<u32>()
+        {
+            let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
+            let row_sz = size_of::<MIB_UDP6ROW_OWNER_PID>();
+            let rows_off = std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+            for i in 0..count {
+                let off = rows_off + i * row_sz;
+                if off + row_sz > buf.len() {
+                    break;
+                }
+                let row = unsafe {
+                    ptr::read_unaligned(buf[off..].as_ptr().cast::<MIB_UDP6ROW_OWNER_PID>())
+                };
+                out.push(NetworkConnectionEntry {
+                    protocol: ConnectionProtocol::Udp6,
+                    local_address: CompactString::from(Ipv6Addr::from(row.ucLocalAddr).to_string()),
+                    local_port: u16::from_be(row.dwLocalPort as u16),
+                    remote_address: CompactString::const_new("::"),
+                    remote_port: 0,
+                    state: TcpState::Unknown,
+                    pid: (row.dwOwningPid > 0).then_some(row.dwOwningPid as i32),
+                    process_key: None,
+                    process_name: CompactString::const_new(""),
+                    rx_bytes: None,
+                    tx_bytes: None,
+                });
+            }
+        }
+
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Win32 Services (`OpenSCManagerW` + `EnumServicesStatusExW`)
+    // -------------------------------------------------------------------------
+    struct ScHandleGuard(SC_HANDLE);
+    impl Drop for ScHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn list_services_win32() -> Vec<ServiceEntry> {
+        let mut out = Vec::new();
+        let scm = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ENUMERATE_SERVICE) };
+        if scm.is_null() {
+            return out;
+        }
+        let _scm_guard = ScHandleGuard(scm);
+
+        let mut buf = vec![0u8; 65_536];
+        let mut resume_handle = 0u32;
+        let mut cfg_buf = vec![0u8; 8192];
+
+        loop {
+            let mut bytes_needed = 0u32;
+            let mut count = 0u32;
+            let ok = unsafe {
+                EnumServicesStatusExW(
+                    scm,
+                    SC_ENUM_PROCESS_INFO,
+                    SERVICE_WIN32,
+                    SERVICE_STATE_ALL,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &raw mut bytes_needed,
+                    &raw mut count,
+                    &raw mut resume_handle,
+                    ptr::null(),
+                )
+            };
+            let err = if ok == 0 {
+                unsafe { GetLastError() }
+            } else {
+                0
+            };
+
+            if ok == 0 && err == ERROR_MORE_DATA && count == 0 && bytes_needed > buf.len() as u32 {
+                buf.resize((bytes_needed as usize).min(4 * 1024 * 1024), 0);
+                continue;
+            }
+
+            let entry_sz = size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+            for i in 0..count as usize {
+                let off = i * entry_sz;
+                if off + entry_sz > buf.len() {
+                    break;
+                }
+                let raw = unsafe {
+                    ptr::read_unaligned(buf[off..].as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>())
+                };
+                let name = unsafe { pwstr_to_string(raw.lpServiceName) };
+                if name.is_empty() {
+                    continue;
+                }
+                let display_raw = unsafe { pwstr_to_string(raw.lpDisplayName) };
+                let display_name = if display_raw.is_empty() {
+                    name.clone()
+                } else {
+                    display_raw
+                };
+                let state = match raw.ServiceStatusProcess.dwCurrentState {
+                    SERVICE_RUNNING => ServiceState::Running,
+                    SERVICE_STOPPED => ServiceState::Stopped,
+                    SERVICE_START_PENDING => ServiceState::StartPending,
+                    SERVICE_STOP_PENDING => ServiceState::StopPending,
+                    SERVICE_PAUSED | SERVICE_CONTINUE_PENDING | SERVICE_PAUSE_PENDING => {
+                        ServiceState::Paused
+                    }
+                    _ => ServiceState::Unknown,
+                };
+                let pid = (raw.ServiceStatusProcess.dwProcessId > 0)
+                    .then_some(raw.ServiceStatusProcess.dwProcessId as i32);
+
+                let mut start_type = ServiceStartType::Unknown;
+                let mut binary_path = String::new();
+                let mut user_account = String::new();
+                let svc_h = unsafe { OpenServiceW(scm, raw.lpServiceName, SERVICE_QUERY_CONFIG) };
+                if !svc_h.is_null() {
+                    let _svc_guard = ScHandleGuard(svc_h);
+                    let mut cfg_needed = 0u32;
+                    if unsafe {
+                        QueryServiceConfigW(
+                            svc_h,
+                            cfg_buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>(),
+                            cfg_buf.len() as u32,
+                            &raw mut cfg_needed,
+                        )
+                    } != 0
+                    {
+                        let cfg = unsafe {
+                            ptr::read_unaligned(cfg_buf.as_ptr().cast::<QUERY_SERVICE_CONFIGW>())
+                        };
+                        start_type = match cfg.dwStartType {
+                            SERVICE_BOOT_START | SERVICE_SYSTEM_START | SERVICE_AUTO_START => {
+                                ServiceStartType::Automatic
+                            }
+                            SERVICE_DEMAND_START => ServiceStartType::Manual,
+                            SERVICE_DISABLED => ServiceStartType::Disabled,
+                            _ => ServiceStartType::Unknown,
+                        };
+                        binary_path = unsafe { pwstr_to_string(cfg.lpBinaryPathName) };
+                        user_account = unsafe { pwstr_to_string(cfg.lpServiceStartName) };
+                    }
+                }
+
+                out.push(ServiceEntry {
+                    name: CompactString::from(name),
+                    display_name: CompactString::from(display_name),
+                    description: CompactString::const_new(""),
+                    state,
+                    start_type,
+                    pid,
+                    binary_path: CompactString::from(binary_path),
+                    user_account: CompactString::from(user_account),
+                });
+            }
+
+            if ok != 0 || err != ERROR_MORE_DATA {
+                break;
+            }
+        }
+
+        out
+    }
+
     pub(super) fn read_process_key_win32(pid: i32) -> Option<(ProcessKey, i32, CompactString)> {
         if pid <= 0 {
             return None;
         }
         let target_pid = pid as u32;
-        // SAFETY: Opens target process with query-limited access for creation time & image name.
+        // SAFETY: Opens single target process with query-limited access for creation time, PPID & image name.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, target_pid) };
         if handle.is_null() {
             return None;
@@ -1734,7 +3248,6 @@ mod win32 {
         let mut et = FILETIME::default();
         let mut kt = FILETIME::default();
         let mut ut = FILETIME::default();
-        // SAFETY: `handle` is valid and pointers point to writable stack FILETIME structs.
         if unsafe { GetProcessTimes(handle, &raw mut ct, &raw mut et, &raw mut kt, &raw mut ut) }
             == 0
         {
@@ -1743,54 +3256,36 @@ mod win32 {
         let key = make_win32_process_key(target_pid, filetime_to_u64(ct));
 
         let mut ppid = 0i32;
-        let mut exe_name = CompactString::const_new("");
-        // SAFETY: Snapshot handle is closed by `HandleGuard`.
-        let snap_h = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if !snap_h.is_null() && snap_h != (-1isize as *mut c_void) {
-            let _snap_guard = HandleGuard(snap_h);
-            let mut pe = PROCESSENTRY32W {
-                dw_size: size_of::<PROCESSENTRY32W>() as u32,
-                cnt_usage: 0,
-                th32_process_id: 0,
-                th32_default_heap_id: 0,
-                th32_module_id: 0,
-                cnt_threads: 0,
-                th32_parent_process_id: 0,
-                pc_pri_class_base: 0,
-                dw_flags: 0,
-                sz_exe_file: [0; 260],
-            };
-            // SAFETY: `pe.dw_size` is initialized before `Process32FirstW`.
-            if unsafe { Process32FirstW(snap_h, &raw mut pe) } != 0 {
-                loop {
-                    if pe.th32_process_id == target_pid {
-                        ppid = pe.th32_parent_process_id as i32;
-                        exe_name = utf16_z_to_compact(&pe.sz_exe_file);
-                        break;
-                    }
-                    // SAFETY: `snap_h` and `pe` remain valid.
-                    if unsafe { Process32NextW(snap_h, &raw mut pe) } == 0 {
-                        break;
-                    }
-                }
-            }
+        let mut pbi = PROCESS_BASIC_INFORMATION::default();
+        let mut ret_len: u32 = 0;
+        if unsafe {
+            NtQueryInformationProcess(
+                handle,
+                0,
+                (&raw mut pbi).cast::<c_void>(),
+                size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+                &raw mut ret_len,
+            )
+        } >= 0
+        {
+            ppid = i32::try_from(pbi.inherited_from_unique_process_id).unwrap_or(0);
         }
 
-        if exe_name.is_empty() {
-            let mut path_buf = [0u16; 512];
-            let mut len = path_buf.len() as u32;
-            // SAFETY: `path_buf` has `len` writable UTF-16 code units.
-            if unsafe { QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &raw mut len) }
-                != 0
-                && len > 0
-            {
-                let full = String::from_utf16_lossy(&path_buf[..len as usize]);
-                let base = std::path::Path::new(&full)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&full);
-                exe_name = CompactString::from(base);
-            }
+        let mut exe_name = CompactString::const_new("");
+        let mut path_buf = [0u16; 512];
+        let mut len = path_buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &raw mut len) }
+            != 0
+            && len > 0
+        {
+            let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+            let base = std::path::Path::new(&full)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&full);
+            exe_name = CompactString::from(base);
+        } else if target_pid == 4 {
+            exe_name = CompactString::const_new("System");
         }
 
         Some((key, ppid, exe_name))
@@ -1814,19 +3309,25 @@ mod win32 {
             let src_thermal = snap.intern_source("windows.wmi.thermal");
             let src_power = snap.intern_source("windows.win32.power_information");
 
-            // Lazy one-time probes for NVML, DXGI, and PDH sessions
-            if !state.nvml_probed {
+            // Check D3 power state via SetupAPI before probing or sampling NVML
+            // so Optimus/MUXless dGPUs sleeping in D3 stay asleep.
+            let nvidia_awake = is_nvidia_gpu_awake_d0();
+            if !state.nvml_probed && nvidia_awake {
                 state.nvml_probed = true;
                 state.nvml = NvmlSession::try_load();
             }
-            if !state.dxgi_probed {
+            if !state.dxgi_probed && nvidia_awake {
                 state.dxgi_probed = true;
                 state.dxgi_cached = probe_best_dxgi_adapter();
             }
             if !state.pdh_probed {
                 state.pdh_probed = true;
-                let need_pdh_gpu = state.nvml.is_none();
+                let need_pdh_gpu = state.nvml.is_none() && nvidia_awake;
                 state.pdh = PdhSession::try_open(need_pdh_gpu);
+            }
+            if !state.pcw_freq_probed {
+                state.pcw_freq_probed = true;
+                state.pcw_freq = PcwFreqSampler::try_open();
             }
 
             // Trim one-time DirectX shader compiler working-set pages after initial window creation
@@ -1834,8 +3335,15 @@ mod win32 {
                 trim_working_set();
             }
 
-            let poll_pdh_gpu = state.nvml.is_none();
-            let should_poll_pdh = poll_pdh_gpu || snap.generation <= 2 || snap.generation % 8 == 1;
+            let poll_pdh_gpu = nvidia_awake && state.nvml.is_none();
+            let has_energy_meter = state
+                .pdh
+                .as_ref()
+                .is_some_and(|p| p.c_energy_power.is_some());
+            let should_poll_pdh = poll_pdh_gpu
+                || has_energy_meter
+                || snap.generation <= 2
+                || snap.generation % 8 == 1;
             let pdh_sample = if should_poll_pdh {
                 state
                     .pdh
@@ -1849,7 +3357,7 @@ mod win32 {
             let mut cpu_ok = false;
             let mut mem_ok = false;
 
-            // 1. CPU & logical cores
+            // 1. CPU & logical cores (hybrid P/E/LP-E topology via GetLogicalProcessorInformationEx + CPUID.1A.0)
             let mut sys_info = SYSTEM_INFO {
                 dw_oem_id: 0,
                 dw_page_size: 0,
@@ -1865,8 +3373,14 @@ mod win32 {
             // SAFETY: `sys_info` is a valid stack `SYSTEM_INFO`.
             unsafe { GetSystemInfo(&raw mut sys_info) };
             let logical_cores = sys_info.dw_number_of_processors.max(1);
-            snap.system.performance_core_count = logical_cores;
-            snap.system.efficiency_core_count = 0;
+            let topo = cached_windows_cpu_topology();
+            if let Some(t) = topo {
+                snap.system.performance_core_count = t.p_cores;
+                snap.system.efficiency_core_count = t.e_cores;
+            } else {
+                snap.system.performance_core_count = logical_cores;
+                snap.system.efficiency_core_count = 0;
+            }
             snap.system.gpu_model = CompactString::const_new("Windows Display Adapter");
 
             let window_ns = state
@@ -1924,9 +3438,16 @@ mod win32 {
                     .p_cluster_active_residency_percent = Metric::measured(cpu_pct, pct_prov);
             }
 
-            if let Some(cpu_mhz) = query_cpu_clock_mhz(logical_cores) {
+            let pcw_mhz = state.pcw_freq.as_mut().and_then(PcwFreqSampler::sample_mhz);
+            let cpu_mhz_opt = pcw_mhz.or_else(|| query_cpu_clock_mhz(logical_cores));
+            if let Some(cpu_mhz) = cpu_mhz_opt {
+                let freq_src = if pcw_mhz.is_some() {
+                    snap.intern_source("windows.pcw.processor_information")
+                } else {
+                    src_power
+                };
                 let mhz_prov = MetricProvenance {
-                    source: src_power,
+                    source: freq_src,
                     unit_tag: Some(UnitTag::MEGAHERTZ),
                     sampled_at_ns,
                     window_ns: 0,
@@ -2008,9 +3529,12 @@ mod win32 {
                         let p = Metric::unavailable(UnavailableReason::NotYetAvailable, pct_prov);
                         (p, p, p, p)
                     };
+                    let core_class = topo
+                        .and_then(|t| t.logical_classes.get(&(idx as u32)).copied())
+                        .unwrap_or(LogicalProcessorClass::Performance);
                     snap.system.cores.push(CoreTelemetry {
                         core_index: idx as u32,
-                        class: LogicalProcessorClass::Performance,
+                        class: core_class,
                         total_percent: tot_m,
                         user_percent: usr_m,
                         system_percent: sys_m,
@@ -2022,15 +3546,28 @@ mod win32 {
             } else {
                 for idx in 0..logical_cores {
                     let p = Metric::unavailable(UnavailableReason::Unsupported, pct_prov);
+                    let core_class = topo
+                        .and_then(|t| t.logical_classes.get(&idx).copied())
+                        .unwrap_or(LogicalProcessorClass::Performance);
                     snap.system.cores.push(CoreTelemetry {
                         core_index: idx,
-                        class: LogicalProcessorClass::Performance,
+                        class: core_class,
                         total_percent: p,
                         user_percent: p,
                         system_percent: p,
                         idle_percent: p,
                     });
                 }
+            }
+            if let Some(t) = topo
+                && !t.perf_levels.is_empty()
+                && t.perf_levels
+                    .iter()
+                    .map(|l| l.logical_cores as usize)
+                    .sum::<usize>()
+                    == snap.system.cores.len()
+            {
+                snap.system.perf_levels = t.perf_levels.clone();
             }
 
             // Uptime
@@ -2051,7 +3588,38 @@ mod win32 {
             // 1b. Dedicated & Integrated GPU Telemetry (NVML primary, DXGI + PDH fallback)
             let mut thermal_sensors: Vec<ThermalSensorReading> = Vec::new();
             let mut nvml_healthy = false;
-            if let Some(nvml) = state.nvml.as_ref() {
+            if !nvidia_awake {
+                let sleep_pct_prov = MetricProvenance {
+                    source: src_nvml,
+                    unit_tag: Some(UnitTag::PERCENT),
+                    sampled_at_ns,
+                    window_ns: 0,
+                    quality: MetricQuality::Unknown,
+                    contributed_by_stale: false,
+                };
+                let sleep_bytes_prov = MetricProvenance {
+                    unit_tag: Some(UnitTag::BYTES),
+                    ..sleep_pct_prov
+                };
+                let sleep_watts_prov = MetricProvenance {
+                    unit_tag: Some(UnitTag::WATTS),
+                    ..sleep_pct_prov
+                };
+                let sleep_mhz_prov = MetricProvenance {
+                    unit_tag: Some(UnitTag::MEGAHERTZ),
+                    ..sleep_pct_prov
+                };
+                snap.system.gpu_utilization_percent =
+                    Metric::unavailable(UnavailableReason::NotApplicable, sleep_pct_prov);
+                snap.system.gpu_in_use_memory_bytes =
+                    Metric::unavailable(UnavailableReason::NotApplicable, sleep_bytes_prov);
+                snap.system.gpu_alloc_memory_bytes =
+                    Metric::unavailable(UnavailableReason::NotApplicable, sleep_bytes_prov);
+                snap.hardware_telemetry.soc_power.gpu_watts =
+                    Metric::unavailable(UnavailableReason::NotApplicable, sleep_watts_prov);
+                snap.hardware_telemetry.soc_power.gpu_clock_mhz =
+                    Metric::unavailable(UnavailableReason::NotApplicable, sleep_mhz_prov);
+            } else if let Some(nvml) = state.nvml.as_ref() {
                 let s = nvml.sample();
                 nvml_healthy = true;
                 snap.system.gpu_model = s.adapter_name;
@@ -2155,13 +3723,8 @@ mod win32 {
                     snap.system.gpu_alloc_memory_bytes = Metric::measured(tot, nvml_bytes_prov);
                 }
                 if let Some(w) = s.power_watts {
-                    let wm = Metric::measured(w, nvml_watts_prov);
-                    snap.hardware_telemetry.soc_power.gpu_watts = wm;
-                    let est_prov = MetricProvenance {
-                        quality: MetricQuality::Estimated,
-                        ..nvml_watts_prov
-                    };
-                    snap.hardware_telemetry.soc_power.package_watts = Metric::measured(w, est_prov);
+                    snap.hardware_telemetry.soc_power.gpu_watts =
+                        Metric::measured(w, nvml_watts_prov);
                 }
                 if let Some(clk) = s.graphics_clock_mhz {
                     let cm = Metric::measured(clk, nvml_mhz_prov);
@@ -2258,58 +3821,93 @@ mod win32 {
                 }
             }
 
-            // Merge any valid Windows thermal zones from PDH
-            let therm_prov = MetricProvenance {
-                source: if nvml_healthy { src_nvml } else { src_thermal },
-                unit_tag: Some(UnitTag::CELSIUS),
-                sampled_at_ns,
-                window_ns: 0,
-                quality: MetricQuality::Authoritative,
-                contributed_by_stale: false,
-            };
-            let wmi_therm_prov = MetricProvenance {
-                source: src_thermal,
-                unit_tag: Some(UnitTag::CELSIUS),
-                sampled_at_ns,
-                window_ns: 0,
-                quality: MetricQuality::Authoritative,
-                contributed_by_stale: false,
-            };
-            for (zone_name, c) in pdh_sample.thermal_zones {
-                thermal_sensors.push(ThermalSensorReading {
-                    name: zone_name,
-                    celsius: Metric::measured(c, wmi_therm_prov),
-                });
-            }
-            let max_temp = thermal_sensors.iter().fold(None::<f64>, |acc, s| {
-                if let MetricReading::Measured { value, .. } = s.celsius.reading {
-                    Some(acc.map_or(value, |cur| cur.max(value)))
-                } else {
-                    acc
-                }
-            });
-            snap.hardware_telemetry.thermals.sensors = thermal_sensors;
-            if let Some(mt) = max_temp {
-                snap.hardware_telemetry.thermals.max_die_celsius = Metric::measured(mt, therm_prov);
-                let warn_lvl = if mt >= 95.0 {
-                    2.0
-                } else if mt >= 85.0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                snap.hardware_telemetry.thermals.warning_level = Metric::measured(
-                    warn_lvl,
+            // CPU package power via PDH `\Energy Meter(*)\Power` (milliwatts -> watts);
+            // keep honestly Unavailable(Unsupported) when absent.
+            if let Some(rapl_w) = pdh_sample.rapl_package_watts {
+                let src_rapl = snap.intern_source("windows.pdh.energy_meter");
+                snap.hardware_telemetry.soc_power.package_watts = Metric::measured(
+                    rapl_w,
                     MetricProvenance {
-                        source: therm_prov.source,
-                        unit_tag: Some(UnitTag::COUNT),
+                        source: src_rapl,
+                        unit_tag: Some(UnitTag::WATTS),
                         sampled_at_ns,
                         window_ns: 0,
                         quality: MetricQuality::Authoritative,
                         contributed_by_stale: false,
                     },
                 );
+            } else {
+                snap.hardware_telemetry.soc_power.package_watts = Metric::unavailable(
+                    UnavailableReason::Unsupported,
+                    MetricProvenance {
+                        source: src_power,
+                        unit_tag: Some(UnitTag::WATTS),
+                        sampled_at_ns,
+                        window_ns: 0,
+                        quality: MetricQuality::Unknown,
+                        contributed_by_stale: false,
+                    },
+                );
             }
+
+            // Unprivileged SMART SSD temperatures (throttled to every 10 seconds)
+            const SMART_POLL_INTERVAL_NS: u64 = 10_000_000_000;
+            if state
+                .last_smart_poll_ns
+                .is_none_or(|prev| sampled_at_ns.saturating_sub(prev) >= SMART_POLL_INTERVAL_NS)
+            {
+                state.last_smart_poll_ns = Some(sampled_at_ns);
+                state.cached_smart = read_windows_disk_smart();
+            }
+            if !state.cached_smart.is_empty() {
+                let src_smart = snap.intern_source("windows.storage.smart");
+                let smart_temp_prov = MetricProvenance {
+                    source: src_smart,
+                    unit_tag: Some(UnitTag::CELSIUS),
+                    sampled_at_ns,
+                    window_ns: 0,
+                    quality: MetricQuality::Authoritative,
+                    contributed_by_stale: false,
+                };
+                for disk in &state.cached_smart {
+                    if let Some(c) = disk.temperature_celsius {
+                        thermal_sensors.push(ThermalSensorReading {
+                            name: CompactString::from(format!("SSD ({})", disk.model)),
+                            celsius: Metric::measured(c, smart_temp_prov),
+                        });
+                    }
+                }
+            }
+
+            // ACPI thermal zone polling is intentionally omitted (reading `_TMP` can wake
+            // dormant firmware throttling). CPU die temp stays honestly Unavailable on Layer 1,
+            // while NVML GPU & SMART SSD temperatures remain in `thermals.sensors`.
+            snap.hardware_telemetry.thermals.sensors = thermal_sensors;
+            snap.hardware_telemetry.thermals.max_die_celsius = Metric::unavailable(
+                UnavailableReason::Unsupported,
+                MetricProvenance {
+                    source: src_thermal,
+                    unit_tag: Some(UnitTag::CELSIUS),
+                    sampled_at_ns,
+                    window_ns: 0,
+                    quality: MetricQuality::Unknown,
+                    contributed_by_stale: false,
+                },
+            );
+            snap.hardware_telemetry.thermals.warning_level = Metric::unavailable(
+                UnavailableReason::Unsupported,
+                MetricProvenance {
+                    source: src_thermal,
+                    unit_tag: Some(UnitTag::COUNT),
+                    sampled_at_ns,
+                    window_ns: 0,
+                    quality: MetricQuality::Unknown,
+                    contributed_by_stale: false,
+                },
+            );
+
+            // Opt-in Layer 2 Sensor Bridge (HWiNFO Shared Memory / LibreHardwareMonitor local JSON)
+            hwinfo::apply_sensor_bridge_to_snapshot(snap, sampled_at_ns);
 
             // 2. Memory (GlobalMemoryStatusEx)
             let mut ms = MEMORYSTATUSEX {
@@ -2956,7 +4554,15 @@ mod win32 {
                     Some(CompactString::const_new("Win32 telemetry APIs failed"))
                 },
             });
-            if nvml_healthy {
+            if !nvidia_awake {
+                snap.provider_health.push(ProviderHealth {
+                    id: CompactString::const_new("windows.nvml.gpu"),
+                    state: ProviderHealthState::Unavailable,
+                    consecutive_failures: 0,
+                    last_success_at_ns: 0,
+                    last_error: Some(CompactString::const_new("NVIDIA GPU sleeping (D3)")),
+                });
+            } else if nvml_healthy {
                 snap.provider_health.push(ProviderHealth {
                     id: CompactString::const_new("windows.nvml.gpu"),
                     state: ProviderHealthState::Healthy,
@@ -3157,5 +4763,131 @@ SSID 1 : StudioWiFi
             16,
         );
         assert!((norm_cpu - 7.10625).abs() < 1e-4);
+    }
+
+    #[test]
+    fn windows_nice_to_priority_class_and_affinity_bitmask_work() {
+        assert_eq!(nice_to_win32_priority_class(-20), (0x0100, "Realtime"));
+        assert_eq!(nice_to_win32_priority_class(-10), (0x0080, "High"));
+        assert_eq!(nice_to_win32_priority_class(-5), (0x8000, "Above Normal"));
+        assert_eq!(nice_to_win32_priority_class(0), (0x0020, "Normal"));
+        assert_eq!(nice_to_win32_priority_class(5), (0x4000, "Below Normal"));
+        assert_eq!(nice_to_win32_priority_class(10), (0x4000, "Below Normal"));
+        assert_eq!(nice_to_win32_priority_class(15), (0x0040, "Idle"));
+        assert_eq!(nice_to_win32_priority_class(19), (0x0040, "Idle"));
+
+        assert_eq!(win32_priority_class_name(0x0100), "Realtime");
+        assert_eq!(win32_priority_class_name(0x0080), "High");
+        assert_eq!(win32_priority_class_name(0x8000), "Above Normal");
+        assert_eq!(win32_priority_class_name(0x0020), "Normal");
+        assert_eq!(win32_priority_class_name(0x4000), "Below Normal");
+        assert_eq!(win32_priority_class_name(0x0040), "Idle");
+        assert_eq!(win32_priority_class_name(0x9999), "Unknown");
+
+        assert_eq!(build_affinity_bitmask(&[0, 2, 3, 2], 64), Ok(0b1101));
+        assert!(build_affinity_bitmask(&[], 64).is_err());
+        assert!(build_affinity_bitmask(&[64], 64).is_err());
+        assert!(build_affinity_bitmask(&[1000], 64).is_err());
+    }
+
+    #[test]
+    fn windows_rapl_energy_meter_pcw_freq_and_hybrid_topology_work() {
+        // PDH Energy Meter prefers RAPL_Package*_PKG and ignores PP0/DRAM double-count
+        let watts = WindowsCollector::select_windows_rapl_package_watts([
+            ("RAPL_Package0_PKG", 42_500.0),
+            ("RAPL_Package0_PP0", 28_000.0),
+            ("RAPL_Package0_DRAM", 4_200.0),
+            ("_Total", 74_700.0),
+        ])
+        .expect("package rail watts");
+        assert!((watts - 42.5).abs() < 1e-6);
+
+        // Falls back to _Total when no specific package rail exists, rejects zeros
+        assert_eq!(
+            WindowsCollector::select_windows_rapl_package_watts([("_Total", 0.0)]),
+            None
+        );
+        let tot_w = WindowsCollector::select_windows_rapl_package_watts([("_Total", 18_500.0)])
+            .expect("total fallback");
+        assert!((tot_w - 18.5).abs() < 1e-6);
+
+        // PCW counter 33/34 delta MHz
+        let mhz = WindowsCollector::compute_pcw_mhz_delta((10_000, 10), (4_250_000, 1_010))
+            .expect("valid delta MHz");
+        assert!((mhz - 4240.0).abs() < 1e-6);
+        assert_eq!(
+            WindowsCollector::compute_pcw_mhz_delta((500, 100), (400, 200)),
+            None
+        );
+
+        // Hybrid topology via EfficiencyClass + L3 LP-E detection
+        let topo = classify_windows_hybrid_cores(
+            &[
+                WindowsCoreTopologyInput {
+                    efficiency_class: 1,
+                    cpuid_core_type: None,
+                    shares_l3_cache: true,
+                    logical_indices: vec![0, 1],
+                },
+                WindowsCoreTopologyInput {
+                    efficiency_class: 0,
+                    cpuid_core_type: None,
+                    shares_l3_cache: true,
+                    logical_indices: vec![2],
+                },
+                WindowsCoreTopologyInput {
+                    efficiency_class: 0,
+                    cpuid_core_type: None,
+                    shares_l3_cache: false,
+                    logical_indices: vec![3],
+                },
+            ],
+            true,
+            2048,
+            12288,
+        );
+        assert_eq!(topo.p_cores, 1);
+        assert_eq!(topo.e_cores, 2);
+        assert_eq!(topo.lpe_cores, 1);
+        assert_eq!(topo.perf_levels.len(), 3);
+        assert_eq!(
+            topo.logical_classes.get(&0),
+            Some(&LogicalProcessorClass::Performance)
+        );
+        assert_eq!(
+            topo.logical_classes.get(&3),
+            Some(&LogicalProcessorClass::Efficiency)
+        );
+
+        // Uniform EfficiencyClass falls back to CPUID.1A.0 (0x40 = P, 0x20 = E)
+        let cpuid_topo = classify_windows_hybrid_cores(
+            &[
+                WindowsCoreTopologyInput {
+                    efficiency_class: 0,
+                    cpuid_core_type: Some(0x40),
+                    shares_l3_cache: true,
+                    logical_indices: vec![0, 1],
+                },
+                WindowsCoreTopologyInput {
+                    efficiency_class: 0,
+                    cpuid_core_type: Some(0x20),
+                    shares_l3_cache: true,
+                    logical_indices: vec![2],
+                },
+            ],
+            true,
+            1024,
+            8192,
+        );
+        assert_eq!(cpuid_topo.p_cores, 1);
+        assert_eq!(cpuid_topo.e_cores, 1);
+        assert_eq!(
+            cpuid_topo.logical_classes.get(&1),
+            Some(&LogicalProcessorClass::Performance)
+        );
+        assert_eq!(
+            cpuid_topo.logical_classes.get(&2),
+            Some(&LogicalProcessorClass::Efficiency)
+        );
     }
 }

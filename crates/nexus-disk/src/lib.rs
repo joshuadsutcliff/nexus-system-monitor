@@ -27,8 +27,8 @@ pub use benchmark::{
 pub use duplicates::{DuplicateGroup, find_duplicates, sha256_bytes_hex, sha256_file_hex};
 pub use nexus_core::VolumeSpaceSummary;
 pub use stores::{
-    DiskPathDelta, DiskSnapshotDiff, DiskSnapshotInfo, DiskSnapshotStore, MetricsHistoryRow,
-    MetricsHistoryStore,
+    DiskPathDelta, DiskSnapshotDiff, DiskSnapshotInfo, DiskSnapshotStore, HistoryRecord,
+    MetricsHistoryRow, MetricsHistoryStore, ProcessRangeSummary, ProcessRollupRow,
 };
 pub use trace::{
     MAX_TRACE_BYTES, NEXUS_TRACE_FORMAT, NexusTrace, NexusTraceEncodedSize,
@@ -38,9 +38,16 @@ pub use trace::{
 };
 pub use treemap::{RectBounds, TreemapRect, compute_squarified_treemap};
 
-/// Returns the default persistent telemetry SQLite database path:
-/// `~/Library/Application Support/NexusSystemMonitor/telemetry.db`.
+/// Returns the default persistent telemetry SQLite database path, honoring
+/// `NEXUS_TELEMETRY_DB_PATH` when set and non-empty.
 pub fn default_telemetry_db_path() -> PathBuf {
+    resolve_telemetry_db_path(std::env::var_os("NEXUS_TELEMETRY_DB_PATH").as_deref())
+}
+
+fn resolve_telemetry_db_path(custom_env: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(custom) = custom_env.filter(|v| !v.is_empty()) {
+        return PathBuf::from(custom);
+    }
     default_app_support_dir().join("telemetry.db")
 }
 
@@ -1849,10 +1856,7 @@ mod tests {
             .expect("final update must move report into channel");
         assert_eq!(report.total_files, 70);
         assert_eq!(report.largest_files.len(), 50);
-        assert_eq!(
-            report.largest_files.capacity(),
-            report.largest_files.len()
-        );
+        assert_eq!(report.largest_files.capacity(), report.largest_files.len());
         assert_eq!(
             report.top_directories.capacity(),
             report.top_directories.len()
@@ -1864,5 +1868,19 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn telemetry_db_path_honors_non_empty_env_override_and_falls_back() {
+        let custom = std::ffi::OsStr::new("/tmp/custom-nexus-telemetry.db");
+        assert_eq!(
+            resolve_telemetry_db_path(Some(custom)),
+            PathBuf::from("/tmp/custom-nexus-telemetry.db")
+        );
+
+        let empty = std::ffi::OsStr::new("");
+        let fallback = resolve_telemetry_db_path(Some(empty));
+        assert_eq!(fallback, resolve_telemetry_db_path(None));
+        assert!(fallback.ends_with("telemetry.db"));
     }
 }
