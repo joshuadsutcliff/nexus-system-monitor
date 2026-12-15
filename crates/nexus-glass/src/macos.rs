@@ -1,5 +1,4 @@
 use crate::{BackdropFrame, GlassBackendKind};
-use std::sync::Arc;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{msg_send, sel};
@@ -10,6 +9,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::MainThreadMarker;
 use raw_window_handle::{RawWindowHandle, WindowHandle};
+use std::sync::Arc;
 
 pub(crate) struct PlatformGlassState {
     kind: GlassBackendKind,
@@ -163,9 +163,8 @@ impl PlatformGlassState {
         }
 
         // SAFETY: Checking current superview pointer identity and positioning below `ns_view`.
-        let already_attached = unsafe { view.superview() }.is_some_and(|sv| {
-            std::ptr::eq(Retained::as_ptr(&sv), Retained::as_ptr(&superview))
-        });
+        let already_attached = unsafe { view.superview() }
+            .is_some_and(|sv| std::ptr::eq(Retained::as_ptr(&sv), Retained::as_ptr(&superview)));
         if !already_attached {
             // SAFETY: `superview` is `NSThemeFrame` and `ns_view` is its direct child.
             unsafe {

@@ -178,7 +178,11 @@ pub fn liquid_toggle(ui: &mut egui::Ui, value: &mut bool, is_glass: bool) -> egu
                     }
                 } else {
                     let base = if dark { white(0.16) } else { black(0.16) };
-                    if enabled { base } else { base.gamma_multiply(0.5) }
+                    if enabled {
+                        base
+                    } else {
+                        base.gamma_multiply(0.5)
+                    }
                 };
                 painter.rect_filled(rect, CornerRadius::same((SW_H * 0.5) as u8), track_fill);
 
@@ -452,7 +456,11 @@ pub fn liquid_slider<T: LiquidSliderValue>(
             painter.rect_filled(
                 track_rect,
                 track_cr,
-                if enabled { bg_col } else { bg_col.gamma_multiply(0.5) },
+                if enabled {
+                    bg_col
+                } else {
+                    bg_col.gamma_multiply(0.5)
+                },
             );
 
             let fill_w = (thumb_cx - track_left).max(0.0);
@@ -471,8 +479,7 @@ pub fn liquid_slider<T: LiquidSliderValue>(
 
             let held = enabled && (resp.dragged() || resp.is_pointer_button_down_on());
             let thumb_sz = slider_thumb_size(held, is_glass);
-            let thumb_rect =
-                Rect::from_center_size(Pos2::new(thumb_cx, rect.center().y), thumb_sz);
+            let thumb_rect = Rect::from_center_size(Pos2::new(thumb_cx, rect.center().y), thumb_sz);
             let thumb_cr = CornerRadius::same((thumb_sz.y * 0.5).ceil() as u8);
 
             let shadow_y = if held && is_glass { 2.5 } else { 1.0 };
@@ -555,12 +562,7 @@ pub enum SettingsIcon {
     Search,
 }
 
-pub fn draw_settings_icon(
-    painter: &egui::Painter,
-    rect: Rect,
-    icon: SettingsIcon,
-    color: Color32,
-) {
+pub fn draw_settings_icon(painter: &egui::Painter, rect: Rect, icon: SettingsIcon, color: Color32) {
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.38;
     let stroke = Stroke::new(1.4, color);
@@ -574,7 +576,12 @@ pub fn draw_settings_icon(
         }
         SettingsIcon::Popout => {
             let box_rect = Rect::from_center_size(c, Vec2::splat(r * 1.8));
-            painter.rect_stroke(box_rect, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                box_rect,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
             let pip = Rect::from_min_max(
                 Pos2::new(c.x, c.y),
                 Pos2::new(box_rect.right() - 2.0, box_rect.bottom() - 2.0),
@@ -601,8 +608,14 @@ pub fn draw_settings_icon(
             painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], stroke);
             painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], stroke);
             let d = r * 0.55;
-            painter.line_segment([Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)], stroke);
-            painter.line_segment([Pos2::new(c.x - d, c.y + d), Pos2::new(c.x + d, c.y - d)], stroke);
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x + d, c.y - d)],
+                stroke,
+            );
         }
         SettingsIcon::Bloom => {
             painter.circle_filled(c, r * 0.42, color);
@@ -610,10 +623,7 @@ pub fn draw_settings_icon(
         }
         SettingsIcon::Saturation => {
             painter.circle_stroke(c, r, stroke);
-            painter.line_segment(
-                [Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)],
-                stroke,
-            );
+            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], stroke);
         }
         SettingsIcon::Curve => {
             let pts = [
@@ -688,8 +698,10 @@ pub fn draw_hairline(ui: &mut egui::Ui) {
     let w = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
     if ui.is_rect_visible(rect) {
-        ui.painter()
-            .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, col));
+        ui.painter().line_segment(
+            [rect.left_center(), rect.right_center()],
+            Stroke::new(1.0, col),
+        );
     }
 }
 

@@ -303,12 +303,7 @@ impl GpuNexusGlassUniforms {
                 piece(sat_v, f32::from(d.saturation), 1.0, 2.252, 3.0),
                 lum,
             ],
-            grade: [
-                if dark_mode { 1.0 } else { 0.9 },
-                0.25,
-                0.3,
-                0.03,
-            ],
+            grade: [if dark_mode { 1.0 } else { 0.9 }, 0.25, 0.3, 0.03],
             flags: [
                 -135.0,
                 if dark_mode { 1.0 } else { 0.0 },

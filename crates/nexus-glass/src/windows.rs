@@ -138,7 +138,10 @@ impl PlatformGlassState {
                 s.latest_frame = None;
                 s.capture_active = false;
             }
-            (s.capture_active && s.latest_frame.is_some(), s.freeze_behind)
+            (
+                s.capture_active && s.latest_frame.is_some(),
+                s.freeze_behind,
+            )
         };
 
         // Keep `WDA_EXCLUDEFROMCAPTURE` only while live DXGI capture is active.
@@ -376,8 +379,7 @@ unsafe fn create_dupl_for_window(win_rect: (i32, i32, u32, u32)) -> Option<Monit
     let (device, ctx) = unsafe { create_d3d11_device(&adapter) }?;
 
     let dup = if let Ok(out5) = output.cast::<IDXGIOutput5>()
-        && let Ok(d) =
-            unsafe { out5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) }
+        && let Ok(d) = unsafe { out5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) }
     {
         d
     } else {
@@ -594,7 +596,10 @@ fn capture_loop(shared: Arc<Mutex<CaptureShared>>, stop: Arc<AtomicBool>) {
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_res: Option<IDXGIResource> = None;
-        let acquire_res = unsafe { slot.dup.AcquireNextFrame(16, &mut frame_info, &mut desktop_res) };
+        let acquire_res = unsafe {
+            slot.dup
+                .AcquireNextFrame(16, &mut frame_info, &mut desktop_res)
+        };
 
         match acquire_res {
             Ok(()) => {
@@ -735,7 +740,12 @@ fn capture_loop(shared: Arc<Mutex<CaptureShared>>, stop: Arc<AtomicBool>) {
         }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        if unsafe { slot.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_err() {
+        if unsafe {
+            slot.ctx
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .is_err()
+        {
             sleep_interruptible(&stop, Duration::from_millis(16));
             continue;
         }
