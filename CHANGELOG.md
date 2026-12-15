@@ -2,6 +2,11 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.12.1] - 2026-12-15
+
+### Changed
+- **Application Icon Suite (`crates/nexus-ui/assets/`, `Nexus System Monitor.png`):** Replaced the application icon across macOS (`AppIcon.png`, `nexus-icon.icns`), Windows (`nexus-icon.ico`), Linux (`nexus-icon-16.png` through `nexus-icon-1024.png`), and the repository README with the new beveled obsidian-and-cyan telemetry "N" icon.
+
 ## [v0.12.0] - 2026-12-15
 
 ### Added
