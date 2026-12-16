@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>A native system monitor, process controller, and telemetry studio for macOS, Windows, and Linux, written in Rust.</strong>
+  <strong>A fast, honest system monitor and process manager for macOS, Windows, and Linux.</strong>
 </p>
 
 <p align="center">
@@ -16,7 +16,9 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/dashboard-macos.png" alt="Nexus System Monitor Dashboard on macOS showing three VFD meters, a health summary, and Processor, Memory, Graphics and Silicon Power, and Storage and Network cards">
+  <img src="docs/screenshots/dashboard-macos.png" alt="Nexus System Monitor main dashboard on macOS displaying three VFD meters, a health summary, and live cards for processor, memory, graphics, power, storage, and network">
+  <br>
+  <sub>Main dashboard on macOS with live VFD meters, health summary, and hardware cards.</sub>
 </p>
 
 <p align="center">
@@ -25,103 +27,155 @@
 
 ---
 
-## Overview
+## Why Nexus?
 
-Nexus System Monitor is a 10-crate Rust 2024 workspace built on `egui`, `wgpu`, `winit`, and `ratatui`. Core, disk, automation, UI, and CLI crates enforce `#![forbid(unsafe_code)]`, while OS-specific collector crates call native platform APIs directly.
+Built-in tools like Activity Monitor and Task Manager hide useful hardware details behind sparse menus. Third-party monitors often swing the other way, shipping heavy Electron shells, background telemetry, or unsigned kernel drivers that clash with anti-cheat software.
 
-Every metric travels inside a typed `Metric<T>` envelope carrying an 8-state `ValueState`, a 4-tier `MetricQuality`, and an interned `SourceId`. When a sensor needs an OS permission, requires a second tick to compute a delta, or sits on unsupported hardware, Nexus reports that state directly instead of fabricating a zero.
+Nexus System Monitor is a native desktop app and terminal tool for macOS, Windows, and Linux. It opens fast, idles with a small memory and CPU footprint, and gives you clear answers about what your machine is doing right now.
 
-*(Screenshots below were captured on v0.10.0 and v0.11.0 builds; the current codebase adds NexusGlass optical refraction, File Lock Finder, Health Trends time-travel, Efficiency Mode, Layer 2 Windows bridges, and the read-only `nexus --mcp` server.)*
+- **Works under a standard account:** Core CPU, memory, GPU, network, storage, process, and disk health monitoring run with no admin prompts.
+- **No bundled kernel drivers:** Nexus ships zero `.sys` or `.kext` drivers, avoiding anti-cheat conflicts and driver signing issues.
+- **Honest sensor readouts:** When a sensor is unsupported on your hardware, needs an OS permission, or needs a second sample to compute a rate, Nexus labels that state plainly instead of showing a fake zero.
+- **Zero background tracking:** The app sends no analytics, telemetry, or crash reports. Outbound traffic happens only when you trigger a network benchmark, check for updates, or enable a remote feature.
+- **Calm defaults:** Fresh installs start with Standard visuals and a dismissible 4-step welcome tour. Heavy visual effects, process automation, optional Windows sensor bridges, and local AI access stay off until you enable them.
 
 ---
 
-## For Everyday Users
+## Core Features (Ready Out of the Box)
 
-### Standard Defaults, Welcome Tour, NexusGlass, and 23 Themes
+### Live Hardware Monitoring & Health Summary
 
-- **Standard visuals by default:** Fresh installs start in Standard visuals (NexusGlass off, low idle GPU/RAM overhead) while existing users upgrading from prior preferences keep their chosen NexusGlass state. OS reduced-transparency accessibility settings automatically clamp glass effects.
-- **First-launch welcome tour:** New installs show a dismissible 4-step tour covering honest telemetry, a live **Try NexusGlass** preview toggle, everyday tools, and opt-in power features (replayable anytime from Settings or `Cmd+K`). Upgraded profiles skip it automatically.
-- **Non-invasive defaults:** Live background process automation, optional Windows hardware bridges, and local AI MCP access stay disabled by default until you turn them on in Settings. Quiet Hours suppresses alert notifications during a configurable local schedule.
-- **NexusGlass optical backdrop:** Opt-in translucent window refraction backed by `NSGlassEffectView` / vibrancy on macOS, DXGI desktop capture or DWM Acrylic on Windows, and compositor support on Linux. Five sliders tune **Frost**, **Tint**, **Edge refraction**, **Color saturation**, and **Surface wash** in real time.
-- **Freeze glass while not in front:** Holds the last captured backdrop frame when Nexus moves behind other windows and clears `WDA_EXCLUDEFROMCAPTURE` on Windows so screenshots and screen recordings capture the glass window cleanly.
-- **23 built-in themes and custom color wheel:** Includes `Nexus Default` (follows Light/Dark mode), `Crystal Glass`, `Clean Light`, `Dracula`, `Nord`, `Solarized Dark`, `Solarized Light`, `KDE Breeze Dark`, `KDE Breeze Light`, and `KDE System Scheme` (reads `~/.config/kdeglobals`), plus saved custom presets from the HSV color wheel.
+Watch CPU load, per-core activity, memory pressure, GPU usage and VRAM, network throughput, and storage I/O from one dashboard. A live health summary calls out current bottlenecks at a glance, while smooth scrolling graphs and 16-segment VFD meters update in real time.
+
+### Process Manager, Efficiency Mode & File Lock Finder
+
+Inspect every running process in a sortable list or tree view with live search, filters, and a details pane.
+
+- **Safe process control:** Before terminating, signaling, or changing priority on a process, Nexus verifies its identity twice against the OS so a recycled PID cannot be hit by mistake. Critical system processes stay protected.
+- **Efficiency Mode & CPU affinity:** Throttle background apps into low-power Efficiency Mode straight from the toolbar or context menu on all three platforms. On Windows and Linux, you can also assign per-process CPU core affinity.
+- **Drag-and-drop File Lock Finder:** Drop any locked file or folder onto the Nexus window, or click **File Locks...** from Processes or Disk Space, to see which process holds it open. End the locking process right inside the modal and click **Recheck** to confirm it released.
 
 <p align="center">
-  <img src="docs/screenshots/theme-presets-macos.png" alt="Six theme presets in a 3 by 2 grid: Nexus Default, Clean Light, Cherry Blossom, Neon, Outer Space, Solarized Light">
+  <img src="docs/screenshots/processes-macos.png" alt="Processes view showing live search, List and Tree toggle, sortable columns, and a process details pane">
+  <br>
+  <sub>Processes view with search, List and Tree modes, filters, and a live details pane.</sub>
 </p>
 
+### Disk Space Analyzer
+
+Find what is filling your drive without waiting through background scans at startup. Disk Space scans only when you open the view.
+
+- **Visual breakdown:** Explore folders with an interactive squarified treemap and a 7-category storage breakdown.
+- **Duplicate file finder:** Locate exact duplicates using a 2-pass SHA-256 check.
+- **Snapshot diffs:** Compare saved local snapshots to see which directories grew since your last scan.
+
 <p align="center">
-  <img src="docs/screenshots/theme-switch.gif" alt="Theme picker switching between Clean Light, Neon, and Cherry Blossom">
+  <img src="docs/screenshots/disk-space-macos.png" alt="Disk Space view displaying folder analysis, guided permission status, and the Ocean Metaballs GPU visualizer">
+  <br>
+  <sub>Disk Space Analyzer with guided permission status and a built-in GPU visualizer.</sub>
 </p>
 
-### Zero-Admin Telemetry and Disk SMART Health
+### Historical Health Trends & Unprivileged Disk SMART
 
-- **Unprivileged hardware monitoring:** CPU load, per-core activity, memory pressure, GPU telemetry, network throughput, and storage I/O work under a standard user account with no installer bloat or admin prompt required for core monitoring.
-- **Unprivileged Disk SMART & SSD temperatures:** Reads physical disk health and NVMe/SSD temperatures via `ioreg` (`IONVMeController` / `IOBlockStorageDevice`) on macOS, `/sys/block` + `hwmon` on Linux, and `DeviceIoControl` on Windows for allowlisted `stornvme`, `storahci`, and `atapi` controllers (proprietary RAID/VMD drivers are skipped rather than probed unsafely).
-
-<p align="center">
-  <img src="docs/screenshots/system-info-macos.png" alt="System Info and Health view on macOS showing hardware specifications, subsystem VFD cards, and health trend chart">
-</p>
-
-### Drag-and-Drop File Lock Finder
-
-- **Find what is locking a file or folder:** Drop any file or folder onto the Nexus window, or click **File Locks...** from Processes or Disk Space to pick a path.
-- **Native OS backends:** Queries Windows Restart Manager (with binary-split batching to isolate protected entries), `lsof -F pcn` on macOS, and `/proc/*/fd` target resolution on Linux.
-- **Inline verified End Process:** Terminate locking processes straight from the File Lock Finder modal using double-checked `ProcessKey` identity verification, then click **Recheck** to confirm release.
-
-### Health Trends Historical Time-Travel
-
-- **Click or drag to inspect past spikes:** In **System Info & Health**, click any point on the Health Trends chart to pin the nearest recorded bucket (within ±120 seconds) or drag across a time window to aggregate historical process rollups from local SQLite `telemetry.db`.
-- **Inspect top consumers after the fact:** Review which processes drove CPU, peak CPU, memory, GPU, disk, or network load during past incidents, then return to live monitoring with one click.
-
-### Disk Space Analyzer, Shaders, and Popout Mini-Monitor
-
-- **Interactive Disk Space tools:** Squarified treemap, 7-category storage breakdown, 2-pass SHA-256 duplicate finder, SQLite snapshot diffs, and three `naga`-validated WGSL shaders (`Ocean Metaballs`, `48x26 Defrag Blocks`, `Tempest Vector Tunnel`).
-- **Composable dashboard pages:** Arrange rows, columns, and tiles across 14 tile faces (including live scrolling charts and 16-segment VFD meters), edit with Cmd/Ctrl+Z undo/redo, and import/export `.nexuspage` files.
-- **Transparent `.nexusskin` Popout HUD:** Detach a borderless mini-monitor sharing the primary `wgpu` device with 5 bundled skins (`Console`, `Traces`, `Winamp`, `Windows Media Player`, `Windows Task Manager`), configurable window level (`TopMost`, `Normal`, `Desktop`), adjustable opacity, and opaque-on-hover mode.
+- **Health Trends time-travel:** Open **System Info & Health** and click any point on the Health Trends chart (within ±120 seconds) or drag across a time window. Nexus queries local SQLite history and shows which processes drove past CPU, memory, GPU, disk, or network spikes.
+- **Unprivileged Disk SMART & SSD temperatures:** Read physical drive health and NVMe/SSD temperatures without admin rights across macOS, Linux, and standard Windows NVMe and SATA controllers. Proprietary RAID and VMD controllers are skipped rather than probed unsafely.
 
 <p align="center">
-  <img src="docs/screenshots/disk-space-macos.png" alt="Disk Space view on macOS with guided Full Disk Access card and 3D WGSL Ocean Metaballs visualizer">
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/popout-winamp-macos.png" width="290" alt="Winamp .nexusskin pop-out mini-monitor showing CPU, GPU, Memory, and Thermal VFD readouts">
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/pages-macos.png" alt="Composable Thermals page in the Pages sidebar">
+  <img src="docs/screenshots/system-info-macos.png" alt="System Info and Health view showing hardware specifications, subsystem VFD cards, and the interactive Health Trends chart">
+  <br>
+  <sub>System Info and Health view with hardware specs, subsystem status cards, and historical Health Trends.</sub>
 </p>
 
 ---
 
-## For Power Users & Developers
+## Themes, Visuals & Customization
 
-### Verified Process Control, Efficiency Mode (EcoQoS), and Opt-In Automation
+### 23 Built-In Themes & Custom Color Wheel
 
-- **PID-reuse safety:** Every process carries a `ProcessKey(pid, creation_token_us, uid)` verified twice against the kernel around every signal, priority, affinity, or termination action so recycled PIDs cannot be hit by mistake. Critical OS processes and PIDs are blocked by `check_critical_process_for_os`.
-- **Efficiency Mode (EcoQoS):** Throttle background processes from the Processes toolbar, context menu, or automation rules using native OS calls: `SetProcessInformation(ProcessPowerThrottling)` paired with `IDLE_PRIORITY_CLASS` on Windows, `setpriority(PRIO_DARWIN_BG)` on macOS, and `nice +19` on Linux.
-- **CPU affinity & live rules:** Set per-process CPU core affinity on Windows (`SetProcessAffinityMask`) and Linux (`sched_setaffinity`). When **Execute automation actions automatically** is enabled in Settings, `RulesEngine`, `AutoBalanceService`, and `IdleThrottleService` apply wildcard priority and EcoQoS actions with bounded per-process deduplication.
+Pick from 23 presets, including `Nexus Default` (follows your OS Light or Dark mode), `Crystal Glass`, `Clean Light`, `Dracula`, `Nord`, `Solarized Dark`, `Solarized Light`, `KDE Breeze Dark`, `KDE Breeze Light`, and `KDE System Scheme` (reads `~/.config/kdeglobals`). An interactive HSV color wheel lets you build and save custom color presets.
 
 <p align="center">
-  <img src="docs/screenshots/processes-macos.png" alt="Processes view on macOS with search, List and Tree views, Show filter, Details pane, and column controls">
+  <img src="docs/screenshots/theme-presets-macos.png" alt="Grid of six Nexus themes: Nexus Default, Clean Light, Cherry Blossom, Neon, Outer Space, and Solarized Light">
+  <br>
+  <sub>Six of the 23 built-in themes: Nexus Default, Clean Light, Cherry Blossom, Neon, Outer Space, and Solarized Light.</sub>
 </p>
 
-### Two-Layer Windows Telemetry (Zero Bundled Kernel Drivers)
+<p align="center">
+  <img src="docs/screenshots/theme-switch.gif" alt="Animated preview of the theme picker switching live between Clean Light, Neon, and Cherry Blossom">
+  <br>
+  <sub>Live theme switching between Clean Light, Neon, and Cherry Blossom.</sub>
+</p>
 
-- **Layer 1 (Default, User-Mode Only):** Collects CPU usage, hybrid P/E/LP-E core topology (`GetLogicalProcessorInformationEx` + `CPUID.1A.0`), Windows EMI RAPL package power via PDH, GPU load and VRAM via NVML or DXGI/PDH, SetupAPI D3 power-state checks (so sleeping Optimus/MUXless dGPUs stay asleep), physical NIC throughput (`GetIfTable2`), disk I/O (`IOCTL_DISK_PERFORMANCE`), TCP/UDP sockets (`GetExtendedTcpTable` / `GetExtendedUdpTable`), Windows SCM services, and unprivileged SMART telemetry.
-- **Layer 2 (Opt-In Hardware Sensor Bridges):** Enable **HWiNFO Shared Memory** (`Global\HWiNFO_SENS_SM2`) or **LibreHardwareMonitor** local HTTP JSON (`http://127.0.0.1:8085/data.json`) in **Settings > Remote & Updates** to pull CPU die, RAM DIMM, VRM, voltage, and fan RPM sensors into Nexus without shipping any kernel driver inside Nexus.
+### Composable Dashboard Pages
 
-### Built-In Read-Only `nexus --mcp` Server
+Arrange rows, columns, and tiles across 14 tile faces, including scrolling charts, gauges, and 16-segment VFD meters. Drag rows to reorder them, undo or redo changes with `Cmd+Z` / `Ctrl+Z`, add extra pages to the sidebar from templates, and export or import `.nexuspage` files.
 
-Run `nexus --mcp` (or `nexus mcp`) to start a local Model Context Protocol stdio JSON-RPC 2.0 server supporting MCP protocol versions `2024-11-05` through `2025-11-25` with zero network listeners.
+<p align="center">
+  <img src="docs/screenshots/pages-macos.png" alt="Custom Thermals dashboard page built with composable rows and sensor tiles">
+  <br>
+  <sub>A custom Thermals page created in the Pages sidebar.</sub>
+</p>
 
-- **8 read-only tools:** `get_overview`, `list_processes`, `get_process`, `query_history`, `get_history_processes`, `list_services`, `list_startup_items`, and `list_disks`.
-- **Strict privacy redaction:** DTOs strip hostnames, service binary paths and user accounts, startup commands and arguments, and network socket endpoints, and redact local home paths (`/Users/<name>`, `/home/<name>`, `<drive>:\Users\<name>`) to `<user>`.
-- **One-click client setup:** Enable **Local AI Access (MCP)** in **Settings > Remote & Updates > AI Access** to inspect the resolved binary path and copy the ready-to-paste JSON server config.
+<p align="center">
+  <img src="docs/screenshots/page-edit.gif" alt="Animated preview of page edit mode adding a new row and discarding the change">
+  <br>
+  <sub>Page edit mode adding and discarding a row.</sub>
+</p>
 
-### Observability, TUI, and CLI
+### Transparent Popout Mini-Monitors & GPU Visualizers
 
-The `nexus` binary ships inside the macOS `.app` bundle and in all NexusCLI archives:
+- **Popout mini-monitors (`.nexusskin`):** Detach a borderless HUD with 5 bundled skins: `Winamp`, `Windows Media Player`, `Windows Task Manager`, `Console`, and `Traces`. Set the window level (`TopMost`, `Normal`, or `Desktop`), adjust opacity, or keep it translucent until you hover over it.
+- **Built-in GPU visualizers:** Switch between three hardware-accelerated WGSL visualizers (`Ocean Metaballs`, `48x26 Defrag Blocks`, and `Tempest Vector Tunnel`) in Disk Space or full-screen with `F12`.
+
+<p align="center">
+  <img src="docs/screenshots/popout-winamp-macos.png" width="290" alt="Winamp-styled transparent popout mini-monitor showing CPU, GPU, Memory, and Thermal VFD readouts">
+  <br>
+  <sub>The Winamp popout mini-monitor skin detached from the main window.</sub>
+</p>
+
+---
+
+## Opt-In Features (Off by Default)
+
+Every feature below stays switched off on a fresh install. Nothing runs in the background or opens a port until you turn it on in **Settings**. (Existing users upgrading from an earlier release keep their saved preferences.)
+
+- **NexusGlass translucent window backdrop:** Off by default to keep idle GPU and RAM overhead low, and clamped automatically when OS Reduced Transparency is active. Turn it on in Settings (or preview it live in the welcome tour) for real-time optical refraction with five live sliders (**Frost**, **Tint**, **Edge refraction**, **Color saturation**, **Surface wash**) and **Freeze glass while not in front** so screenshots and screen recordings stay clean.
+- **Automatic Process Rules & Background Automation:** Wildcard priority rules, auto-balancing, and idle Efficiency Mode throttling never modify your processes until you enable **Execute automation actions automatically** in Settings. Quiet Hours can also mute alert notifications on a local schedule.
+- **Windows Layer 2 Sensor Bridges:** Pull CPU die, RAM DIMM, VRM, voltage, and fan RPM sensors on Windows from **HWiNFO64** shared memory or **LibreHardwareMonitor** local HTTP without Nexus bundling any kernel drivers.
+- **Local AI Access (`nexus --mcp`):** A read-only local stdio Model Context Protocol server with 8 inspection tools, zero network listeners, and strict redaction of hostnames, user home paths, service binary paths, and socket endpoints. Enable it in **Settings > Remote & Updates > AI Access** to copy a ready-to-paste client config.
+- **Encrypted Companion Remote Server & Alert Webhooks:** Nexus opens zero network listeners and sends no outbound alerts unless you explicitly configure a webhook or start the companion remote server.
+
+---
+
+## More Views
+
+Nexus includes 18 views in the desktop sidebar: Summary (Dashboard), Composable Pages, Processes, Performance, Apple Silicon / SoC & Thermals, Power & Freq, Disk Space, Connections, Wireless & LAN Radar, Services, Startup Apps, Drivers, Installed Apps, Users, System Info & Health, Benchmarks, Flight Recorder, Honesty & Provenance, and Settings.
+
+| | |
+| :---: | :---: |
+| <img src="docs/screenshots/performance-macos.png" width="400" alt="Performance view displaying total, user, and kernel CPU curves and per-core sparklines"><br>**Performance:** total, user, and kernel CPU curves plus per-core sparklines | <img src="docs/screenshots/apple-silicon-macos.png" width="400" alt="Apple Silicon and Thermals view displaying cluster residency, GPU telemetry, and die sensors"><br>**SoC & Thermals:** cluster residency, GPU telemetry, and die sensors |
+| <img src="docs/screenshots/benchmarks-macos.png" width="400" alt="Benchmarks view with CPU, GPU, disk, and internet benchmark suites"><br>**Benchmarks:** CPU, offscreen GPU, uncached disk, and internet suites | <img src="docs/screenshots/honesty-macos.png" width="400" alt="Honesty and Provenance view auditing live sensor states, quality tiers, and data sources"><br>**Honesty & Provenance:** live sensor state, quality tier, and data source audit |
+| <img src="docs/screenshots/drivers-macos.png" width="400" alt="Drivers view listing loaded system drivers and extensions"><br>**Drivers:** kernel extensions, DriverKit, and loaded system drivers | <img src="docs/screenshots/settings-macos.png" width="400" alt="Settings view for themes, NexusGlass, automation, Layer 2 bridges, AI Access, and updates"><br>**Settings:** themes, NexusGlass, automation, sensor bridges, AI Access, and updates |
+
+<p align="center">
+  <img src="docs/screenshots/live-graphs.gif" alt="Animated preview of the Processor card scrolling in real time during a CPU spike">
+  <br>
+  <sub>Real-time scrolling Processor card during a CPU spike.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/vfd-meters.gif" alt="Animated preview of 16-segment VFD meters updating for CPU Load, Memory Used, and GPU Active">
+  <br>
+  <sub>16-segment VFD meters updating live for CPU Load, Memory Used, and GPU Active.</sub>
+</p>
+
+---
+
+## Power Users, CLI & Technical Details
+
+### Terminal Dashboard (TUI) & CLI
+
+The `nexus` binary ships inside the macOS `.app` bundle and in all CLI archives:
 
 ```bash
 nexus tui                                     # 8-pane ratatui terminal dashboard
@@ -140,7 +194,7 @@ nexus rules status                            # Evaluate automation rules
 nexus benchmark --suite all --duration-secs 5 # 4-suite hardware benchmark (NexusScore)
 nexus trace record --seconds 5                # Record a .nexustrace flight recorder capture
 nexus export --format csv --last 24h          # Full-range SQLite export (supports d/h/m/s, up to 100k rows)
-nexus prometheus --port 9182                  # Serve Honesty-preserving /metrics endpoint
+nexus prometheus --port 9182                  # Serve honesty-preserving /metrics endpoint
 nexus prometheus --grafana                    # Print Grafana dashboard JSON
 nexus prometheus --telegraf                   # Print Telegraf TOML config
 nexus remote --port 51843                     # Run ChaCha20-Poly1305 encrypted Bonjour server
@@ -150,50 +204,7 @@ nexus --mcp                                   # Run read-only stdio MCP server
 
 Override the SQLite telemetry history path at runtime with `NEXUS_TELEMETRY_DB_PATH`.
 
----
-
-## Views & Media Gallery
-
-Nexus provides 18 views across the desktop sidebar: Summary (Dashboard), Composable Pages, Processes, Performance, Apple Silicon / SoC & Thermals, Power & Freq, Disk Space, Connections, Wireless & LAN Radar, Services, Startup Apps, Drivers, Installed Apps, Users, System Info & Health, Benchmarks, Flight Recorder, Honesty & Provenance, and Settings.
-
-| | |
-| :---: | :---: |
-| <img src="docs/screenshots/performance-macos.png" width="400" alt="Performance view on macOS"><br>**Performance:** total, user, and kernel CPU curves and per-core sparklines | <img src="docs/screenshots/apple-silicon-macos.png" width="400" alt="Apple Silicon view on macOS"><br>**Apple Silicon / SoC & Thermals:** cluster residency, GPU, and die sensors |
-| <img src="docs/screenshots/benchmarks-macos.png" width="400" alt="Benchmarks view on macOS"><br>**Benchmarks:** CPU, offscreen wgpu GPU, uncached disk, and internet suites | <img src="docs/screenshots/honesty-macos.png" width="400" alt="Honesty and Provenance view on macOS"><br>**Honesty & Provenance:** live `ValueState`, quality tier, and `SourceId` audit |
-| <img src="docs/screenshots/drivers-macos.png" width="400" alt="Drivers view on macOS"><br>**Drivers:** kernel extensions, DriverKit, and loaded system drivers | <img src="docs/screenshots/settings-macos.png" width="400" alt="Settings view on macOS"><br>**Settings:** NexusGlass, 23 themes, automation, Layer 2 bridges, AI Access, and updates |
-
-<p align="center">
-  <img src="docs/screenshots/live-graphs.gif" alt="Real-time scrolling Processor card graph during a CPU spike">
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/vfd-meters.gif" alt="16-segment VFD meters updating for CPU Load, Memory Used, and GPU Active">
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/page-edit.gif" alt="Composable page edit mode adding and discarding a row">
-</p>
-
----
-
-## Honest Platform Capability Matrix
-
-| Capability | macOS | Windows | Linux |
-| :--- | :--- | :--- | :--- |
-| **CPU, Memory, Process Table & Disk I/O** | Unprivileged (Mach, `libproc`, `sysctl`) | Unprivileged (Win32 Toolhelp32, `GetSystemTimes`, `IOCTL_DISK_PERFORMANCE`) | Unprivileged (`/proc`, `/sys`, `statvfs`) |
-| **CPU Topology & Package Power** | Unprivileged (`libIOReport` E/P clusters & Watts) | Unprivileged (P/E/LP-E topology + EMI RAPL via PDH) | Unprivileged (`/sys` hybrid topology + powercap RAPL; `EACCES` reported honestly if restricted) |
-| **GPU Telemetry** | Unprivileged (`IOAccelerator` / `libIOReport`) | Unprivileged (NVML with D3 sleep guard + DXGI/PDH fallback) | Unprivileged (`/sys/class/drm`, `hwmon`, `nvidia-smi`) |
-| **Disk SMART & SSD Temps** | Unprivileged (`ioreg` NVMe / block devices) | Unprivileged (`DeviceIoControl` for `stornvme`/`storahci`/`atapi`; proprietary RAID/VMD skipped) | Unprivileged (`/sys/block` + `hwmon` / NVMe sysfs) |
-| **Board / VRM / Fan / DIMM Sensors** | Unprivileged (`AppleSMC` channels where exposed) | Opt-in Layer 2 bridge (HWiNFO64 SM2 or LibreHardwareMonitor HTTP) | Unprivileged (`/sys/class/hwmon` where kernel exposes sensors) |
-| **File Lock Finder** | Unprivileged (`lsof -F pcn`) | Unprivileged (Restart Manager API) | Unprivileged (`/proc/*/fd`; root-owned processes hidden without elevation) |
-| **Efficiency Mode & Affinity** | `PRIO_DARWIN_BG` (affinity unsupported by XNU) | `ProcessPowerThrottling` EcoQoS + `SetProcessAffinityMask` | `nice +19` fallback + `sched_setaffinity` |
-| **Wi-Fi SSID & Disk Root Scan** | Requires Location Services (SSID) and Full Disk Access (protected paths); guided unlock cards shown | Unprivileged (`netsh wlan`); protected system dirs need elevation | Unprivileged (`nmcli` / `iw` / `/proc/net/wireless`) |
-| **Window Backdrop (`NexusGlass`)** | `NSGlassEffectView` (macOS 26+) / Vibrancy | DXGI Desktop Duplication capture or DWM Acrylic | Compositor translucency / solid fallback |
-| **Live Automation & `nexus --mcp`** | Opt-in (`false` by default) | Opt-in (`false` by default) | Opt-in (`false` by default) |
-
----
-
-## Privacy & Security
+### Privacy & Security
 
 - **Zero telemetry and zero crash reporting:** Nexus makes no background analytics, telemetry, or crash-upload connections. Outbound requests occur only when you run a network benchmark, configure an alert webhook, start the companion remote server, or check for updates.
 - **Zero bundled kernel drivers:** Nexus ships no `.sys` or `.kext` drivers, avoiding kernel-level anti-cheat conflicts and driver signing risks.
@@ -202,6 +213,41 @@ Nexus provides 18 views across the desktop sidebar: Summary (Dashboard), Composa
 - **Minisign-verified updates:** In-app updates verify both the release feed and the downloaded archive against an embedded minisign public key before replacing files (`nexus-update`).
 - **Encrypted companion remote:** The optional companion server uses X25519 key exchange, HKDF-SHA256, and ChaCha20-Poly1305 AEAD over `_nexus-remote._tcp` Bonjour/mDNS.
 - **License:** Released under the [MIT License](LICENSE). See [SECURITY.md](SECURITY.md) for vulnerability reporting.
+
+<details>
+<summary><strong>Honest Platform Capability Matrix (macOS, Windows, Linux)</strong></summary>
+
+<br>
+
+| Capability | macOS | Windows | Linux |
+| :--- | :--- | :--- | :--- |
+| **CPU, Memory, Process Table & Disk I/O** | Unprivileged (Mach, `libproc`, `sysctl`) | Unprivileged (Win32 Toolhelp32, `GetSystemTimes`, `IOCTL_DISK_PERFORMANCE`) | Unprivileged (`/proc`, `/sys`, `statvfs`) |
+| **CPU Topology & Package Power** | Unprivileged (`libIOReport` E/P clusters & Watts) | Unprivileged (P/E/LP-E topology + EMI RAPL via PDH) | Unprivileged (`/sys` hybrid topology + powercap RAPL, `EACCES` reported honestly if restricted) |
+| **GPU Telemetry** | Unprivileged (`IOAccelerator` / `libIOReport`) | Unprivileged (NVML with D3 sleep guard + DXGI/PDH fallback) | Unprivileged (`/sys/class/drm`, `hwmon`, `nvidia-smi`) |
+| **Disk SMART & SSD Temps** | Unprivileged (`ioreg` NVMe / block devices) | Unprivileged (`DeviceIoControl` for `stornvme`/`storahci`/`atapi`, proprietary RAID/VMD skipped) | Unprivileged (`/sys/block` + `hwmon` / NVMe sysfs) |
+| **Board / VRM / Fan / DIMM Sensors** | Unprivileged (`AppleSMC` channels where exposed) | Opt-in Layer 2 bridge (HWiNFO64 SM2 or LibreHardwareMonitor HTTP) | Unprivileged (`/sys/class/hwmon` where kernel exposes sensors) |
+| **File Lock Finder** | Unprivileged (`lsof -F pcn`) | Unprivileged (Restart Manager API with binary-split batching) | Unprivileged (`/proc/*/fd`, root-owned processes hidden without elevation) |
+| **Efficiency Mode & Affinity** | `PRIO_DARWIN_BG` (affinity unsupported by XNU) | `ProcessPowerThrottling` EcoQoS + `SetProcessAffinityMask` | `nice +19` fallback + `sched_setaffinity` |
+| **Wi-Fi SSID & Disk Root Scan** | Requires Location Services (SSID) and Full Disk Access (protected paths), guided permission cards shown | Unprivileged (`netsh wlan`), protected system dirs need elevation | Unprivileged (`nmcli` / `iw` / `/proc/net/wireless`) |
+| **Window Backdrop (`NexusGlass`)** | `NSGlassEffectView` (macOS 26+) / Vibrancy | DXGI Desktop Duplication capture or DWM Acrylic | Compositor translucency / solid fallback |
+| **Live Automation & `nexus --mcp`** | Opt-in (`false` by default) | Opt-in (`false` by default) | Opt-in (`false` by default) |
+
+</details>
+
+<details>
+<summary><strong>Rust Architecture & Telemetry Internals</strong></summary>
+
+<br>
+
+- **Workspace layout:** 10-crate Rust 2024 workspace (`nexus-core`, `nexus-collectors-macos`, `nexus-collectors-linux`, `nexus-collectors-windows`, `nexus-disk`, `nexus-automation`, `nexus-glass`, `nexus-ui`, `nexus-cli`, `nexus-update`) built on `egui`, `wgpu`, `winit`, and `ratatui`. Core, disk, automation, UI, and CLI crates enforce `#![forbid(unsafe_code)]`, while OS collector crates isolate native platform calls.
+- **Typed honesty envelope:** Every reading travels inside `Metric<T>` carrying an 8-state `ValueState`, a 4-tier `MetricQuality`, and an interned `SourceId`. Cross-sensor coherence checks prevent inconsistent display states.
+- **PID-reuse safety:** Every process action carries a `ProcessKey(pid, creation_token_us, uid)` verified twice against the kernel around every signal, priority, affinity, or termination call. Critical OS processes and PIDs are blocked by `check_critical_process_for_os`.
+- **Efficiency Mode & automation:** Uses `SetProcessInformation(ProcessPowerThrottling)` paired with `IDLE_PRIORITY_CLASS` on Windows, `setpriority(PRIO_DARWIN_BG)` on macOS, and `nice +19` on Linux. When enabled in Settings, `RulesEngine`, `AutoBalanceService`, and `IdleThrottleService` run with bounded per-process deduplication.
+- **Two-layer Windows telemetry:** Layer 1 (default, user-mode) reads `GetLogicalProcessorInformationEx` + `CPUID.1A.0` for hybrid P/E/LP-E topology, EMI RAPL package power via PDH, NVML or DXGI/PDH GPU load and VRAM with SetupAPI D3 power-state checks so sleeping Optimus/MUXless dGPUs stay asleep, `GetIfTable2`, `IOCTL_DISK_PERFORMANCE`, `GetExtendedTcpTable` / `GetExtendedUdpTable`, Windows SCM services, and allowlisted `DeviceIoControl` SMART telemetry. Layer 2 (opt-in) connects to `Global\HWiNFO_SENS_SM2` or `http://127.0.0.1:8085/data.json`.
+- **Read-only MCP server:** `nexus --mcp` (or `nexus mcp`) runs a local stdio JSON-RPC 2.0 server supporting MCP protocol versions `2024-11-05` through `2025-11-25` with 8 read-only tools (`get_overview`, `list_processes`, `get_process`, `query_history`, `get_history_processes`, `list_services`, `list_startup_items`, `list_disks`) and automatic redaction of hostnames, binary paths, accounts, socket endpoints, and local home directories (`/Users/<name>`, `/home/<name>`, `<drive>:\Users\<name>` -> `<user>`).
+- **NexusGlass & popout rendering:** The popout HUD shares the primary `wgpu` device, and all three built-in WGSL shaders are `naga`-validated at compile/test time. On Windows, **Freeze glass while not in front** holds the last captured frame and clears `WDA_EXCLUDEFROMCAPTURE` for clean screen capture.
+
+</details>
 
 ---
 
