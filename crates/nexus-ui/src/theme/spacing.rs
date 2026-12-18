@@ -33,6 +33,18 @@ pub const TEXT_CAPTION: f32 = 11.0;
 /// The four allowed text sizes, largest first.
 pub const TEXT_SIZES: [f32; 4] = [TEXT_TITLE, TEXT_SECTION, TEXT_BODY, TEXT_CAPTION];
 
+/// `Inter-Medium` font at `size` logical pixels (registered in `configure_bundled_fonts`).
+#[inline]
+pub fn font_medium(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("medium".into()))
+}
+
+/// `Inter-SemiBold` font at `size` logical pixels (registered in `configure_bundled_fonts`).
+#[inline]
+pub fn font_semibold(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("semibold".into()))
+}
+
 /// Layout density. Scales spacing tokens only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Density {
@@ -135,14 +147,14 @@ pub fn apply_to_style(style: &mut egui::Style, density: Density) {
     use egui::{FontId, Margin, TextStyle, vec2};
     let sm = density.space_sm();
     let xs = density.space_xs();
-    style.spacing.item_spacing = vec2(sm, xs);
-    style.spacing.button_padding = vec2(sm, xs);
+    style.spacing.item_spacing = vec2(sm, xs + 1.0);
+    style.spacing.button_padding = vec2(sm + 2.0, xs + 1.0);
     // Cards (`hig_card`) read their padding from `window_margin`, so it is the card token.
     style.spacing.window_margin = Margin::same(density.card_padding() as i8);
     style.spacing.menu_margin = Margin::same(density.space_sm() as i8);
     style
         .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(TEXT_TITLE));
+        .insert(TextStyle::Heading, font_semibold(TEXT_TITLE));
     style
         .text_styles
         .insert(TextStyle::Body, FontId::proportional(TEXT_BODY));

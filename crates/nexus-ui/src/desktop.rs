@@ -1416,61 +1416,86 @@ fn release_payload<T: std::any::Any + Send + Sync>(resp: &egui::Response) -> Opt
 
 /// A sidebar section caption (OVERVIEW, PAGES, ...).
 fn sidebar_section_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(
-        RichText::new(title)
-            .font(FontId::proportional(TEXT_CAPTION))
-            .strong()
-            .color(ui.visuals().weak_text_color()),
-    );
-    ui.add_space(SPACE_XS);
+    let weak = ui.visuals().weak_text_color();
+    let muted = Color32::from_rgba_unmultiplied(weak.r(), weak.g(), weak.b(), 190);
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 8,
+            top: 2,
+            bottom: 3,
+        })
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(title)
+                    .font(crate::theme::spacing::font_semibold(11.5))
+                    .color(muted),
+            );
+        });
 }
 
-/// One sidebar row: accent fill and stroke when selected. Returns the click response.
+/// One sidebar row: comfortable 14 px native sizing with soft fill, hover highlight,
+/// and a 3 px left-edge accent pill when selected (matching macOS System Settings / RustyFiles).
 fn sidebar_nav_row(
     ui: &mut egui::Ui,
     title: &str,
     selected: bool,
     accent: Color32,
 ) -> egui::Response {
+    let is_dark = ui.visuals().dark_mode;
     let row_fill = if selected {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+        Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            if is_dark { 32 } else { 24 },
+        )
     } else {
         Color32::TRANSPARENT
     };
-    let row_stroke = if selected {
-        Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
-        )
-    } else {
-        Stroke::NONE
-    };
     let text = if selected {
         RichText::new(title)
-            .font(FontId::proportional(TEXT_BODY))
-            .strong()
-            .color(accent)
+            .font(crate::theme::spacing::font_medium(14.0))
+            .color(ui.visuals().strong_text_color())
     } else {
         RichText::new(title)
-            .font(FontId::proportional(TEXT_BODY))
+            .font(FontId::proportional(14.0))
             .color(ui.visuals().text_color())
     };
-    egui::Frame::new()
+    let resp = egui::Frame::new()
         .fill(row_fill)
-        .stroke(row_stroke)
         .corner_radius(CornerRadius::same(7))
-        .inner_margin(egui::Margin::symmetric(SPACE_SM as i8, SPACE_XS as i8))
+        .inner_margin(egui::Margin::symmetric(12, 6))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.add(egui::Label::new(text).selectable(false));
         })
         .response
         .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if selected {
+        let pill_rect = Rect::from_min_max(
+            Pos2::new(resp.rect.min.x + 2.0, resp.rect.min.y + 7.0),
+            Pos2::new(resp.rect.min.x + 5.0, resp.rect.max.y - 7.0),
+        );
+        ui.painter()
+            .rect_filled(pill_rect, CornerRadius::same(2), accent);
+    } else if resp.hovered() {
+        let hover_fill = if is_dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 15)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 11)
+        };
+        ui.painter()
+            .rect_filled(resp.rect, CornerRadius::same(7), hover_fill);
+    }
+    resp
 }
 
 #[derive(Clone, PartialEq)]
 struct CachedThemeSignature {
     display_mode: DisplayMode,
+    instrument_style: nexus_core::InstrumentStyle,
     glass_preset: CrystalGlassPreset,
     custom_preset: Option<ThemePresetMetadata>,
     nexusglass_enabled: bool,
@@ -4441,6 +4466,7 @@ impl GuiApp {
         };
         let theme_sig = CachedThemeSignature {
             display_mode: self.app.theme.display_mode,
+            instrument_style: self.app.theme.instrument_style,
             glass_preset: self.app.theme.glass_preset,
             custom_preset: self.app.theme.custom_preset.clone(),
             nexusglass_enabled: glass_on,
@@ -4468,10 +4494,11 @@ impl GuiApp {
             let (win_wash, card_wash) =
                 crate::theme::glass_washes(is_dark, self.app.theme.nexusglass_surface_wash);
             let (win_alpha, card_alpha) = if glass_on {
-                (
-                    (win_wash * 255.0).round().clamp(0.0, 255.0) as u8,
-                    (card_wash * 255.0).round().clamp(0.0, 255.0) as u8,
-                )
+                let raw_win = (win_wash * 255.0).round().clamp(0.0, 255.0) as u8;
+                let raw_card = (card_wash * 255.0).round().clamp(0.0, 255.0) as u8;
+                // Keep vibrancy on the sidebar/backdrop while keeping content cards calm and readable.
+                let min_card = if is_dark { 222 } else { 236 };
+                (raw_win, raw_card.max(min_card))
             } else {
                 (255, 255)
             };
@@ -4539,11 +4566,11 @@ impl GuiApp {
             );
             visuals.hyperlink_color = text_acc;
             if meta.is_specular_enabled {
-                let spec_alpha = (meta.specular_intensity.clamp(0.1, 1.0) * 140.0) as u8;
+                let spec_alpha = (meta.specular_intensity.clamp(0.1, 1.0) * 24.0) as u8;
                 let border_col = if is_dark {
                     Color32::from_rgba_unmultiplied(255, 255, 255, spec_alpha)
                 } else {
-                    Color32::from_rgba_unmultiplied(15, 23, 42, spec_alpha / 2)
+                    Color32::from_rgba_unmultiplied(15, 23, 42, spec_alpha)
                 };
                 visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border_col);
             }
@@ -4666,8 +4693,7 @@ impl GuiApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Nexus System Monitor")
-                            .font(FontId::proportional(TEXT_SECTION))
-                            .strong()
+                            .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
                             .color(ui.visuals().strong_text_color()),
                     );
                     let h_word = match health_summary.overall_level {
@@ -4917,10 +4943,10 @@ impl GuiApp {
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(sidebar_fill)
-                    .inner_margin(egui::Margin::same(SPACE_MD as i8)),
+                    .inner_margin(egui::Margin::symmetric(10, 12)),
             )
-            .default_size(234.0)
-            .min_size(222.0)
+            .default_size(240.0)
+            .min_size(226.0)
             .show(ui, |ui| {
                 egui::Panel::bottom("nexus_sidebar_footer")
                     .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(
@@ -4965,7 +4991,7 @@ impl GuiApp {
                         });
                     });
 
-                let nav_height = ui.available_height().max(120.0);
+                let nav_height = (ui.available_height() - 6.0).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("nav_scroll")
                     .max_height(nav_height)
@@ -5001,7 +5027,7 @@ impl GuiApp {
                             GuiView::SIDEBAR_SECTIONS.iter().enumerate()
                         {
                             if sec_idx > 0 {
-                                ui.add_space(SPACE_SM);
+                                ui.add_space(SPACE_MD);
                             }
                             sidebar_section_title(ui, section_title);
                             for &nav in *views {
@@ -5040,6 +5066,7 @@ impl GuiApp {
                                 }
                             }
                         }
+                        ui.add_space(SPACE_MD);
                     });
             });
         if let Some(id) = page_click {
@@ -6980,11 +7007,10 @@ impl GuiApp {
             ui.set_min_height(inner_h);
             ui.label(
                 RichText::new("LIVE METERS")
-                    .font(FontId::proportional(TEXT_CAPTION))
-                    .strong()
+                    .font(crate::theme::spacing::font_semibold(TEXT_CAPTION))
                     .color(ui.visuals().weak_text_color()),
             );
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             let meters = [
                 (
                     "CPU",
@@ -7017,7 +7043,7 @@ impl GuiApp {
             ];
             for (idx, (title, readout, level, target, hint)) in meters.into_iter().enumerate() {
                 if idx > 0 {
-                    ui.add_space(3.0);
+                    ui.add_space(5.0);
                 }
                 if draw_clickable_vfd_bar(
                     ui,
@@ -7062,8 +7088,7 @@ impl GuiApp {
                     .add(
                         egui::Label::new(
                             RichText::new("CPU Overview")
-                                .font(FontId::proportional(TEXT_SECTION))
-                                .strong()
+                                .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
                                 .color(ui.visuals().strong_text_color()),
                         )
                         .sense(egui::Sense::click()),
@@ -7083,8 +7108,7 @@ impl GuiApp {
                     }
                     ui.label(
                         RichText::new(self.snapshot.system.cpu_percent.format_with_unit(1, "%"))
-                            .font(FontId::proportional(TEXT_BODY))
-                            .strong()
+                            .font(FontId::monospace(TEXT_BODY))
                             .color(accent),
                     );
                 });
@@ -7157,8 +7181,7 @@ impl GuiApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Top CPU Processes")
-                        .font(FontId::proportional(TEXT_SECTION))
-                        .strong()
+                        .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
                         .color(ui.visuals().strong_text_color()),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -7285,21 +7308,20 @@ impl GuiApp {
                                                 ui.set_min_width(60.0);
                                                 ui.label(
                                                     RichText::new(mem_lbl)
-                                                        .font(FontId::proportional(TEXT_CAPTION))
+                                                        .font(FontId::monospace(TEXT_CAPTION))
                                                         .color(ui.visuals().weak_text_color()),
                                                 );
                                             },
                                         );
                                         ui.add_space(10.0);
                                         ui.allocate_ui_with_layout(
-                                            Vec2::new(48.0, 18.0),
+                                            Vec2::new(56.0, 18.0),
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                ui.set_min_width(48.0);
+                                                ui.set_min_width(56.0);
                                                 ui.label(
                                                     RichText::new(cpu_lbl)
-                                                        .font(FontId::proportional(TEXT_BODY))
-                                                        .strong()
+                                                        .font(FontId::monospace(TEXT_BODY))
                                                         .color(cpu_col),
                                                 );
                                             },
@@ -7424,8 +7446,7 @@ impl GuiApp {
                     .add(
                         egui::Label::new(
                             RichText::new("Memory Utilization")
-                                .font(FontId::proportional(TEXT_SECTION))
-                                .strong()
+                                .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
                                 .color(ui.visuals().strong_text_color()),
                         )
                         .sense(egui::Sense::click()),
@@ -7450,8 +7471,7 @@ impl GuiApp {
                             format_metric_bytes(&self.snapshot.system.mem_used_bytes),
                             format_bytes(total_b as u64)
                         ))
-                        .font(FontId::proportional(TEXT_BODY))
-                        .strong()
+                        .font(FontId::monospace(TEXT_BODY))
                         .color(ui.visuals().strong_text_color()),
                     );
                 });
@@ -9762,11 +9782,17 @@ impl GuiApp {
                     }
                     legend.push((lbl.clone(), col, v));
                 }
+                let center_font =
+                    if self.app.theme.instrument_style == nexus_core::InstrumentStyle::RetroVfd {
+                        FontId::new(TEXT_SECTION, FontFamily::Name("led".into()))
+                    } else {
+                        FontId::monospace(TEXT_SECTION)
+                    };
                 painter.text(
                     center,
                     egui::Align2::CENTER_CENTER,
                     format!("{total_val:.0}%"),
-                    FontId::new(TEXT_SECTION, FontFamily::Name("led".into())),
+                    center_font,
                     accent,
                 );
                 if tile.config.show_legend && !compact {
@@ -9892,14 +9918,14 @@ impl GuiApp {
                     .resolve_value_with_hw(&self.snapshot, hw)
                     .map(|v| format_sensor_value(&v, unit))
                     .unwrap_or_else(|| "Unavailable".to_string());
-                ui.label(
-                    RichText::new(display)
-                        .font(FontId::new(
-                            if compact { TEXT_SECTION } else { TEXT_TITLE },
-                            FontFamily::Name("led".into()),
-                        ))
-                        .color(accent),
-                );
+                let kpi_size = if compact { TEXT_SECTION } else { TEXT_TITLE };
+                let kpi_font =
+                    if self.app.theme.instrument_style == nexus_core::InstrumentStyle::RetroVfd {
+                        FontId::new(kpi_size, FontFamily::Name("led".into()))
+                    } else {
+                        crate::theme::spacing::font_semibold(kpi_size)
+                    };
+                ui.label(RichText::new(display).font(kpi_font).color(accent));
             }
             FaceKind::HorizontalCompositionBar => {
                 for (i, (sp, lbl)) in expanded.iter().enumerate() {
@@ -12360,13 +12386,19 @@ impl GuiApp {
                                             });
                                         }
                                         "ppid" => {
-                                            ui.label(row.snapshot.ppid.to_string());
+                                            ui.label(
+                                                RichText::new(row.snapshot.ppid.to_string())
+                                                    .font(FontId::monospace(TEXT_BODY)),
+                                            );
                                         }
                                         "resident" => {
-                                            ui.label(format!(
-                                                "{:.1} MiB",
-                                                metric_mib(&row.snapshot.resident_bytes)
-                                            ));
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.1} MiB",
+                                                    metric_mib(&row.snapshot.resident_bytes)
+                                                ))
+                                                .font(FontId::monospace(TEXT_BODY)),
+                                            );
                                         }
                                         "cpu_history" => {
                                             if let Some(sp) = spark {
@@ -12381,16 +12413,22 @@ impl GuiApp {
                                             }
                                         }
                                         "disk_read" => {
-                                            ui.label(format!(
-                                                "{:.1} MiB",
-                                                metric_mib(&row.snapshot.disk_read_bytes)
-                                            ));
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.1} MiB",
+                                                    metric_mib(&row.snapshot.disk_read_bytes)
+                                                ))
+                                                .font(FontId::monospace(TEXT_BODY)),
+                                            );
                                         }
                                         "disk_write" => {
-                                            ui.label(format!(
-                                                "{:.1} MiB",
-                                                metric_mib(&row.snapshot.disk_write_bytes)
-                                            ));
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.1} MiB",
+                                                    metric_mib(&row.snapshot.disk_write_bytes)
+                                                ))
+                                                .font(FontId::monospace(TEXT_BODY)),
+                                            );
                                         }
                                         "mem" => {
                                             let label = format!("{mem_disp:.1} MiB");
@@ -14170,13 +14208,17 @@ impl GuiApp {
 
                                     match active_tab {
                                         BenchmarkSubTab::OverallScore => {
+                                            let score_font = if self.app.theme.instrument_style
+                                                == nexus_core::InstrumentStyle::RetroVfd
+                                            {
+                                                FontId::new(34.0, FontFamily::Name("led".into()))
+                                            } else {
+                                                crate::theme::spacing::font_semibold(34.0)
+                                            };
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(format!("{score}"))
-                                                        .font(FontId::new(
-                                                            34.0,
-                                                            FontFamily::Name("led".into()),
-                                                        ))
+                                                        .font(score_font)
                                                         .color(accent),
                                                 );
                                                 ui.add_space(SPACE_MD);
@@ -16570,7 +16612,24 @@ fn load_winit_window_icon() -> Option<winit::window::Icon> {
 
 fn configure_bundled_fonts(ctx: &egui::Context) {
     let (michroma_bytes, led_bytes) = load_standalone_fonts(None);
+    let ui_fonts = crate::assets::load_ui_font_bundle();
     let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "ui-regular".to_owned(),
+        Arc::new(FontData::from_owned(ui_fonts.regular)),
+    );
+    fonts.font_data.insert(
+        "ui-medium".to_owned(),
+        Arc::new(FontData::from_owned(ui_fonts.medium)),
+    );
+    fonts.font_data.insert(
+        "ui-semibold".to_owned(),
+        Arc::new(FontData::from_owned(ui_fonts.semibold)),
+    );
+    fonts.font_data.insert(
+        "ui-mono".to_owned(),
+        Arc::new(FontData::from_owned(ui_fonts.mono)),
+    );
     fonts.font_data.insert(
         "michroma".to_owned(),
         Arc::new(FontData::from_owned(michroma_bytes)),
@@ -16578,6 +16637,13 @@ fn configure_bundled_fonts(ctx: &egui::Context) {
     fonts
         .font_data
         .insert("led".to_owned(), Arc::new(FontData::from_owned(led_bytes)));
+
+    if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+        prop.insert(0, "ui-regular".to_owned());
+    }
+    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+        mono.insert(0, "ui-mono".to_owned());
+    }
 
     let prop_fallbacks = fonts
         .families
@@ -16589,6 +16655,18 @@ fn configure_bundled_fonts(ctx: &egui::Context) {
         .get(&FontFamily::Monospace)
         .cloned()
         .unwrap_or_default();
+
+    let mut medium_list = vec!["ui-medium".to_owned()];
+    medium_list.extend(prop_fallbacks.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name("medium".into()), medium_list);
+
+    let mut semibold_list = vec!["ui-semibold".to_owned()];
+    semibold_list.extend(prop_fallbacks.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semibold_list);
 
     let mut michroma_list = vec!["michroma".to_owned()];
     michroma_list.extend(prop_fallbacks);
@@ -19006,19 +19084,16 @@ fn draw_summary_bottom_tile(
     hover_hint: &str,
 ) -> egui::Response {
     let fill = ui.visuals().extreme_bg_color;
-    let existing = ui.visuals().widgets.noninteractive.bg_stroke;
-    let hairline = if existing.width > 0.0 && existing.color != Color32::TRANSPARENT {
-        existing.color
-    } else if ui.visuals().dark_mode {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+    let stroke = if ui.visuals().dark_mode {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 13))
     } else {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 22)
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 18))
     };
     let margin = ui.style().spacing.window_margin;
     let inner = egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0, hairline))
-        .corner_radius(CornerRadius::same(10))
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -19027,9 +19102,8 @@ fn draw_summary_bottom_tile(
                 ui.add(
                     egui::Label::new(
                         RichText::new(title)
-                            .font(FontId::proportional(TEXT_BODY))
-                            .strong()
-                            .color(ui.visuals().strong_text_color()),
+                            .font(crate::theme::spacing::font_medium(TEXT_CAPTION))
+                            .color(ui.visuals().weak_text_color()),
                     )
                     .truncate(),
                 );
@@ -19041,12 +19115,11 @@ fn draw_summary_bottom_tile(
                     );
                 });
             });
-            ui.add_space(2.0);
+            ui.add_space(3.0);
             ui.add(
                 egui::Label::new(
                     RichText::new(kpi)
-                        .font(FontId::proportional(TEXT_SECTION))
-                        .strong()
+                        .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
                         .color(kpi_color),
                 )
                 .truncate(),

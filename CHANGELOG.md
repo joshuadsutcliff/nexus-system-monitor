@@ -2,6 +2,17 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.13.0] - 2026-12-17
+
+### Added
+- **Modern Live Meters & Opt-In Retro VFD Mode (`tokens.rs`, `theme.rs`, `prefs.rs`, `desktop_views.rs`):** Added `InstrumentStyle` (`Modern` default, `RetroVfd` opt-in) persisted in `preferences.json` and exposed in both **Colors / Themes -> Meter Style** and **Settings -> Appearance -> Meter & Instrument Style**. Modern mode renders live meters with clean rounded sub-cards, semantic status dots, monospace tabular readouts, and smooth pill progress bars across dark and light themes while keeping the classic 16-segment phosphor VFD look one click away.
+- **Native OS Typography & Bundled Font Suite (`assets.rs`, `desktop.rs`, `spacing.rs`):** Added `load_ui_font_bundle()` to load native OS UI fonts (`SFNS.ttf` on macOS, `SegUIVar.ttf`/`segoeui.ttf` + `seguisb.ttf` + `CascadiaMono.ttf` on Windows) with bundled `Inter` (Regular, Medium, SemiBold) and `JetBrains Mono` (SIL OFL 1.1) as cross-platform weights and fallbacks. Upgraded headings, card titles, KPI values, and live numeric table columns with distinct Medium/SemiBold and tabular monospace hierarchy.
+
+### Changed
+- **Single-Sidebar Settings with Top Segmented Tabs (`desktop_views.rs`, `liquid.rs`):** Replaced the inner vertical Settings sidebar with a top `Settings` + inline search header and a horizontal segmented tab bar (`Appearance`, `Popout & Display`, `Automation & Alerts`, `Remote & Updates`). Converted **Curated Theme Presets** from a narrow scrolling list into a 230 px dropdown menu with color swatches.
+- **Layered Card Surfaces, Inset Hairlines & Glass Floor (`liquid.rs`, `desktop_views.rs`, `desktop.rs`):** Upgraded cards to `12 px` corners with subtle luminance separation instead of heavy wireframe strokes, inset internal hairlines by 14 px, raised the NexusGlass content-card opacity floor so background text does not bleed through Settings or Dashboard cards, removed repeated slider row icons, and upgraded Settings typography (20 px title, 16 px headers, 14 px labels, 12.5 px descriptions).
+- **Comfortable Sidebar Layout (`desktop.rs`):** Updated main sidebar rows to 14 px comfortable spacing with a 3 px left-edge accent pill on the active item and fixed bottom scroll clearance so `Honesty & Provenance` no longer clips behind the footer.
+
 ## [v0.12.2] - 2026-12-15
 
 ### Fixed

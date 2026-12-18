@@ -4,7 +4,7 @@ use crate::faces::{
 };
 use crate::liquid::{
     CONTENT_MAX_W, NAV_RAIL_W, NAV_ROW_H, NAV_STRIP_W, SettingsIcon, consume_row_highlight,
-    draw_hairline, draw_settings_icon, hairline_color, liquid_slider, liquid_toggle, nav_is_strip,
+    draw_hairline, draw_settings_icon, liquid_slider, liquid_toggle, nav_is_strip,
     set_row_highlight, settings_expander_card, settings_group_card, settings_group_header,
     settings_item_row,
 };
@@ -293,20 +293,17 @@ pub fn hig_card<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let fill = ui.visuals().extreme_bg_color;
-    let existing = ui.visuals().widgets.noninteractive.bg_stroke;
-    let hairline_color = if existing.width > 0.0 && existing.color != Color32::TRANSPARENT {
-        existing.color
-    } else if ui.visuals().dark_mode {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+    let stroke = if ui.visuals().dark_mode {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 13))
     } else {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 22)
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 18))
     };
     let margin = ui.style().spacing.window_margin;
     let pad_y = f32::from(margin.top) + f32::from(margin.bottom) + 2.0;
     egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0, hairline_color))
-        .corner_radius(CornerRadius::same(10))
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(12))
         // Density card padding (spacing::apply_to_style puts it in window_margin).
         .inner_margin(margin)
         .show(ui, |ui| {
@@ -339,8 +336,7 @@ pub fn hig_card<R>(
 pub fn hig_card_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: Color32) {
     ui.label(
         RichText::new(title)
-            .font(FontId::proportional(TEXT_SECTION))
-            .strong()
+            .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
             .color(ui.visuals().strong_text_color()),
     );
     if !subtitle.is_empty() {
@@ -4049,7 +4045,7 @@ fn draw_health_ring_gauge(
         center + Vec2::new(0.0, -8.0),
         egui::Align2::CENTER_CENTER,
         format!("{score:.0}"),
-        FontId::new(28.0, FontFamily::Name("led".into())),
+        crate::theme::spacing::font_semibold(28.0),
         ring_col,
     );
     painter.text(
@@ -8306,6 +8302,23 @@ pub fn draw_colors_themes_button(
             }
 
             ui.separator();
+            ui.label(RichText::new("Meter Style").strong());
+            ui.horizontal_wrapped(|ui| {
+                for style in [
+                    nexus_core::InstrumentStyle::Modern,
+                    nexus_core::InstrumentStyle::RetroVfd,
+                ] {
+                    if ui
+                        .selectable_label(theme.instrument_style == style, style.label())
+                        .clicked()
+                    {
+                        theme.instrument_style = style;
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.separator();
             ui.label(RichText::new("Display Mode").strong());
             let is_tint = !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
             ui.horizontal_wrapped(|ui| {
@@ -8517,13 +8530,12 @@ fn draw_settings_nav_row(
 
         if !is_strip {
             let text_pos = Pos2::new(rect.left() + 36.0, rect.center().y);
-            painter.text(
-                text_pos,
-                egui::Align2::LEFT_CENTER,
-                tab.label(),
-                FontId::proportional(TEXT_BODY),
-                fg,
-            );
+            let font = if selected {
+                crate::theme::spacing::font_medium(14.0)
+            } else {
+                FontId::proportional(14.0)
+            };
+            painter.text(text_pos, egui::Align2::LEFT_CENTER, tab.label(), font, fg);
         }
     }
     if is_strip {
@@ -8572,78 +8584,127 @@ pub fn draw_settings_view(
     let mut search_query = ctx.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
     let mut studio_open = ctx.data_mut(|d| d.get_temp::<bool>(studio_open_id).unwrap_or(false));
 
-    let avail_w = ui.available_width();
-    let is_strip = nav_is_strip(avail_w);
-    let rail_w = if is_strip { NAV_STRIP_W } else { NAV_RAIL_W };
-    let avail_h = ui.available_height().max(320.0);
+    let avail_w = ui.available_width().max(260.0);
+    let col_w = avail_w.min(CONTENT_MAX_W);
+    let _ = (
+        NAV_RAIL_W,
+        NAV_STRIP_W,
+        nav_is_strip(avail_w),
+        draw_settings_nav_row,
+    );
 
-    ui.horizontal_top(|ui| {
-        // Left Navigation Rail (224 px wide, collapsing to 58 px icon strip below 680 px)
-        ui.allocate_ui_with_layout(
-            Vec2::new(rail_w, avail_h),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_min_width(rail_w);
-                ui.set_max_width(rail_w);
-                if !is_strip {
-                    ui.label(
-                        RichText::new("Settings")
-                            .font(FontId::proportional(TEXT_TITLE))
-                            .strong()
-                            .color(ui.visuals().strong_text_color()),
-                    );
-                    ui.add_space(SPACE_SM);
-                    draw_settings_search_input(ui, &mut search_query, rail_w - 4.0);
-                    ui.add_space(SPACE_SM);
-                } else {
-                    let (ic_rect, ic_resp) =
-                        ui.allocate_exact_size(Vec2::new(rail_w, 32.0), Sense::hover());
-                    if ui.is_rect_visible(ic_rect) {
-                        draw_settings_icon(
-                            ui.painter(),
-                            Rect::from_center_size(ic_rect.center(), Vec2::splat(16.0)),
-                            SettingsIcon::Appearance,
-                            accent,
-                        );
-                    }
-                    let _ = ic_resp.on_hover_text("Settings");
-                    ui.add_space(SPACE_XS);
-                }
+    ui.vertical(|ui| {
+        ui.set_max_width(col_w);
 
-                for tab in SettingsTab::ALL {
-                    let selected = search_query.trim().is_empty() && *active_tab == tab;
-                    if draw_settings_nav_row(ui, tab, selected, is_strip, is_glass, accent)
-                        .clicked()
-                    {
-                        *active_tab = tab;
-                        search_query.clear();
-                    }
-                    ui.add_space(2.0);
-                }
-            },
+        // Top Settings header row: title on left, inline search on right (no second sidebar)
+        ui.horizontal(|ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("Settings")
+                    .font(crate::theme::spacing::font_semibold(20.0))
+                    .color(ui.visuals().strong_text_color()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let search_w = (col_w * 0.32).clamp(180.0, 260.0);
+                draw_settings_search_input(ui, &mut search_query, search_w);
+            });
+        });
+
+        ui.add_space(SPACE_SM);
+
+        // Horizontal segmented tab bar replacing the inner vertical sidebar
+        let is_dark = ui.visuals().dark_mode;
+        let card_bg = ui.visuals().extreme_bg_color;
+        let tab_bar_fill = Color32::from_rgba_unmultiplied(
+            card_bg.r(),
+            card_bg.g(),
+            card_bg.b(),
+            if is_dark { 196 } else { 220 },
         );
+        egui::Frame::new()
+            .fill(tab_bar_fill)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::same(4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for tab in SettingsTab::ALL {
+                        let selected = search_query.trim().is_empty() && *active_tab == tab;
+                        let tab_fill = if selected {
+                            if is_dark {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 235)
+                            }
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let fg = if selected {
+                            ui.visuals().strong_text_color()
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        let resp = egui::Frame::new()
+                            .fill(tab_fill)
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let (ic_r, _) = ui.allocate_exact_size(
+                                        Vec2::splat(15.0),
+                                        Sense::hover(),
+                                    );
+                                    if ui.is_rect_visible(ic_r) {
+                                        draw_settings_icon(
+                                            ui.painter(),
+                                            ic_r,
+                                            tab.icon(),
+                                            if selected { accent } else { fg },
+                                        );
+                                    }
+                                    let font = if selected {
+                                        crate::theme::spacing::font_medium(13.5)
+                                    } else {
+                                        FontId::proportional(13.5)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(tab.label()).font(font).color(fg),
+                                        )
+                                        .selectable(false),
+                                    );
+                                });
+                            })
+                            .response
+                            .interact(Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if !selected && resp.hovered() {
+                            let hover = if is_dark {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                            } else {
+                                Color32::from_rgba_unmultiplied(15, 23, 42, 8)
+                            };
+                            ui.painter()
+                                .rect_filled(resp.rect, CornerRadius::same(7), hover);
+                        }
+                        if resp.clicked() {
+                            *active_tab = tab;
+                            search_query.clear();
+                        }
+                    }
+                });
+            });
 
-        // 1 px vertical hairline divider between rail and content column
-        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, avail_h), Sense::hover());
-        if ui.is_rect_visible(sep_rect) {
-            let col = hairline_color(ui);
-            ui.painter()
-                .line_segment([sep_rect.center_top(), sep_rect.center_bottom()], Stroke::new(1.0, col));
-        }
         ui.add_space(SPACE_MD);
 
-        // Right Content Column (max_w = 880 px, scrollable)
-        let content_avail = ui.available_width().max(260.0);
-        let col_w = content_avail.min(CONTENT_MAX_W);
+        // Scrollable Settings content column
+        let content_h = ui.available_height().max(240.0);
         ui.allocate_ui_with_layout(
-            Vec2::new(content_avail, avail_h),
+            Vec2::new(col_w, content_h),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                if is_strip {
-                    ui.set_max_width(col_w);
-                    draw_settings_search_input(ui, &mut search_query, col_w.min(360.0));
-                    ui.add_space(SPACE_SM);
-                }
+                ui.set_max_width(col_w);
 
                 egui::ScrollArea::vertical()
                     .id_salt("settings_view_scroll")
@@ -8850,7 +8911,7 @@ pub fn draw_settings_view(
                                         let (hl, scr) = consume_row_highlight(&ctx, "hg.frost");
                                         settings_item_row(
                                             ui,
-                                            Some(SettingsIcon::Sliders),
+                                            None,
                                             "Frost",
                                             Some("How much the backdrop behind the window blurs."),
                                             hl,
@@ -8875,7 +8936,7 @@ pub fn draw_settings_view(
                                         let (hl, scr) = consume_row_highlight(&ctx, "hg.tint");
                                         settings_item_row(
                                             ui,
-                                            Some(SettingsIcon::Sliders),
+                                            None,
                                             "Tint",
                                             Some("Theme tint strength and dark dimming over the glass."),
                                             hl,
@@ -8901,7 +8962,7 @@ pub fn draw_settings_view(
                                             consume_row_highlight(&ctx, "hg.refraction");
                                         settings_item_row(
                                             ui,
-                                            Some(SettingsIcon::Sliders),
+                                            None,
                                             "Edge refraction",
                                             Some("How strongly the curved window edges bend the backdrop."),
                                             hl,
@@ -8927,7 +8988,7 @@ pub fn draw_settings_view(
                                             consume_row_highlight(&ctx, "hg.saturation");
                                         settings_item_row(
                                             ui,
-                                            Some(SettingsIcon::Saturation),
+                                            None,
                                             "Color saturation",
                                             Some("Richness of colors seen through the glass."),
                                             hl,
@@ -8953,7 +9014,7 @@ pub fn draw_settings_view(
                                             consume_row_highlight(&ctx, "hg.surface_wash");
                                         settings_item_row(
                                             ui,
-                                            Some(SettingsIcon::Sliders),
+                                            None,
                                             "Surface wash",
                                             Some("Veil opacity of Nexus panels and cards over the glass."),
                                             hl,
@@ -9020,6 +9081,37 @@ pub fn draw_settings_view(
                                         |_| {},
                                     );
 
+                                    let (hl, scr) = consume_row_highlight(&ctx, "app.meter_style");
+                                    settings_item_row(
+                                        ui,
+                                        Some(SettingsIcon::Sliders),
+                                        "Meter & Instrument Style",
+                                        Some("Clean modern bars by default, or classic 16-segment Retro VFD meters."),
+                                        hl,
+                                        scr,
+                                        accent,
+                                        |ui| {
+                                            ui.horizontal(|ui| {
+                                                for style in [
+                                                    nexus_core::InstrumentStyle::RetroVfd,
+                                                    nexus_core::InstrumentStyle::Modern,
+                                                ] {
+                                                    if ui
+                                                        .selectable_label(
+                                                            theme.instrument_style == style,
+                                                            style.label(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        theme.instrument_style = style;
+                                                        dirty = true;
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    );
+
+                                    draw_hairline(ui);
                                     let (hl, scr) = consume_row_highlight(&ctx, "app.bloom");
                                     settings_item_row(
                                         ui,
@@ -9187,6 +9279,11 @@ pub fn draw_settings_view(
 
                                     draw_hairline(ui);
                                     let (hl, scr) = consume_row_highlight(&ctx, "app.presets");
+                                    let selected_label = if let Some(custom) = &theme.custom_preset {
+                                        format!("{} (Custom)", custom.name)
+                                    } else {
+                                        theme.glass_preset.metadata().name.to_string()
+                                    };
                                     settings_item_row(
                                         ui,
                                         Some(SettingsIcon::Appearance),
@@ -9195,17 +9292,49 @@ pub fn draw_settings_view(
                                         hl,
                                         scr,
                                         accent,
-                                        |_| {},
+                                        |ui| {
+                                            egui::ComboBox::from_id_salt("settings_curated_presets_dropdown")
+                                                .width(230.0)
+                                                .selected_text(selected_label.as_str())
+                                                .show_ui(ui, |ui| {
+                                                    for p in CrystalGlassPreset::ALL {
+                                                        let meta = p.metadata();
+                                                        let sw = srgb_to_color32(meta.accent_srgb);
+                                                        let is_active = theme.glass_preset == p
+                                                            && theme.custom_preset.is_none();
+                                                        ui.horizontal(|ui| {
+                                                            let (r, _) = ui.allocate_exact_size(
+                                                                Vec2::new(12.0, 12.0),
+                                                                egui::Sense::hover(),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                r,
+                                                                CornerRadius::same(3),
+                                                                sw,
+                                                            );
+                                                            if ui
+                                                                .selectable_label(
+                                                                    is_active,
+                                                                    format!(
+                                                                        "{} ({})",
+                                                                        meta.name, meta.accent_hex
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                apply_curated_theme_preset(
+                                                                    theme,
+                                                                    color_wheel,
+                                                                    p,
+                                                                );
+                                                                dirty = true;
+                                                                ui.close();
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                        },
                                     );
-                                    if draw_curated_theme_presets_list(
-                                        ui,
-                                        "presets_list",
-                                        185.0,
-                                        theme,
-                                        color_wheel,
-                                    ) {
-                                        dirty = true;
-                                    }
                                 });
 
                                 ui.add_space(SPACE_SM);
@@ -10525,6 +10654,174 @@ pub fn draw_clickable_vfd_bar(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_modern_live_meter_inner(
+    ui: &mut egui::Ui,
+    title: &str,
+    readout: &str,
+    level: f64,
+    positional: bool,
+    accent: Color32,
+    compact_clickable: bool,
+    hover_hint: Option<&str>,
+) -> egui::Response {
+    let is_dark = ui.visuals().dark_mode;
+    let clamped = level.clamp(0.0, 1.0) as f32;
+    let bar_color = if positional {
+        if clamped >= 0.82 {
+            if is_dark {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_rgb(220, 38, 38)
+            }
+        } else if clamped >= 0.60 {
+            if is_dark {
+                Color32::from_rgb(251, 191, 36)
+            } else {
+                Color32::from_rgb(217, 119, 6)
+            }
+        } else {
+            accent
+        }
+    } else {
+        accent
+    };
+
+    let bg_fill = if is_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 11)
+    } else {
+        Color32::from_rgba_unmultiplied(15, 23, 42, 10)
+    };
+    let border_stroke = if is_dark {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
+    } else {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 24))
+    };
+
+    let margin = if compact_clickable {
+        egui::Margin::symmetric(10, 7)
+    } else {
+        egui::Margin::symmetric(12, 9)
+    };
+
+    let frame = egui::Frame::new()
+        .fill(bg_fill)
+        .stroke(border_stroke)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(margin);
+
+    let inner = frame.show(ui, |ui| {
+        if compact_clickable {
+            ui.set_min_width(ui.available_width());
+        }
+        let title_font = crate::theme::spacing::font_medium(12.0);
+        let readout_font = FontId::monospace(13.5);
+        let title_color = ui.visuals().weak_text_color();
+        let readout_color = ui.visuals().strong_text_color();
+
+        let measure = |ui: &egui::Ui, text: &str, font: &FontId, col: Color32| {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), font.clone(), col)
+                .size()
+                .x
+        };
+        let dot_reserve = 12.0;
+        let title_w = measure(ui, title, &title_font, title_color) + dot_reserve;
+        let readout_w = measure(ui, readout, &readout_font, readout_color);
+
+        let paint_dot = |ui: &mut egui::Ui| {
+            let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(6.0, 6.0), egui::Sense::hover());
+            let dot_col = if clamped > 0.005 {
+                bar_color
+            } else {
+                Color32::from_rgba_unmultiplied(bar_color.r(), bar_color.g(), bar_color.b(), 96)
+            };
+            ui.painter().circle_filled(dot_rect.center(), 3.0, dot_col);
+        };
+
+        if vfd_header_stacked(ui.available_width(), title_w, readout_w) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_dot(ui);
+                ui.add(
+                    egui::Label::new(RichText::new(title).font(title_font).color(title_color))
+                        .truncate(),
+                );
+            });
+            ui.label(
+                RichText::new(readout)
+                    .font(readout_font)
+                    .color(readout_color),
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                paint_dot(ui);
+                ui.label(RichText::new(title).font(title_font).color(title_color));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(readout)
+                            .font(readout_font)
+                            .color(readout_color),
+                    );
+                });
+            });
+        }
+
+        ui.add_space(5.0);
+
+        let avail_w = ui.available_width().max(8.0);
+        let bar_h = if compact_clickable { 6.0 } else { 7.0 };
+        let radius = CornerRadius::same(3);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, bar_h), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        let track_col = if is_dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+        } else {
+            Color32::from_rgba_unmultiplied(15, 23, 42, 24)
+        };
+        painter.rect_filled(rect, radius, track_col);
+
+        if clamped > 0.005 {
+            let fill_w = (rect.width() * clamped).clamp(4.0, rect.width());
+            let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+            painter.rect_filled(fill_rect, radius, bar_color);
+            let sheen_rect = Rect::from_min_size(
+                fill_rect.min,
+                Vec2::new(fill_rect.width(), (fill_rect.height() * 0.35).max(1.0)),
+            );
+            painter.rect_filled(
+                sheen_rect,
+                radius,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+            );
+        }
+        let _ = VfdSegmentedMeterState::compute_geometry(f64::from(avail_w), 8.0, 2.0, 12.0);
+    });
+
+    let mut resp = inner.response;
+    if compact_clickable {
+        resp = resp
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.hovered() {
+            ui.painter().rect_stroke(
+                resp.rect,
+                CornerRadius::same(8),
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 170),
+                ),
+                StrokeKind::Inside,
+            );
+        }
+        if let Some(hint) = hover_hint {
+            resp = resp.on_hover_text(hint);
+        }
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_single_vfd_bar_inner(
     ui: &mut egui::Ui,
     title: &str,
@@ -10536,6 +10833,18 @@ fn draw_single_vfd_bar_inner(
     compact_clickable: bool,
     hover_hint: Option<&str>,
 ) -> egui::Response {
+    if theme.instrument_style == nexus_core::InstrumentStyle::Modern {
+        return draw_modern_live_meter_inner(
+            ui,
+            title,
+            readout,
+            level,
+            positional,
+            accent,
+            compact_clickable,
+            hover_hint,
+        );
+    }
     let mut frame = egui::Frame::group(ui.style());
     if compact_clickable {
         frame = frame.inner_margin(egui::Margin::symmetric(8, 5));

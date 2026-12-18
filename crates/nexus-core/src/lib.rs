@@ -59,9 +59,9 @@ pub use snapshot::{
 };
 pub use telemetry::{GrafanaDashboard, TelegrafConfigGenerator, render_prometheus_metrics};
 pub use tokens::{
-    DisplayMode, PopoutMode, PopoutSkin, SkinChannelColors, SkinFontSpec, SkinGraphConfig,
-    SkinHeader, SkinInk, SkinInset, SkinLogo, SkinMeters, SkinMetrics, SkinSurfaces,
-    SkinTypography, SkinValidationError, SurfaceFill, VfdTextColor, bundled,
+    DisplayMode, InstrumentStyle, PopoutMode, PopoutSkin, SkinChannelColors, SkinFontSpec,
+    SkinGraphConfig, SkinHeader, SkinInk, SkinInset, SkinLogo, SkinMeters, SkinMetrics,
+    SkinSurfaces, SkinTypography, SkinValidationError, SurfaceFill, VfdTextColor, bundled,
     canonical_popout_skin_id, clamp_popout_skin_font_size, clamp_skin_font_size, constants,
     skin_document_extension_is_supported, skin_image_extension_is_portable,
     skin_image_name_is_safe, validate_skin_document_bytes, validate_skin_file_count,

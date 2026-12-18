@@ -9,6 +9,76 @@ pub const UI_FONT_MICHROMA_REGULAR_TTF: &[u8] =
 /// Compile-time embedded `LED Dot-Matrix.ttf` inside `crates/nexus-ui/assets/fonts/`.
 pub const UI_FONT_LED_DOT_MATRIX_TTF: &[u8] = include_bytes!("../assets/fonts/LED Dot-Matrix.ttf");
 
+/// Compile-time embedded `Inter-Regular.ttf` (SIL OFL 1.1) for primary UI copy.
+pub const UI_FONT_INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+
+/// Compile-time embedded `Inter-Medium.ttf` (SIL OFL 1.1) for labels, nav items, and badges.
+pub const UI_FONT_INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+
+/// Compile-time embedded `Inter-SemiBold.ttf` (SIL OFL 1.1) for headings and KPI values.
+pub const UI_FONT_INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+
+/// Compile-time embedded `JetBrainsMono-Regular.ttf` (SIL OFL 1.1) for telemetry readouts and tables.
+pub const UI_FONT_JETBRAINS_MONO_REGULAR_TTF: &[u8] =
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// Resolved primary UI font set: `(regular, medium, semibold, mono)`.
+/// Prefers the native OS UI typeface (SF Pro on macOS, Segoe UI Variable / Segoe UI on Windows)
+/// with bundled Inter + JetBrains Mono as crisp cross-platform fallbacks.
+pub struct UiFontBundle {
+    pub regular: Vec<u8>,
+    pub medium: Vec<u8>,
+    pub semibold: Vec<u8>,
+    pub mono: Vec<u8>,
+}
+
+fn read_nonempty_font(path: &str) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+/// Loads native OS UI fonts when available, falling back to bundled Inter and JetBrains Mono.
+pub fn load_ui_font_bundle() -> UiFontBundle {
+    #[cfg(target_os = "macos")]
+    {
+        let regular = read_nonempty_font("/System/Library/Fonts/SFNS.ttf")
+            .unwrap_or_else(|| UI_FONT_INTER_REGULAR_TTF.to_vec());
+        UiFontBundle {
+            regular,
+            medium: UI_FONT_INTER_MEDIUM_TTF.to_vec(),
+            semibold: UI_FONT_INTER_SEMIBOLD_TTF.to_vec(),
+            mono: UI_FONT_JETBRAINS_MONO_REGULAR_TTF.to_vec(),
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let regular = read_nonempty_font(r"C:\Windows\Fonts\SegUIVar.ttf")
+            .or_else(|| read_nonempty_font(r"C:\Windows\Fonts\segoeui.ttf"))
+            .unwrap_or_else(|| UI_FONT_INTER_REGULAR_TTF.to_vec());
+        let semibold = read_nonempty_font(r"C:\Windows\Fonts\seguisb.ttf")
+            .unwrap_or_else(|| UI_FONT_INTER_SEMIBOLD_TTF.to_vec());
+        let medium = read_nonempty_font(r"C:\Windows\Fonts\seguisb.ttf")
+            .unwrap_or_else(|| UI_FONT_INTER_MEDIUM_TTF.to_vec());
+        let mono = read_nonempty_font(r"C:\Windows\Fonts\CascadiaMono.ttf")
+            .unwrap_or_else(|| UI_FONT_JETBRAINS_MONO_REGULAR_TTF.to_vec());
+        UiFontBundle {
+            regular,
+            medium,
+            semibold,
+            mono,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        UiFontBundle {
+            regular: UI_FONT_INTER_REGULAR_TTF.to_vec(),
+            medium: UI_FONT_INTER_MEDIUM_TTF.to_vec(),
+            semibold: UI_FONT_INTER_SEMIBOLD_TTF.to_vec(),
+            mono: UI_FONT_JETBRAINS_MONO_REGULAR_TTF.to_vec(),
+        }
+    }
+}
+
 /// Compile-time embedded `AppIcon.png` inside `crates/nexus-ui/assets/`.
 pub const UI_APP_ICON_PNG: &[u8] = include_bytes!("../assets/AppIcon.png");
 

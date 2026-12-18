@@ -103,6 +103,8 @@ pub const SCHEMA_REVISION: u32 = 6;
 pub struct UserPreferences {
     pub schema_revision: u32,
     pub display_mode: DisplayMode,
+    #[serde(default)]
+    pub instrument_style: nexus_core::InstrumentStyle,
     pub vfd_text_color: VfdTextColor,
     pub glass_preset: CrystalGlassPreset,
     #[serde(
@@ -226,6 +228,7 @@ impl Default for UserPreferences {
         Self {
             schema_revision: SCHEMA_REVISION,
             display_mode: DisplayMode::Color,
+            instrument_style: nexus_core::InstrumentStyle::Modern,
             vfd_text_color: VfdTextColor::Automatic,
             glass_preset: CrystalGlassPreset::CrystalGlass,
             nexusglass_enabled: crate::theme::DEFAULT_NEXUSGLASS_ENABLED,
@@ -482,6 +485,7 @@ impl UserPreferences {
 
     pub fn apply_to_theme(&self, theme: &mut ThemeEngine) {
         theme.display_mode = self.display_mode;
+        theme.instrument_style = self.instrument_style;
         theme.vfd_text_color = self.vfd_text_color;
         theme.glass_preset = self.glass_preset;
         theme.custom_preset = self.custom_preset.clone();
@@ -514,6 +518,7 @@ impl UserPreferences {
         Self {
             schema_revision: SCHEMA_REVISION,
             display_mode: theme.display_mode,
+            instrument_style: theme.instrument_style,
             vfd_text_color: theme.vfd_text_color,
             glass_preset: theme.glass_preset,
             nexusglass_enabled: theme.nexusglass_enabled,

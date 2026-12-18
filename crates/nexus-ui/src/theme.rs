@@ -1,8 +1,8 @@
 use crate::assets::{load_standalone_fonts, load_standalone_skins};
 use compact_str::CompactString;
 use nexus_core::{
-    DisplayMode, PopoutMode, PopoutSkin, SkinChannelColors, SurfaceFill, VfdTextColor,
-    canonical_popout_skin_id, constants,
+    DisplayMode, InstrumentStyle, PopoutMode, PopoutSkin, SkinChannelColors, SurfaceFill,
+    VfdTextColor, canonical_popout_skin_id, constants,
 };
 use serde::{Deserialize, Serialize};
 
@@ -902,6 +902,7 @@ pub fn glass_bar_wash(_is_dark: bool, surface_wash: u8) -> f32 {
 /// and 5 `.nexusskin` v1 definitions.
 pub struct ThemeEngine {
     pub display_mode: DisplayMode,
+    pub instrument_style: InstrumentStyle,
     pub vfd_text_color: VfdTextColor,
     pub glass_preset: CrystalGlassPreset,
     pub custom_preset: Option<ThemePresetMetadata>,
@@ -946,6 +947,7 @@ impl ThemeEngine {
 
         Self {
             display_mode: DisplayMode::Color,
+            instrument_style: InstrumentStyle::Modern,
             vfd_text_color: VfdTextColor::Automatic,
             glass_preset: CrystalGlassPreset::CrystalGlass,
             custom_preset: None,

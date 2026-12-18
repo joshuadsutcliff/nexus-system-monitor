@@ -5,6 +5,27 @@ use std::fs;
 use std::path::Path;
 use thiserror::Error;
 
+/// Visual style for live meters, gauges, and numeric readouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstrumentStyle {
+    /// Clean contemporary bars and crisp tabular typography (default).
+    #[default]
+    Modern,
+    /// Classic 16-segment phosphor VFD bars with Michroma and LED Dot-Matrix typography.
+    RetroVfd,
+}
+
+impl InstrumentStyle {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Modern => "Modern",
+            Self::RetroVfd => "Retro VFD",
+        }
+    }
+}
+
 /// 7 global display modes (`main.DisplayMode` at `0x1007f0978`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

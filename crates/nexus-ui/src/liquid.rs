@@ -29,7 +29,7 @@ pub const NAV_STRIP_W: f32 = 58.0;
 pub const NAV_STRIP_BELOW: f32 = 680.0;
 pub const NAV_ROW_H: f32 = 36.0;
 pub const CONTENT_MAX_W: f32 = 880.0;
-pub const CARD_RADIUS: u8 = 8;
+pub const CARD_RADIUS: u8 = 12;
 pub const ROW_MIN_H: f32 = 56.0;
 pub const HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
 
@@ -687,9 +687,9 @@ pub fn draw_settings_icon(painter: &egui::Painter, rect: Rect, icon: SettingsIco
 
 pub fn hairline_color(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
-        white(0.10)
+        white(0.07)
     } else {
-        black(0.09)
+        black(0.07)
     }
 }
 
@@ -698,25 +698,29 @@ pub fn draw_hairline(ui: &mut egui::Ui) {
     let w = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
     if ui.is_rect_visible(rect) {
-        ui.painter().line_segment(
-            [rect.left_center(), rect.right_center()],
-            Stroke::new(1.0, col),
-        );
+        let inset = if rect.width() > 48.0 { 14.0 } else { 0.0 };
+        let p0 = Pos2::new(rect.min.x + inset, rect.center().y);
+        let p1 = Pos2::new(rect.max.x - inset, rect.center().y);
+        ui.painter().line_segment([p0, p1], Stroke::new(1.0, col));
     }
 }
 
-/// Grouped rounded settings card (`CornerRadius::same(8)`, `1 px` hairline border).
+/// Grouped rounded settings card (`CornerRadius::same(12)`, layered luminance separation).
 pub fn settings_group_card<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let fill = ui.visuals().extreme_bg_color;
-    let border = hairline_color(ui);
+    let stroke = if ui.visuals().dark_mode {
+        Stroke::new(1.0, white(0.05))
+    } else {
+        Stroke::new(1.0, black(0.08))
+    };
     egui::Frame::new()
         .fill(fill)
-        .stroke(Stroke::new(1.0, border))
+        .stroke(stroke)
         .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(egui::Margin::symmetric(14, 10))
+        .inner_margin(egui::Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add_contents(ui)
@@ -746,8 +750,7 @@ pub fn settings_group_header(
             ui.add(
                 egui::Label::new(
                     RichText::new(title)
-                        .font(FontId::proportional(TEXT_SECTION))
-                        .strong()
+                        .font(crate::theme::spacing::font_semibold(16.0))
                         .color(ui.visuals().strong_text_color()),
                 )
                 .wrap(),
@@ -756,7 +759,7 @@ pub fn settings_group_header(
                 ui.add(
                     egui::Label::new(
                         RichText::new(subtitle)
-                            .font(FontId::proportional(TEXT_CAPTION))
+                            .font(FontId::proportional(12.5))
                             .color(ui.visuals().weak_text_color()),
                     )
                     .wrap(),
@@ -803,13 +806,13 @@ pub fn settings_item_row(
             .corner_radius(CornerRadius::same(6))
             .inner_margin(egui::Margin::symmetric(8, 6))
     } else {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 4))
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 7))
     };
 
     let resp = row_frame
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(ROW_MIN_H - 8.0);
+            ui.set_min_height(46.0);
             ui.horizontal(|ui| {
                 ui.set_min_width(ui.available_width());
                 if let Some(ic) = icon {
@@ -832,7 +835,7 @@ pub fn settings_item_row(
                     ui.add(
                         egui::Label::new(
                             RichText::new(title)
-                                .font(FontId::proportional(TEXT_BODY))
+                                .font(crate::theme::spacing::font_medium(14.0))
                                 .color(ui.visuals().text_color()),
                         )
                         .wrap(),
@@ -843,7 +846,7 @@ pub fn settings_item_row(
                         ui.add(
                             egui::Label::new(
                                 RichText::new(sub)
-                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .font(FontId::proportional(12.5))
                                     .color(ui.visuals().weak_text_color()),
                             )
                             .wrap(),
@@ -888,8 +891,7 @@ pub fn settings_expander_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(title)
-                                .font(FontId::proportional(TEXT_SECTION))
-                                .strong()
+                                .font(crate::theme::spacing::font_semibold(16.0))
                                 .color(ui.visuals().strong_text_color()),
                         )
                         .wrap(),
@@ -898,7 +900,7 @@ pub fn settings_expander_card(
                         ui.add(
                             egui::Label::new(
                                 RichText::new(subtitle)
-                                    .font(FontId::proportional(TEXT_CAPTION))
+                                    .font(FontId::proportional(12.5))
                                     .color(ui.visuals().weak_text_color()),
                             )
                             .wrap(),
