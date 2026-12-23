@@ -2,12 +2,14 @@ use crate::faces::{
     ColumnDisplayStyle, TableColumnConfig, WorkspaceProfile, default_app_columns,
     default_process_columns,
 };
+use crate::style::{InstrumentStyleOverride, UiStyle, WorkspaceLayout};
 use crate::theme::{CrystalGlassPreset, ThemeEngine, ThemePresetMetadata};
 use compact_str::CompactString;
 use nexus_automation::ProcessRule;
 use nexus_core::{DisplayMode, PopoutMode, VfdTextColor, canonical_popout_skin_id, constants};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn default_quiet_start() -> CompactString {
@@ -92,8 +94,9 @@ where
 /// The preferences schema this build writes. 4 added `density` (Edit Page spec PR 9); 5
 /// migrates legacy all-visible `app_columns` to the slim 2-column default (`App Name`, `Size`);
 /// 6 adds NexusGlass optical tuning fields (`frost`, `tint`, `refraction`, `saturation`,
-/// `surface_wash`, `freeze_behind`).
-pub const SCHEMA_REVISION: u32 = 6;
+/// `surface_wash`, `freeze_behind`); 7 adds `ui_style`, `workspace_layout` and
+/// `instrument_style_override` (legacy RetroVfd `instrument_style` migrates to an explicit override).
+pub const SCHEMA_REVISION: u32 = 7;
 
 /// Persistent user configuration storing active `DisplayMode`, `VfdTextColor`, `CrystalGlassPreset`,
 /// custom preset JSON, workspace profile, `.nexusskin` selection, update cadence, text scale,
@@ -105,6 +108,12 @@ pub struct UserPreferences {
     pub display_mode: DisplayMode,
     #[serde(default)]
     pub instrument_style: nexus_core::InstrumentStyle,
+    #[serde(default)]
+    pub ui_style: UiStyle,
+    #[serde(default)]
+    pub workspace_layout: WorkspaceLayout,
+    #[serde(default)]
+    pub instrument_style_override: Option<InstrumentStyleOverride>,
     pub vfd_text_color: VfdTextColor,
     pub glass_preset: CrystalGlassPreset,
     #[serde(
@@ -220,6 +229,10 @@ pub struct UserPreferences {
     /// Existing `prefs.json` files without this key default to `true` so upgrades are never interrupted.
     #[serde(default = "default_welcome_seen_true")]
     pub welcome_seen: bool,
+    /// When true, the built-in Dashboard renders the user's customized tile layout
+    /// instead of the built-in Studio concept across restarts.
+    #[serde(default)]
+    pub dashboard_uses_custom_tiles: bool,
 }
 
 impl Default for UserPreferences {
@@ -229,6 +242,9 @@ impl Default for UserPreferences {
             schema_revision: SCHEMA_REVISION,
             display_mode: DisplayMode::Color,
             instrument_style: nexus_core::InstrumentStyle::Modern,
+            ui_style: UiStyle::default(),
+            workspace_layout: WorkspaceLayout::default(),
+            instrument_style_override: None,
             vfd_text_color: VfdTextColor::Automatic,
             glass_preset: CrystalGlassPreset::CrystalGlass,
             nexusglass_enabled: crate::theme::DEFAULT_NEXUSGLASS_ENABLED,
@@ -286,6 +302,7 @@ impl Default for UserPreferences {
             lhm_bridge_url: default_lhm_bridge_url(),
             ai_mcp_enabled: false,
             welcome_seen: false,
+            dashboard_uses_custom_tiles: false,
         }
     }
 }
@@ -443,9 +460,19 @@ impl UserPreferences {
             }
             prefs.schema_revision = 5;
         }
-        if prefs.schema_revision < SCHEMA_REVISION {
+        if prefs.schema_revision < 6 {
             // 5 -> 6 adds NexusGlass tuning fields via serde defaults.
-            prefs.schema_revision = SCHEMA_REVISION;
+            prefs.schema_revision = 6;
+        }
+        if prefs.schema_revision < 7 {
+            // 6 -> 7 adds `uiStyle`, `workspaceLayout`, `instrumentStyleOverride`. A legacy
+            // RetroVfd instrument style with no override becomes an explicit RetroVfd override.
+            if prefs.instrument_style_override.is_none()
+                && prefs.instrument_style == nexus_core::InstrumentStyle::RetroVfd
+            {
+                prefs.instrument_style_override = Some(InstrumentStyleOverride::RetroVfd);
+            }
+            prefs.schema_revision = 7;
         }
         for missing_col in default_app_columns() {
             if !prefs.app_columns.iter().any(|c| c.id == missing_col.id) {
@@ -479,13 +506,32 @@ impl UserPreferences {
         }
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        fs::write(&tmp_path, json)?;
-        fs::rename(&tmp_path, path)
+        let write_result = (|| {
+            let mut file = fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
     }
 
     pub fn apply_to_theme(&self, theme: &mut ThemeEngine) {
         theme.display_mode = self.display_mode;
         theme.instrument_style = self.instrument_style;
+        theme.ui_style = self.ui_style;
+        theme.workspace_layout = self.workspace_layout;
+        theme.instrument_style_override = match self.instrument_style_override {
+            Some(o) => o,
+            None if self.instrument_style == nexus_core::InstrumentStyle::RetroVfd => {
+                InstrumentStyleOverride::RetroVfd
+            }
+            None => InstrumentStyleOverride::default(),
+        };
+        theme.sync_instrument_style();
         theme.vfd_text_color = self.vfd_text_color;
         theme.glass_preset = self.glass_preset;
         theme.custom_preset = self.custom_preset.clone();
@@ -518,7 +564,10 @@ impl UserPreferences {
         Self {
             schema_revision: SCHEMA_REVISION,
             display_mode: theme.display_mode,
-            instrument_style: theme.instrument_style,
+            instrument_style: theme.effective_instrument_style(),
+            ui_style: theme.ui_style,
+            workspace_layout: theme.workspace_layout,
+            instrument_style_override: Some(theme.instrument_style_override),
             vfd_text_color: theme.vfd_text_color,
             glass_preset: theme.glass_preset,
             nexusglass_enabled: theme.nexusglass_enabled,
@@ -686,13 +735,116 @@ mod tests {
         let reloaded = UserPreferences::load_from(&path).expect("reload rev6");
         let _ = std::fs::remove_file(&path);
 
-        assert_eq!(reloaded.schema_revision, 6);
+        assert_eq!(reloaded.schema_revision, SCHEMA_REVISION);
         assert_eq!(reloaded.nexusglass_frost, 88);
         assert_eq!(reloaded.nexusglass_tint, 24);
         assert_eq!(reloaded.nexusglass_refraction, 91);
         assert_eq!(reloaded.nexusglass_saturation, 45);
         assert_eq!(reloaded.nexusglass_surface_wash, 72);
         assert!(reloaded.nexusglass_freeze_behind);
+    }
+
+    fn rev6_json(instrument_style: nexus_core::InstrumentStyle) -> serde_json::Value {
+        let prefs = UserPreferences {
+            instrument_style,
+            ..UserPreferences::default()
+        };
+        let mut v = serde_json::to_value(prefs).expect("to value");
+        let obj = v.as_object_mut().expect("object");
+        obj.insert("schemaRevision".to_string(), serde_json::json!(6));
+        for k in ["uiStyle", "workspaceLayout", "instrumentStyleOverride"] {
+            obj.remove(k);
+        }
+        v
+    }
+
+    #[test]
+    fn revision_6_migrates_to_7_with_auto_override_by_default() {
+        let path = tmp_file("rev6_to_rev7_default");
+        std::fs::write(
+            &path,
+            rev6_json(nexus_core::InstrumentStyle::Modern).to_string(),
+        )
+        .expect("write rev6");
+        let migrated = UserPreferences::load_from(&path).expect("load rev6");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(migrated.schema_revision, SCHEMA_REVISION);
+        assert_eq!(migrated.ui_style, UiStyle::ModernGlass);
+        assert_eq!(
+            migrated.workspace_layout,
+            WorkspaceLayout::InstrumentConsole
+        );
+        assert_eq!(migrated.instrument_style_override, None);
+
+        let mut theme = ThemeEngine::new();
+        theme.instrument_style_override = InstrumentStyleOverride::RetroVfd;
+        migrated.apply_to_theme(&mut theme);
+        assert_eq!(
+            theme.instrument_style_override,
+            InstrumentStyleOverride::Auto
+        );
+        assert_eq!(
+            theme.effective_instrument_style(),
+            nexus_core::InstrumentStyle::Modern
+        );
+    }
+
+    #[test]
+    fn revision_6_retro_vfd_instrument_style_is_preserved_as_override() {
+        let path = tmp_file("rev6_to_rev7_retro");
+        std::fs::write(
+            &path,
+            rev6_json(nexus_core::InstrumentStyle::RetroVfd).to_string(),
+        )
+        .expect("write rev6");
+        let migrated = UserPreferences::load_from(&path).expect("load rev6");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            migrated.instrument_style_override,
+            Some(InstrumentStyleOverride::RetroVfd)
+        );
+
+        let mut theme = ThemeEngine::new();
+        migrated.apply_to_theme(&mut theme);
+        assert_eq!(
+            theme.effective_instrument_style(),
+            nexus_core::InstrumentStyle::RetroVfd
+        );
+        let captured = UserPreferences::capture_from(&theme, 500, &[]);
+        assert_eq!(
+            captured.instrument_style_override,
+            Some(InstrumentStyleOverride::RetroVfd)
+        );
+    }
+
+    #[test]
+    fn save_to_round_trips_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus_prefs_atomic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.join("preferences.json");
+        let prefs = UserPreferences {
+            ui_style: UiStyle::Retro,
+            workspace_layout: WorkspaceLayout::BentoStudio,
+            instrument_style_override: Some(InstrumentStyleOverride::Modern),
+            ..UserPreferences::default()
+        };
+        prefs.save_to(&path).expect("save");
+        prefs.save_to(&path).expect("overwrite");
+        let loaded = UserPreferences::load_from(&path).expect("load");
+        let leftovers = std::fs::read_dir(&dir).expect("read dir").count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.ui_style, UiStyle::Retro);
+        assert_eq!(loaded.workspace_layout, WorkspaceLayout::BentoStudio);
+        assert_eq!(
+            loaded.instrument_style_override,
+            Some(InstrumentStyleOverride::Modern)
+        );
+        assert_eq!(leftovers, 1, "only preferences.json may remain");
     }
 
     #[test]

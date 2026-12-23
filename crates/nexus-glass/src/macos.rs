@@ -1,4 +1,4 @@
-use crate::{BackdropFrame, GlassBackendKind};
+use crate::{BackdropFrame, GlassBackendKind, GlassConfig, GlassMaterialHint};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{msg_send, sel};
@@ -48,7 +48,11 @@ impl PlatformGlassState {
         enabled: bool,
         dark_mode: bool,
         corner_radius: f64,
+        config: &GlassConfig,
     ) -> GlassBackendKind {
+        let corner_radius = config.effective_radius(corner_radius);
+        // `Opaque` disables vibrancy entirely.
+        let enabled = enabled && config.material_hint != GlassMaterialHint::Opaque;
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
             self.kind = GlassBackendKind::Solid;
             return self.kind;
@@ -115,6 +119,20 @@ impl PlatformGlassState {
             self.kind = GlassBackendKind::Solid;
             return self.kind;
         };
+
+        if !self.is_liquid_glass {
+            let material = match config.material_hint {
+                GlassMaterialHint::HudWindow => NSVisualEffectMaterial::HUDWindow,
+                _ => NSVisualEffectMaterial::Sidebar,
+            };
+            // SAFETY: When `is_liquid_glass` is false the view was created above as an
+            // `NSVisualEffectView`, so the cast is valid; main-thread property set.
+            unsafe {
+                let vev: &NSVisualEffectView =
+                    &*Retained::as_ptr(view).cast::<NSVisualEffectView>();
+                vev.setMaterial(material);
+            }
+        }
 
         let bounds = superview.bounds();
         // SAFETY: Setting frame, autoresizing mask, and appearance on our AppKit view on main thread.

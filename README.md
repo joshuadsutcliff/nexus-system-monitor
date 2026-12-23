@@ -16,9 +16,15 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/dashboard-macos.png" alt="Nexus System Monitor main dashboard on macOS displaying three VFD meters, a health summary, and live cards for processor, memory, graphics, power, storage, and network">
+  <img src="docs/screenshots/dashboard-macos.png" alt="Nexus System Monitor main dashboard on macOS in the Modern Glass style with the Instrument Console layout, showing VFD meters, a health summary, and live hardware cards">
   <br>
-  <sub>Main dashboard on macOS with live VFD meters, health summary, and hardware cards.</sub>
+  <sub>Main dashboard on macOS in the Modern Glass style with the Instrument Console layout.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/style-showcase.gif" alt="Animated tour of the UiStyle presets, Bento Studio layout, and Liquid Settings">
+  <br>
+  <sub>Animated tour of the UiStyle presets, Bento Studio, and Liquid Settings.</sub>
 </p>
 
 <p align="center">
@@ -37,7 +43,7 @@ Nexus System Monitor is a native desktop app and terminal tool for macOS, Window
 - **No bundled kernel drivers:** Nexus ships zero `.sys` or `.kext` drivers, avoiding anti-cheat conflicts and driver signing issues.
 - **Honest sensor readouts:** When a sensor is unsupported on your hardware, needs an OS permission, or needs a second sample to compute a rate, Nexus labels that state plainly instead of showing a fake zero.
 - **Zero background tracking:** The app sends no analytics, telemetry, or crash reports. Outbound traffic happens only when you trigger a network benchmark, check for updates, or enable a remote feature.
-- **Calm defaults:** Fresh installs start with Standard visuals and a dismissible 4-step welcome tour. Heavy visual effects, process automation, optional Windows sensor bridges, and local AI access stay off until you enable them.
+- **Calm defaults:** Fresh installs start with the Modern Glass style and a dismissible 4-step welcome tour. Heavy visual effects, process automation, optional Windows sensor bridges, and local AI access stay off until you enable them.
 
 ---
 
@@ -53,6 +59,7 @@ Inspect every running process in a sortable list or tree view with live search, 
 
 - **Safe process control:** Before terminating, signaling, or changing priority on a process, Nexus verifies its identity twice against the OS so a recycled PID cannot be hit by mistake. Critical system processes stay protected.
 - **Efficiency Mode & CPU affinity:** Throttle background apps into low-power Efficiency Mode straight from the toolbar or context menu on all three platforms. On Windows and Linux, you can also assign per-process CPU core affinity.
+- **Dense action bar and hold-to-confirm kills:** A compact action bar keeps process actions in one row. Destructive kills require a 700 ms hold to confirm.
 - **Drag-and-drop File Lock Finder:** Drop any locked file or folder onto the Nexus window, or click **File Locks...** from Processes or Disk Space, to see which process holds it open. End the locking process right inside the modal and click **Recheck** to confirm it released.
 
 <p align="center">
@@ -88,11 +95,45 @@ Find what is filling your drive without waiting through background scans at star
 
 ---
 
+## v0.14.0 Visual Styles & Layouts
+
+- **11 UiStyle presets:** Modern Glass, macOS, KDE Plasma, Windows 11, Windows 7, Windows Vista, Windows XP, Retro, Futuristic, Minimalist, and Fancy. Styles are orthogonal to color and compose with all 23 Color Themes. An automated WCAG 2.2 AA contrast solver keeps text at 4.5:1 or higher.
+- **Two workspace layouts:** Choose Instrument Console (default) or Bento Studio in Settings or in the top-bar quick popover.
+- **Automatic InstrumentStyle:** Each style picks an InstrumentStyle for you. Retro defaults to Retro VFD and the others default to Modern. A toggle lets you override the choice.
+- **Liquid Settings:** A two-column searchable Settings view that collapses the main sidebar to a 56 px vector icon rail. It includes a live widget preview strip and a "Reset to defaults" button on every tunable card.
+- **Accessibility and performance:** Full AccessKit screen-reader support, 2.0 px keyboard focus rings, and reduced-motion gating. The window is frameless and edge-to-edge with cross-OS glass. Preferences (v7) save as 400 ms debounced atomic writes. Rendering has zero idle cost, with separate frame pacing on AC power and battery (macOS and Linux). The process view has a dense action bar with 700 ms hold-to-confirm kills. The core, UI, disk, automation, and CLI crates enforce `#![forbid(unsafe_code)]`.
+
+<p align="center">
+  <img src="docs/screenshots/bento-studio-macos.png" alt="Bento Studio layout with a 56 px expanding icon rail and a 50/50 hero">
+  <br>
+  <sub>Bento Studio, the opt-in layout, with a 56 px expanding icon rail and a 50/50 hero.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/settings-macos.png" alt="Liquid Settings with two searchable columns, a live 11-style visual picker, and a widget preview">
+  <br>
+  <sub>Liquid Settings with a live 11-style visual picker and widget preview.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/live-telemetry.gif" alt="Animated preview of a live Catmull-Rom chart and rolling odometer digits">
+  <br>
+  <sub>Live Catmull-Rom chart and rolling odometer motion.</sub>
+</p>
+
+| | |
+| :---: | :---: |
+| <img src="docs/screenshots/style-macos.png" width="400" alt="Dashboard in the macOS UiStyle preset"><br>**macOS** | <img src="docs/screenshots/style-retro.png" width="400" alt="Dashboard in the Retro UiStyle preset with Retro VFD instruments"><br>**Retro** |
+| <img src="docs/screenshots/style-futuristic.png" width="400" alt="Dashboard in the Futuristic UiStyle preset"><br>**Futuristic** | <img src="docs/screenshots/style-windows7.png" width="400" alt="Dashboard in the Windows 7 UiStyle preset"><br>**Windows 7** |
+| <img src="docs/screenshots/style-windows11.png" width="400" alt="Dashboard in the Windows 11 UiStyle preset"><br>**Windows 11** | <img src="docs/screenshots/style-windowsxp.png" width="400" alt="Dashboard in the Windows XP UiStyle preset"><br>**Windows XP** |
+
+---
+
 ## Themes, Visuals & Customization
 
 ### 23 Built-In Themes & Custom Color Wheel
 
-Pick from 23 presets, including `Nexus Default` (follows your OS Light or Dark mode), `Crystal Glass`, `Clean Light`, `Dracula`, `Nord`, `Solarized Dark`, `Solarized Light`, `KDE Breeze Dark`, `KDE Breeze Light`, and `KDE System Scheme` (reads `~/.config/kdeglobals`). An interactive HSV color wheel lets you build and save custom color presets.
+Pick from 23 presets, including `Nexus Default` (follows your OS Light or Dark mode), `Crystal Glass`, `Clean Light`, `Dracula`, `Nord`, `Solarized Dark`, `Solarized Light`, `KDE Breeze Dark`, `KDE Breeze Light`, and `KDE System Scheme` (reads `~/.config/kdeglobals`). An interactive HSV color wheel lets you build and save custom color presets. Themes now compose with the 11 UiStyle presets described in the section above.
 
 <p align="center">
   <img src="docs/screenshots/theme-presets-macos.png" alt="Grid of six Nexus themes: Nexus Default, Clean Light, Cherry Blossom, Neon, Outer Space, and Solarized Light">
@@ -101,9 +142,9 @@ Pick from 23 presets, including `Nexus Default` (follows your OS Light or Dark m
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/theme-switch.gif" alt="Animated preview of the theme picker switching live between Clean Light, Neon, and Cherry Blossom">
+  <img src="docs/screenshots/theme-switch.gif" alt="Animated preview of live theme switching">
   <br>
-  <sub>Live theme switching between Clean Light, Neon, and Cherry Blossom.</sub>
+  <sub>Live theme switching.</sub>
 </p>
 
 ### Composable Dashboard Pages
@@ -155,12 +196,12 @@ Nexus includes 18 views in the desktop sidebar: Summary (Dashboard), Composable 
 | :---: | :---: |
 | <img src="docs/screenshots/performance-macos.png" width="400" alt="Performance view displaying total, user, and kernel CPU curves and per-core sparklines"><br>**Performance:** total, user, and kernel CPU curves plus per-core sparklines | <img src="docs/screenshots/apple-silicon-macos.png" width="400" alt="Apple Silicon and Thermals view displaying cluster residency, GPU telemetry, and die sensors"><br>**SoC & Thermals:** cluster residency, GPU telemetry, and die sensors |
 | <img src="docs/screenshots/benchmarks-macos.png" width="400" alt="Benchmarks view with CPU, GPU, disk, and internet benchmark suites"><br>**Benchmarks:** CPU, offscreen GPU, uncached disk, and internet suites | <img src="docs/screenshots/honesty-macos.png" width="400" alt="Honesty and Provenance view auditing live sensor states, quality tiers, and data sources"><br>**Honesty & Provenance:** live sensor state, quality tier, and data source audit |
-| <img src="docs/screenshots/drivers-macos.png" width="400" alt="Drivers view listing loaded system drivers and extensions"><br>**Drivers:** kernel extensions, DriverKit, and loaded system drivers | <img src="docs/screenshots/settings-macos.png" width="400" alt="Settings view for themes, NexusGlass, automation, Layer 2 bridges, AI Access, and updates"><br>**Settings:** themes, NexusGlass, automation, sensor bridges, AI Access, and updates |
+| <img src="docs/screenshots/drivers-macos.png" width="400" alt="Drivers view listing loaded system drivers and extensions"><br>**Drivers:** kernel extensions, DriverKit, and loaded system drivers | <img src="docs/screenshots/settings-macos.png" width="400" alt="Settings view for themes, NexusGlass, automation, Layer 2 bridges, AI Access, and updates"><br>**Settings:** two-column searchable Liquid Settings for styles, themes, NexusGlass, automation, sensor bridges, AI Access, and updates |
 
 <p align="center">
-  <img src="docs/screenshots/live-graphs.gif" alt="Animated preview of the Processor card scrolling in real time during a CPU spike">
+  <img src="docs/screenshots/live-graphs.gif" alt="Animated preview of live scrolling graphs">
   <br>
-  <sub>Real-time scrolling Processor card during a CPU spike.</sub>
+  <sub>Live scrolling graphs updating in real time.</sub>
 </p>
 
 <p align="center">

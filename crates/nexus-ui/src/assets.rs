@@ -22,14 +22,39 @@ pub const UI_FONT_INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/In
 pub const UI_FONT_JETBRAINS_MONO_REGULAR_TTF: &[u8] =
     include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
-/// Resolved primary UI font set: `(regular, medium, semibold, mono)`.
+/// `FontDefinitions` key of the bundled JetBrains Mono face.
+pub const BUNDLED_MONO_FONT_KEY: &str = "JetBrains Mono";
+
+/// `FontDefinitions` key of the optional system monospace face (fallback only).
+pub const SYSTEM_MONO_FONT_KEY: &str = "ui-mono-system";
+
+/// Resolved primary UI font set.
 /// Prefers the native OS UI typeface (SF Pro on macOS, Segoe UI Variable / Segoe UI on Windows)
-/// with bundled Inter + JetBrains Mono as crisp cross-platform fallbacks.
+/// with bundled Inter as a fallback. Monospace is always the bundled JetBrains Mono; a
+/// system monospace face (Cascadia Mono on Windows) is kept only as a glyph fallback.
 pub struct UiFontBundle {
     pub regular: Vec<u8>,
     pub medium: Vec<u8>,
     pub semibold: Vec<u8>,
+    /// Bundled JetBrains Mono, on every platform.
     pub mono: Vec<u8>,
+    /// Optional system monospace face, ordered after `mono`.
+    pub system_mono: Option<Vec<u8>>,
+}
+
+/// Monospace family order: bundled JetBrains Mono first, then the system monospace face
+/// (when loaded), then the existing egui fallbacks. Duplicates are removed.
+pub fn monospace_family_order(has_system_mono: bool, existing: &[String]) -> Vec<String> {
+    let mut out = vec![BUNDLED_MONO_FONT_KEY.to_owned()];
+    if has_system_mono {
+        out.push(SYSTEM_MONO_FONT_KEY.to_owned());
+    }
+    for name in existing {
+        if !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    out
 }
 
 fn read_nonempty_font(path: &str) -> Option<Vec<u8>> {
@@ -48,6 +73,7 @@ pub fn load_ui_font_bundle() -> UiFontBundle {
             medium: UI_FONT_INTER_MEDIUM_TTF.to_vec(),
             semibold: UI_FONT_INTER_SEMIBOLD_TTF.to_vec(),
             mono: UI_FONT_JETBRAINS_MONO_REGULAR_TTF.to_vec(),
+            system_mono: None,
         }
     }
     #[cfg(target_os = "windows")]
@@ -59,13 +85,12 @@ pub fn load_ui_font_bundle() -> UiFontBundle {
             .unwrap_or_else(|| UI_FONT_INTER_SEMIBOLD_TTF.to_vec());
         let medium = read_nonempty_font(r"C:\Windows\Fonts\seguisb.ttf")
             .unwrap_or_else(|| UI_FONT_INTER_MEDIUM_TTF.to_vec());
-        let mono = read_nonempty_font(r"C:\Windows\Fonts\CascadiaMono.ttf")
-            .unwrap_or_else(|| UI_FONT_JETBRAINS_MONO_REGULAR_TTF.to_vec());
         UiFontBundle {
             regular,
             medium,
             semibold,
-            mono,
+            mono: UI_FONT_JETBRAINS_MONO_REGULAR_TTF.to_vec(),
+            system_mono: read_nonempty_font(r"C:\Windows\Fonts\CascadiaMono.ttf"),
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -75,6 +100,7 @@ pub fn load_ui_font_bundle() -> UiFontBundle {
             medium: UI_FONT_INTER_MEDIUM_TTF.to_vec(),
             semibold: UI_FONT_INTER_SEMIBOLD_TTF.to_vec(),
             mono: UI_FONT_JETBRAINS_MONO_REGULAR_TTF.to_vec(),
+            system_mono: None,
         }
     }
 }
@@ -173,4 +199,27 @@ pub fn load_standalone_skins(
         .into_iter()
         .map(PopoutSkin::parse_and_validate)
         .collect()
+}
+
+#[cfg(test)]
+mod font_order_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_jetbrains_mono_is_first_monospace() {
+        let existing = vec!["Hack".to_owned(), "Ubuntu-Light".to_owned()];
+        let order = monospace_family_order(true, &existing);
+        assert_eq!(order[0], BUNDLED_MONO_FONT_KEY);
+        assert_eq!(order[1], SYSTEM_MONO_FONT_KEY);
+        assert_eq!(&order[2..], existing.as_slice());
+        let order = monospace_family_order(false, &existing);
+        assert_eq!(order[0], BUNDLED_MONO_FONT_KEY);
+        assert_eq!(&order[1..], existing.as_slice());
+    }
+
+    #[test]
+    fn bundle_mono_is_jetbrains_on_every_platform() {
+        let bundle = load_ui_font_bundle();
+        assert_eq!(bundle.mono.as_slice(), UI_FONT_JETBRAINS_MONO_REGULAR_TTF);
+    }
 }

@@ -42,7 +42,14 @@ if [[ -f "${ICON_SRC}" ]]; then
     rm -rf "${ICONSET_DIR}"
 fi
 
-cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
+APP_VERSION="$(grep -m1 '^version' "${REPO_ROOT}/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/')"
+if [[ -z "${APP_VERSION}" ]]; then
+    echo "error: could not read version from Cargo.toml" >&2
+    exit 1
+fi
+
+# Unquoted heredoc so ${APP_VERSION} expands; the plist body has no other $ or backticks.
+cat > "${CONTENTS_DIR}/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -64,11 +71,11 @@ cat > "${CONTENTS_DIR}/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.13.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>0.13.0</string>
+    <string>${APP_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
-    <string>15.0</string>
+    <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

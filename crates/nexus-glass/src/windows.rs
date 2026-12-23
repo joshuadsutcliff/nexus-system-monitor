@@ -1,4 +1,4 @@
-use crate::{BackdropFrame, GlassBackendKind};
+use crate::{BackdropFrame, GlassBackendKind, GlassConfig, GlassMaterialHint};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,9 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::HWND as SYS_HWND;
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmExtendFrameIntoClientArea,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::UI::Controls::MARGINS;
 
@@ -78,8 +79,11 @@ impl PlatformGlassState {
         handle: WindowHandle<'_>,
         enabled: bool,
         dark_mode: bool,
-        _corner_radius: f64,
+        corner_radius: f64,
+        config: &GlassConfig,
     ) -> GlassBackendKind {
+        let corner_radius = config.effective_radius(corner_radius);
+        let enabled = enabled && config.material_hint != GlassMaterialHint::Opaque;
         let RawWindowHandle::Win32(win32) = handle.as_raw() else {
             self.kind = GlassBackendKind::Solid;
             return self.kind;
@@ -87,10 +91,20 @@ impl PlatformGlassState {
         let hwnd_val = win32.hwnd.get();
         let hwnd = hwnd_val as SYS_HWND;
         let dark: i32 = i32::from(dark_mode);
-        let backdrop: i32 = if enabled {
-            DWMSBT_TRANSIENTWINDOW
-        } else {
+        let backdrop: i32 = if !enabled {
             DWMSBT_NONE
+        } else {
+            match config.material_hint {
+                GlassMaterialHint::Sidebar => DWMSBT_MAINWINDOW,
+                _ => DWMSBT_TRANSIENTWINDOW,
+            }
+        };
+        let corner_pref: i32 = if corner_radius <= 0.0 {
+            DWMWCP_DONOTROUND
+        } else if corner_radius < 6.0 {
+            DWMWCP_ROUNDSMALL
+        } else {
+            DWMWCP_ROUND
         };
         // SAFETY: `hwnd` is borrowed from a valid `WindowHandle<'_>` and attribute payloads are
         // stack-allocated 32-bit integers / `MARGINS` matching DWM API expectations.
@@ -107,7 +121,6 @@ impl PlatformGlassState {
                 (&raw const backdrop).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
-            let corner_pref: i32 = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,

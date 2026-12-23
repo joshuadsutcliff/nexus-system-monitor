@@ -2,12 +2,7 @@ use crate::faces::{
     AgeToXMapper, ColumnDisplayStyle, CompressedHistoryGraph, TableColumnConfig,
     VfdSegmentedMeterState, default_app_columns, default_process_columns,
 };
-use crate::liquid::{
-    CONTENT_MAX_W, NAV_RAIL_W, NAV_ROW_H, NAV_STRIP_W, SettingsIcon, consume_row_highlight,
-    draw_hairline, draw_settings_icon, liquid_slider, liquid_toggle, nav_is_strip,
-    set_row_highlight, settings_expander_card, settings_group_card, settings_group_header,
-    settings_item_row,
-};
+use crate::liquid::draw_hairline;
 use crate::prefs::default_telemetry_db_path;
 use crate::theme::spacing::{
     SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION, TEXT_TITLE,
@@ -20,29 +15,25 @@ use crate::theme::{
 use crate::views::Destination;
 use compact_str::CompactString;
 use egui::{
-    Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
-    Vec2,
+    Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2,
 };
 use nexus_automation::{
-    ActionError, ActionReceipt, AlertNotification, AutoBalanceService, IdleThrottleService,
-    PerformanceProfileService, QuietHoursService, RuleTriggerEvent,
+    ActionError, ActionReceipt, AlertNotification, PerformanceProfileService, RuleTriggerEvent,
 };
 use nexus_collectors_macos::system_ops::{
-    SensorBridgeConfig, StorageInspectorEntry, collect_drivers, collect_installed_apps,
-    collect_mounted_volumes, collect_system_hardware, collect_users, detect_local_subnet,
-    detect_primary_ip, driver_unload_refusal, list_network_connections, list_services,
-    list_startup_items, measure_path_size_bytes, resolve_related_files, scan_lan_radar, scan_wifi,
-    sensor_bridge_status, set_sensor_bridge_config, set_startup_item_enabled,
-    uninstall_app_to_trash,
+    StorageInspectorEntry, collect_drivers, collect_installed_apps, collect_mounted_volumes,
+    collect_system_hardware, collect_users, detect_local_subnet, detect_primary_ip,
+    driver_unload_refusal, list_network_connections, list_services, list_startup_items,
+    measure_path_size_bytes, resolve_related_files, scan_lan_radar, scan_wifi,
+    set_startup_item_enabled, uninstall_app_to_trash,
 };
 use nexus_core::{
-    BONJOUR_SERVICE_TYPE, BottleneckSeverity, DEFAULT_REMOTE_PORT, DisplayMode, DriverEntry,
-    DriverKind, DriverScope, DriverState, FileLockReport, HealthLevel, HealthScoring, HostPlatform,
-    InstalledAppEntry, LanRadarReport, Metric, MetricReading, NetworkConnectionEntry, ProcessKey,
-    RelatedFileEntry, RemoteServerConfig, RemoteServerHandle, ServiceEntry, ServiceStartType,
-    ServiceState, StartupItem, StartupItemType, SystemHardwareSummary, SystemHealthTracker,
-    SystemSnapshot, TcpState, TrendDirection, UserSessionEntry, VfdTextColor, VolumeSpaceSummary,
-    WifiBand, WirelessScanReport, constants, format_perf_levels,
+    BottleneckSeverity, DisplayMode, DriverEntry, DriverKind, DriverScope, DriverState,
+    FileLockReport, HealthLevel, HealthScoring, HostPlatform, InstalledAppEntry, LanRadarReport,
+    Metric, MetricReading, NetworkConnectionEntry, ProcessKey, RelatedFileEntry, ServiceEntry,
+    ServiceStartType, ServiceState, StartupItem, StartupItemType, SystemHardwareSummary,
+    SystemHealthTracker, SystemSnapshot, TcpState, TrendDirection, UserSessionEntry, VfdTextColor,
+    VolumeSpaceSummary, WifiBand, WirelessScanReport, constants, format_perf_levels,
 };
 use nexus_disk::{
     DiskScanReport, DiskSnapshotDiff, DiskSnapshotInfo, DiskSnapshotStore, DuplicateGroup,
@@ -85,7 +76,7 @@ impl GuiView {
 
     pub const SIDEBAR_SECTIONS: [(&'static str, &'static [Self]); 4] = [
         (
-            "OVERVIEW",
+            "Overview",
             &[
                 Self::Dest(Destination::Summary),
                 Self::Dest(Destination::Performance),
@@ -93,7 +84,7 @@ impl GuiView {
             ],
         ),
         (
-            "APPS & PROCESSES",
+            "Apps & processes",
             &[
                 Self::Dest(Destination::Processes),
                 Self::Dest(Destination::InstalledApps),
@@ -103,7 +94,7 @@ impl GuiView {
             ],
         ),
         (
-            "STORAGE & NETWORK",
+            "Storage & network",
             &[
                 Self::Dest(Destination::DiskSpace),
                 Self::Dest(Destination::Connections),
@@ -111,7 +102,7 @@ impl GuiView {
             ],
         ),
         (
-            "HARDWARE & PRO TOOLS",
+            "Hardware & pro tools",
             &[
                 Self::Dest(Destination::AppleSilicon),
                 Self::Dest(Destination::PowerAndFreq),
@@ -287,28 +278,100 @@ pub fn hig_columns_2_equal_idx(
     }
 }
 
+fn ui_style_id() -> egui::Id {
+    egui::Id::NULL.with("nexus_ui_style_tokens")
+}
+
+fn card_depth_id() -> egui::Id {
+    egui::Id::NULL.with("nexus_hig_card_depth")
+}
+
+/// Publishes the active `UiStyle` and its resolved tokens so the shared view helpers
+/// ([`hig_card`], [`hig_inner_tile`], meters) restyle every secondary view.
+pub fn publish_ui_style(
+    ctx: &egui::Context,
+    style: crate::style::UiStyle,
+    tokens: crate::style::ResolvedStyleTokens,
+) {
+    ctx.data_mut(|d| d.insert_temp(ui_style_id(), (style, tokens)));
+}
+
+/// The published style spec and tokens, or `None` before the first publish.
+pub fn ui_style_of(
+    ctx: &egui::Context,
+) -> Option<(
+    &'static crate::style::StyleSpec,
+    crate::style::ResolvedStyleTokens,
+)> {
+    ctx.data(|d| {
+        d.get_temp::<(crate::style::UiStyle, crate::style::ResolvedStyleTokens)>(ui_style_id())
+    })
+    .map(|(style, tokens)| (style.spec(), tokens))
+}
+
+/// Styles whose nested cards draw no chrome (no box-in-box).
+fn flat_nested_cards(spec: &crate::style::StyleSpec) -> bool {
+    matches!(
+        spec.style,
+        crate::style::UiStyle::ModernGlass | crate::style::UiStyle::Minimalist
+    )
+}
+
+/// Points the card's text roles at the WCAG-solved tokens for the card surface.
+fn apply_card_text_tokens(ui: &mut egui::Ui, tokens: &crate::style::ResolvedStyleTokens) {
+    let v = ui.visuals_mut();
+    v.widgets.noninteractive.fg_stroke.color = tokens.text_primary;
+    v.widgets.active.fg_stroke.color = tokens.text_primary;
+    v.weak_text_color = Some(tokens.text_secondary);
+}
+
 /// Apple HIG inset grouped card container (`NSBox` / SwiftUI `GroupBox`).
+///
+/// With a published [`ui_style_of`] style, the card paints the style's own chrome
+/// (`draw_styled_card_chrome`: bevels, Aero gloss, Luna header, HUD brackets, CRT bezel)
+/// behind its content. Nested cards use `GeometrySpec::inner_radius`, and draw no chrome
+/// in ModernGlass and Minimalist.
 pub fn hig_card<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    let fill = ui.visuals().extreme_bg_color;
-    let stroke = if ui.visuals().dark_mode {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 13))
-    } else {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 18))
-    };
     let margin = ui.style().spacing.window_margin;
     let pad_y = f32::from(margin.top) + f32::from(margin.bottom) + 2.0;
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(12))
+    let depth = ui
+        .ctx()
+        .data(|d| d.get_temp::<u32>(card_depth_id()).unwrap_or(0));
+    let styled = ui_style_of(ui.ctx());
+    let frame = if styled.is_some() {
+        egui::Frame::new()
+    } else {
+        let fill = ui.visuals().extreme_bg_color;
+        let stroke = if ui.visuals().dark_mode {
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 13))
+        } else {
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 18))
+        };
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(12))
+    };
+    // Reserve the chrome slot now; it is filled once the content height is known.
+    let chrome_slot = styled.map(|_| ui.painter().add(egui::Shape::Noop));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(card_depth_id(), depth + 1));
+    let resp = frame
         // Density card padding (spacing::apply_to_style puts it in window_margin).
         .inner_margin(margin)
         .show(ui, |ui| {
+            if let Some((_, tokens)) = &styled {
+                apply_card_text_tokens(ui, tokens);
+            }
             let start_y = ui.cursor().min.y;
             let res = add_contents(ui);
+            if depth > 0 {
+                // Nested cards never take part in the equal-height column scope.
+                return res;
+            }
             let nat_outer_h = (ui.min_rect().max.y - start_y).max(0.0) + pad_y;
             let scope_id = active_col_scope_id();
             let target_h = ui.ctx().data_mut(|d| {
@@ -329,7 +392,83 @@ pub fn hig_card<R>(
                 ui.expand_to_include_y(start_y + (th - pad_y).max(0.0));
             }
             res
-        })
+        });
+    ui.ctx().data_mut(|d| d.insert_temp(card_depth_id(), depth));
+    if let (Some((spec, tokens)), Some(slot)) = (styled, chrome_slot)
+        && !(depth > 0 && flat_nested_cards(spec))
+    {
+        let mut nested = *spec;
+        if depth > 0 {
+            nested.geometry.card_radius = crate::style::GeometrySpec::inner_radius(
+                spec.geometry.card_radius,
+                f32::from(margin.left),
+            );
+        }
+        let shapes = crate::style_painters::styled_card_chrome_shapes(
+            resp.response.rect,
+            &nested,
+            &tokens,
+            false,
+            false,
+        );
+        ui.painter().set(slot, egui::Shape::Vec(shapes));
+    }
+    resp
+}
+
+/// Small grouped tile inside a card (per-core clusters, stat tiles). Under a published
+/// style it uses the card chrome at `GeometrySpec::inner_radius`; ModernGlass and
+/// Minimalist draw no box at all (no box-in-box), only the padding.
+pub fn hig_inner_tile<R>(
+    ui: &mut egui::Ui,
+    pad: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let margin = egui::Margin::same(pad.round().clamp(0.0, 127.0) as i8);
+    let Some((spec, tokens)) = ui_style_of(ui.ctx()) else {
+        return egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(margin)
+            .show(ui, add_contents);
+    };
+    let slot = ui.painter().add(egui::Shape::Noop);
+    let resp = egui::Frame::new()
+        .inner_margin(margin)
+        .show(ui, add_contents);
+    if !flat_nested_cards(spec) {
+        let mut inner = *spec;
+        inner.geometry.card_radius =
+            crate::style::GeometrySpec::inner_radius(spec.geometry.card_radius, pad);
+        let shapes = crate::style_painters::styled_card_chrome_shapes(
+            resp.response.rect,
+            &inner,
+            &tokens,
+            false,
+            false,
+        );
+        ui.painter().set(slot, egui::Shape::Vec(shapes));
+    }
+    resp
+}
+
+/// Card title colour: `text_primary` on XP (body cards sit on light fills), the WCAG-solved `text_accent`
+/// on Retro/Futuristic, else the strong text colour.
+fn card_title_color(ui: &egui::Ui) -> Color32 {
+    match ui_style_of(ui.ctx()) {
+        Some((spec, tokens)) if spec.surface.luna_header_gradient => tokens.text_primary,
+        Some((spec, tokens))
+            if matches!(
+                spec.widgets.card_chrome,
+                crate::style::CardChrome::RetroCrtBezel
+                    | crate::style::CardChrome::FuturisticBrackets
+            ) =>
+        {
+            tokens.text_accent
+        }
+        _ => ui.visuals().strong_text_color(),
+    }
 }
 
 /// Apple HIG card title + plain-English 1-line subtitle.
@@ -337,7 +476,7 @@ pub fn hig_card_header(ui: &mut egui::Ui, title: &str, subtitle: &str, _accent: 
     ui.label(
         RichText::new(title)
             .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
-            .color(ui.visuals().strong_text_color()),
+            .color(card_title_color(ui)),
     );
     if !subtitle.is_empty() {
         ui.label(
@@ -362,7 +501,7 @@ pub fn hig_card_header_with_pill(
             RichText::new(title)
                 .font(FontId::proportional(TEXT_SECTION))
                 .strong()
-                .color(ui.visuals().strong_text_color()),
+                .color(card_title_color(ui)),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             hig_status_pill(ui, pill_text, pill_color);
@@ -702,6 +841,18 @@ fn draw_striped_kv_grid(ui: &mut egui::Ui, id_salt: &str, rows: &[(&str, String)
 fn draw_hig_progress_bar(ui: &mut egui::Ui, width: f32, height: f32, frac: f32, fill: Color32) {
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(width.max(40.0), height), egui::Sense::hover());
+    if let Some((spec, tokens)) = ui_style_of(ui.ctx()) {
+        // Style meter variant: smooth, gloss, segmented VFD, HUD ticks or hairline.
+        crate::style_painters::draw_styled_meter(
+            &ui.painter_at(rect),
+            rect,
+            frac,
+            spec,
+            &tokens,
+            fill,
+        );
+        return;
+    }
     let track = if ui.visuals().dark_mode {
         Color32::from_rgba_unmultiplied(255, 255, 255, 22)
     } else {
@@ -7665,540 +7816,6 @@ pub fn draw_curated_theme_presets_list(
     changed
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
-    #[default]
-    Appearance,
-    PopoutAndDisplay,
-    AutomationAndAlerts,
-    RemoteAndUpdates,
-}
-
-impl SettingsTab {
-    pub const ALL: [Self; 4] = [
-        Self::Appearance,
-        Self::PopoutAndDisplay,
-        Self::AutomationAndAlerts,
-        Self::RemoteAndUpdates,
-    ];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Appearance => "Appearance",
-            Self::PopoutAndDisplay => "Popout & Display",
-            Self::AutomationAndAlerts => "Automation & Alerts",
-            Self::RemoteAndUpdates => "Remote & Updates",
-        }
-    }
-
-    const fn icon(self) -> SettingsIcon {
-        match self {
-            Self::Appearance => SettingsIcon::Appearance,
-            Self::PopoutAndDisplay => SettingsIcon::Popout,
-            Self::AutomationAndAlerts => SettingsIcon::Automation,
-            Self::RemoteAndUpdates => SettingsIcon::Remote,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettingsSearchEntry {
-    pub row_id: &'static str,
-    pub tab: SettingsTab,
-    pub section: &'static str,
-    pub title: &'static str,
-    pub subtitle: &'static str,
-    pub keywords: &'static str,
-    pub icon: SettingsIcon,
-    pub expander_id: Option<&'static str>,
-}
-
-pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
-    // Appearance -> NexusGlass
-    SettingsSearchEntry {
-        row_id: "hg.backdrop",
-        tab: SettingsTab::Appearance,
-        section: "NexusGlass",
-        title: "NexusGlass Backdrop",
-        subtitle: "Translucent window glass with live edge refraction and surface tint.",
-        keywords: "nexusglass hyperglass crystal glass backdrop translucency blur",
-        icon: SettingsIcon::Sparkles,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "hg.frost",
-        tab: SettingsTab::Appearance,
-        section: "NexusGlass",
-        title: "Frost",
-        subtitle: "Blur strength of the backdrop behind the window.",
-        keywords: "frost blur sigma nexusglass hyperglass",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "hg.tint",
-        tab: SettingsTab::Appearance,
-        section: "NexusGlass",
-        title: "Tint",
-        subtitle: "Theme tint strength and dark dimming over the glass.",
-        keywords: "tint dim dark light nexusglass hyperglass",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "hg.refraction",
-        tab: SettingsTab::Appearance,
-        section: "NexusGlass",
-        title: "Edge refraction",
-        subtitle: "How strongly the curved window edges bend the backdrop.",
-        keywords: "refraction bevel rim bend nexusglass hyperglass",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "hg.saturation",
-        tab: SettingsTab::Appearance,
-        section: "NexusGlass",
-        title: "Color saturation",
-        subtitle: "Richness of colors seen through the glass.",
-        keywords: "saturation color vibrancy nexusglass hyperglass",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "hg.surface_wash",
-        tab: SettingsTab::Appearance,
-        section: "NexusGlass",
-        title: "Surface wash",
-        subtitle: "Veil opacity of Nexus panels and cards over the glass.",
-        keywords: "surface wash opacity veil panel card nexusglass hyperglass",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "hg.freeze",
-        tab: SettingsTab::Appearance,
-        section: "NexusGlass",
-        title: "Freeze glass while not in front",
-        subtitle: "Hold the last backdrop frame when the window is in the background.",
-        keywords: "freeze background focus pause nexusglass hyperglass",
-        icon: SettingsIcon::Clock,
-        expander_id: None,
-    },
-    // Appearance -> Theme & Visual Effects
-    SettingsSearchEntry {
-        row_id: "app.bloom",
-        tab: SettingsTab::Appearance,
-        section: "Theme & Visual Effects",
-        title: "Visual Bloom (VFD Phosphor & Trace Glow)",
-        subtitle: "Phosphor glow on VFD meters and trace highlights.",
-        keywords: "bloom glow phosphor vfd",
-        icon: SettingsIcon::Bloom,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "app.bloom_level",
-        tab: SettingsTab::Appearance,
-        section: "Theme & Visual Effects",
-        title: "Bloom Level",
-        subtitle: "Intensity of phosphor and trace bloom (1 to 11).",
-        keywords: "bloom level intensity",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "app.saturation",
-        tab: SettingsTab::Appearance,
-        section: "Theme & Visual Effects",
-        title: "Display Saturation",
-        subtitle: "Global color saturation multiplier across the UI.",
-        keywords: "display saturation color",
-        icon: SettingsIcon::Saturation,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "app.curves",
-        tab: SettingsTab::Appearance,
-        section: "Theme & Visual Effects",
-        title: "Smooth Graph Curves (Cubic Bezier)",
-        subtitle: "Render telemetry charts with cubic Bezier curves.",
-        keywords: "graph curves bezier smooth",
-        icon: SettingsIcon::Curve,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "app.hf_visuals",
-        tab: SettingsTab::Appearance,
-        section: "Theme & Visual Effects",
-        title: "High-Frequency Visuals (60 Hz Frame Pacing)",
-        subtitle: "Smooth 60 Hz meter ballistics and animations.",
-        keywords: "high frequency 60hz frame pacing animations",
-        icon: SettingsIcon::Speed,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "app.smooth_scroll",
-        tab: SettingsTab::Appearance,
-        section: "Theme & Visual Effects",
-        title: "Smooth 60 Hz graph scrolling",
-        subtitle: "Continuously animates time-series graphs between 1 Hz updates.",
-        keywords: "smooth scroll 60hz time series graph",
-        icon: SettingsIcon::Curve,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "app.density",
-        tab: SettingsTab::Appearance,
-        section: "Theme & Visual Effects",
-        title: "Density",
-        subtitle: "Spacing of cards, tables and page margins.",
-        keywords: "density compact comfortable spacing margin",
-        icon: SettingsIcon::Density,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "app.presets",
-        tab: SettingsTab::Appearance,
-        section: "Theme & Visual Effects",
-        title: "Curated Theme Presets",
-        subtitle: "Choose from 23 built-in Crystal-Glass and KDE theme presets.",
-        keywords: "theme presets dracula nord solarized kde crystal",
-        icon: SettingsIcon::Appearance,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "app.studio",
-        tab: SettingsTab::Appearance,
-        section: "Custom Theme Studio",
-        title: "Custom Theme Studio (HSV Wheel & JSON)",
-        subtitle: "Customize colors with the HSV wheel or import/export preset JSON.",
-        keywords: "hsv color wheel custom theme json import export",
-        icon: SettingsIcon::ThemeStudio,
-        expander_id: Some("theme_studio"),
-    },
-    SettingsSearchEntry {
-        row_id: "app.welcome_tour",
-        tab: SettingsTab::Appearance,
-        section: "Welcome Tour",
-        title: "Replay Welcome Tour",
-        subtitle: "Re-open the 4-step introduction to telemetry, NexusGlass, and tools.",
-        keywords: "welcome tour intro onboarding tutorial help",
-        icon: SettingsIcon::Sparkles,
-        expander_id: None,
-    },
-    // Popout & Display
-    SettingsSearchEntry {
-        row_id: "pop.display_mode",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Display & Telemetry Cadence",
-        title: "Display Mode",
-        subtitle: "Use full-color palette, monochrome, or phosphor tint.",
-        keywords: "display mode color mono tint green amber blue red purple",
-        icon: SettingsIcon::Popout,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "pop.vfd_color",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Display & Telemetry Cadence",
-        title: "VFD Color",
-        subtitle: "Set VFD instrument phosphor color.",
-        keywords: "vfd phosphor auto amber green cyan",
-        icon: SettingsIcon::Bloom,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "pop.refresh_rate",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Display & Telemetry Cadence",
-        title: "Refresh Rate",
-        subtitle: "Telemetry sampling cadence (4Hz, 2Hz, 1Hz, 0.5Hz).",
-        keywords: "refresh rate polling cadence hz interval",
-        icon: SettingsIcon::Speed,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "pop.gaming_mode",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Display & Telemetry Cadence",
-        title: "Gaming Mode",
-        subtitle: "Pause background shaders and throttle background hogs.",
-        keywords: "gaming mode throttle fps",
-        icon: SettingsIcon::Speed,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "pop.window",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Popout Mini-Monitor",
-        title: "Popout Window",
-        subtitle: "Open or close the floating .nexusskin desktop mini-monitor.",
-        keywords: "popout mini monitor floating window",
-        icon: SettingsIcon::Popout,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "pop.skin",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Popout Mini-Monitor",
-        title: "Popout Skin",
-        subtitle: "Select .nexusskin faceplate style.",
-        keywords: "popout skin console traces winamp media player",
-        icon: SettingsIcon::Appearance,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "pop.opacity",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Popout Mini-Monitor",
-        title: "Popout Opacity",
-        subtitle: "Transparency of the floating mini-monitor.",
-        keywords: "popout opacity transparency",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "pop.hover_opaque",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Popout Mini-Monitor",
-        title: "Full Opacity on Hover",
-        subtitle: "Make the floating mini-monitor fully opaque when hovered.",
-        keywords: "popout hover opacity",
-        icon: SettingsIcon::Popout,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "pop.reset_pos",
-        tab: SettingsTab::PopoutAndDisplay,
-        section: "Popout Mini-Monitor",
-        title: "Default Placement",
-        subtitle: "Move the floating mini-monitor back to its default screen position.",
-        keywords: "reset popout position placement",
-        icon: SettingsIcon::Popout,
-        expander_id: None,
-    },
-    // Automation & Alerts
-    SettingsSearchEntry {
-        row_id: "auto.quiet_hours",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Quiet Hours & Automation",
-        title: "Quiet Hours Window",
-        subtitle: "Suppress notifications during configured quiet hours.",
-        keywords: "quiet hours schedule suppress notifications",
-        icon: SettingsIcon::Clock,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.quiet_times",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Quiet Hours & Automation",
-        title: "Window (Start / End HH:MM)",
-        subtitle: "Start and end timestamps for Quiet Hours.",
-        keywords: "quiet hours start end time hh:mm",
-        icon: SettingsIcon::Clock,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.autobalance",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Quiet Hours & Automation",
-        title: "Auto-Balance High-CPU (>80% CPU to nice +10)",
-        subtitle: "Automatically renice sustained high-CPU processes.",
-        keywords: "autobalance cpu nice priority throttle",
-        icon: SettingsIcon::Automation,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.idle_throttle",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Quiet Hours & Automation",
-        title: "Throttle Idle Background (nice +19)",
-        subtitle: "Lower scheduling priority for idle background tasks.",
-        keywords: "idle throttle background nice priority",
-        icon: SettingsIcon::Automation,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.auto_execute",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Quiet Hours & Automation",
-        title: "Execute automation actions automatically",
-        subtitle: "Apply priority and Efficiency Mode (EcoQoS) changes to matching processes when enabled.",
-        keywords: "automation auto execute priority ecoqos efficiency mode rules",
-        icon: SettingsIcon::Automation,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.alert_cpu",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Alert Thresholds & Webhook",
-        title: "CPU Alert %",
-        subtitle: "Trigger warning alert when CPU exceeds threshold.",
-        keywords: "cpu alert threshold warning",
-        icon: SettingsIcon::Alert,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.alert_mem",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Alert Thresholds & Webhook",
-        title: "Memory Alert %",
-        subtitle: "Trigger warning alert when memory exceeds threshold.",
-        keywords: "memory ram alert threshold",
-        icon: SettingsIcon::Alert,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.alert_temp",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Alert Thresholds & Webhook",
-        title: "Thermal Alert C",
-        subtitle: "Trigger warning alert when temperature exceeds threshold.",
-        keywords: "thermal temperature celsius alert threshold",
-        icon: SettingsIcon::Alert,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.alert_disk",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Alert Thresholds & Webhook",
-        title: "Disk Alert %",
-        subtitle: "Trigger warning alert when disk usage exceeds threshold.",
-        keywords: "disk storage alert threshold",
-        icon: SettingsIcon::Alert,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.webhook",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Alert Thresholds & Webhook",
-        title: "Webhook URL",
-        subtitle: "Optional outbound webhook URL for alert delivery.",
-        keywords: "webhook url http alert notification",
-        icon: SettingsIcon::Alert,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.watchdog",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Watchdog Rules",
-        title: "Watchdog Rules",
-        subtitle: "Create persistent process patterns that adjust priority or alert.",
-        keywords: "watchdog rules process pattern cpu",
-        icon: SettingsIcon::Shield,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "auto.confirmations",
-        tab: SettingsTab::AutomationAndAlerts,
-        section: "Safety & Confirmations",
-        title: "Process Action Confirmations",
-        subtitle: "Restore confirmation prompts for Quit, Force Quit, Suspend, Resume.",
-        keywords: "confirmations safety reset prompts",
-        icon: SettingsIcon::Shield,
-        expander_id: None,
-    },
-    // Remote & Updates
-    SettingsSearchEntry {
-        row_id: "rem.server",
-        tab: SettingsTab::RemoteAndUpdates,
-        section: "Companion Remote Server",
-        title: "Encrypted Telemetry Server",
-        subtitle: "Start or stop the ChaCha20-Poly1305 encrypted companion server.",
-        keywords: "remote server encrypted chacha20 telemetry",
-        icon: SettingsIcon::Remote,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "rem.cgnat",
-        tab: SettingsTab::RemoteAndUpdates,
-        section: "Companion Remote Server",
-        title: "Allow Tailscale / CGNAT peers (100.64.0.0/10)",
-        subtitle: "Permit companion connections from Tailscale CGNAT addresses.",
-        keywords: "tailscale cgnat peers remote",
-        icon: SettingsIcon::Remote,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "rem.bonjour",
-        tab: SettingsTab::RemoteAndUpdates,
-        section: "Companion Remote Server",
-        title: "Advertise via Bonjour (dns-sd -R)",
-        subtitle: "Broadcast companion server availability on local network.",
-        keywords: "bonjour mdns dns-sd advertise",
-        icon: SettingsIcon::Remote,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "rem.sensors_hwinfo",
-        tab: SettingsTab::RemoteAndUpdates,
-        section: "Sensors",
-        title: "HWiNFO Shared Memory (Windows)",
-        subtitle: "Opt-in Layer 2 hardware sensor bridge via HWiNFO64 SM2 shared memory.",
-        keywords: "sensors hwinfo sm2 shared memory bridge windows temperature fan",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "rem.sensors_lhm",
-        tab: SettingsTab::RemoteAndUpdates,
-        section: "Sensors",
-        title: "LibreHardwareMonitor Local HTTP",
-        subtitle: "Opt-in Layer 2 hardware sensor bridge via local HTTP JSON endpoint.",
-        keywords: "sensors librehardwaremonitor lhm http localhost url bridge",
-        icon: SettingsIcon::Sliders,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "rem.ai_mcp",
-        tab: SettingsTab::RemoteAndUpdates,
-        section: "AI Access",
-        title: "Enable Local AI Access (MCP)",
-        subtitle: "Configure local stdio MCP server (`nexus --mcp`) with privacy redaction.",
-        keywords: "ai mcp model context protocol claude cursor json config",
-        icon: SettingsIcon::Sparkles,
-        expander_id: None,
-    },
-    SettingsSearchEntry {
-        row_id: "rem.updates",
-        tab: SettingsTab::RemoteAndUpdates,
-        section: "Updates",
-        title: "Updates",
-        subtitle: "Manage automatic release checks and manually check for updates.",
-        keywords: "updates release check version download",
-        icon: SettingsIcon::Update,
-        expander_id: None,
-    },
-];
-
-pub fn search_settings_entries(query: &str) -> Vec<&'static SettingsSearchEntry> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Vec::new();
-    }
-    SETTINGS_SEARCH_CATALOG
-        .iter()
-        .filter(|entry| {
-            let title = entry.title.to_ascii_lowercase();
-            let sub = entry.subtitle.to_ascii_lowercase();
-            let kw = entry.keywords.to_ascii_lowercase();
-            let sec = entry.section.to_ascii_lowercase();
-            let tab = entry.tab.label().to_ascii_lowercase();
-            tokens.iter().all(|tok| {
-                title.contains(tok)
-                    || sub.contains(tok)
-                    || kw.contains(tok)
-                    || sec.contains(tok)
-                    || tab.contains(tok)
-            })
-        })
-        .collect()
-}
-
 /// Centers a single readable column up to `max_width` inside the available width.
 pub fn centered_settings_column(
     ui: &mut egui::Ui,
@@ -8264,1942 +7881,308 @@ pub fn settings_row_with_subtitle(
     ui.add_space(2.0);
 }
 
-/// Renders the sidebar-footer `"Colors / Themes"` button and its compact appearance popover.
-/// Returns `true` when any theme control changed.
-pub fn draw_colors_themes_button(
+/// Style picker groups, in popover order. Every [`crate::style::UiStyle`] belongs to exactly
+/// one group via [`crate::style::UiStyle::category`].
+pub const QUICK_STYLE_GROUPS: [(crate::style::StyleCategory, &str); 3] = [
+    (crate::style::StyleCategory::Modern, "Modern"),
+    (crate::style::StyleCategory::Classic, "Classic"),
+    (crate::style::StyleCategory::Aesthetic, "Aesthetic"),
+];
+
+/// The styles of one popover group, in [`crate::style::UiStyle::ALL`] order.
+pub fn quick_styles_in(
+    category: crate::style::StyleCategory,
+) -> impl Iterator<Item = crate::style::UiStyle> {
+    crate::style::UiStyle::ALL
+        .into_iter()
+        .filter(move |s| s.category() == category)
+}
+
+/// Popover open animation start scale (brief: 0.95 → 1.0).
+pub const QUICK_POPOVER_START_SCALE: f32 = 0.95;
+/// Spring stiffness for a ~250 ms critically damped settle (4 / 0.25 s).
+pub const QUICK_POPOVER_OMEGA: f32 = 16.0;
+
+/// Result of one [`draw_quick_appearance_popover`] frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QuickAppearanceOutcome {
+    /// A style, theme, layout, or display control changed: the caller marks prefs dirty.
+    pub changed: bool,
+    /// The "All appearance settings..." link was clicked.
+    pub open_settings: bool,
+}
+
+/// Toolbar "Quick Style & Theme" button and its popover: the 11 UI styles grouped
+/// Modern / Classic / Aesthetic, the 23 color theme presets, Workspace Layout, the
+/// display-mode controls that used to live in the sidebar footer, and a link to
+/// Settings → Style & Theme.
+///
+/// The open animation runs a critically damped spring from 0.95 to 1.0 and renders it
+/// as opacity plus a small top inset (egui popups have no scale transform). It snaps
+/// when `reduced_motion` is on.
+pub fn draw_quick_appearance_popover(
     ui: &mut egui::Ui,
     theme: &mut ThemeEngine,
     color_wheel: &mut ColorWheelState,
     last_tint_mode: &mut DisplayMode,
     accent: Color32,
-) -> bool {
+    reduced_motion: bool,
+) -> QuickAppearanceOutcome {
+    let mut out = QuickAppearanceOutcome::default();
     let mut changed = false;
-    let (response, _) = egui::containers::menu::MenuButton::new("Colors / Themes")
+    let label = format!("     {}", theme.ui_style.display_name());
+    let button = egui::Button::new(RichText::new(label).font(FontId::proportional(13.0)))
+        .min_size(Vec2::new(0.0, 26.0));
+    let anim_id = ui.scope_id().with("nexus_quick_appearance_anim");
+    let (response, _) = egui::containers::menu::MenuButton::from_button(button)
         .config(
             egui::containers::menu::MenuConfig::new()
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
         )
         .ui(ui, |ui| {
-            ui.set_min_width(270.0);
+            // First frame after opening: the popover was not drawn on the previous frame.
+            let frame_nr = ui.ctx().cumulative_frame_nr();
+            let dt = ui.input(|i| i.stable_dt);
+            let (mut scale, mut vel, last) = ui
+                .ctx()
+                .data(|d| d.get_temp::<(f32, f32, u64)>(anim_id))
+                .unwrap_or((QUICK_POPOVER_START_SCALE, 0.0, 0));
+            if last.saturating_add(1) < frame_nr {
+                scale = QUICK_POPOVER_START_SCALE;
+                vel = 0.0;
+            }
+            scale = crate::style_painters::critically_damped_step(
+                scale,
+                &mut vel,
+                1.0,
+                dt,
+                QUICK_POPOVER_OMEGA,
+                reduced_motion,
+            );
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(anim_id, (scale, vel, frame_nr)));
+            let t = ((scale - QUICK_POPOVER_START_SCALE) / (1.0 - QUICK_POPOVER_START_SCALE))
+                .clamp(0.0, 1.0);
+            if t < 0.999 {
+                ui.ctx().request_repaint();
+                ui.multiply_opacity(t.max(0.15));
+                ui.add_space((1.0 - t) * 6.0);
+            }
+
+            ui.set_min_width(280.0);
             ui.set_max_width(300.0);
+            egui::ScrollArea::vertical()
+                .id_salt("quick_appearance_scroll")
+                .max_height(520.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Style").strong());
+                    for (cat, cat_label) in QUICK_STYLE_GROUPS {
+                        ui.label(
+                            RichText::new(cat_label)
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for style in quick_styles_in(cat) {
+                                if ui
+                                    .selectable_label(theme.ui_style == style, style.display_name())
+                                    .on_hover_text(style.tagline())
+                                    .clicked()
+                                    && theme.ui_style != style
+                                {
+                                    theme.ui_style = style;
+                                    theme.sync_instrument_style();
+                                    out.changed = true;
+                                }
+                            }
+                        });
+                    }
 
-            ui.label(RichText::new("Theme Preset").strong());
-            if let Some(custom) = &theme.custom_preset {
-                ui.label(
-                    RichText::new(format!("Active: {} (Custom)", custom.name))
-                        .small()
-                        .color(accent),
-                );
-            }
-            if draw_curated_theme_presets_list(
-                ui,
-                "footer_themes_presets_list",
-                165.0,
-                theme,
-                color_wheel,
-            ) {
-                changed = true;
-            }
+                    ui.separator();
+                    ui.label(RichText::new("Workspace layout").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for layout in crate::style::WorkspaceLayout::ALL {
+                            if ui
+                                .selectable_label(
+                                    theme.workspace_layout == layout,
+                                    layout.display_name(),
+                                )
+                                .on_hover_text(layout.description())
+                                .clicked()
+                                && theme.workspace_layout != layout
+                            {
+                                theme.workspace_layout = layout;
+                                out.changed = true;
+                            }
+                        }
+                    });
 
-            ui.separator();
-            ui.label(RichText::new("Meter Style").strong());
-            ui.horizontal_wrapped(|ui| {
-                for style in [
-                    nexus_core::InstrumentStyle::Modern,
-                    nexus_core::InstrumentStyle::RetroVfd,
-                ] {
-                    if ui
-                        .selectable_label(theme.instrument_style == style, style.label())
-                        .clicked()
-                    {
-                        theme.instrument_style = style;
+                    ui.separator();
+                    ui.label(RichText::new("Color theme").strong());
+                    if let Some(custom) = &theme.custom_preset {
+                        ui.label(
+                            RichText::new(format!("Active: {} (Custom)", custom.name))
+                                .small()
+                                .color(accent),
+                        );
+                    }
+                    if draw_curated_theme_presets_list(
+                        ui,
+                        "footer_themes_presets_list",
+                        165.0,
+                        theme,
+                        color_wheel,
+                    ) {
                         changed = true;
                     }
-                }
-            });
 
-            ui.separator();
-            ui.label(RichText::new("Display Mode").strong());
-            let is_tint = !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .selectable_label(theme.display_mode == DisplayMode::Color, "Color")
-                    .clicked()
-                {
-                    theme.display_mode = DisplayMode::Color;
-                    changed = true;
-                }
-                if ui
-                    .selectable_label(theme.display_mode == DisplayMode::Mono, "Mono")
-                    .clicked()
-                {
-                    theme.display_mode = DisplayMode::Mono;
-                    changed = true;
-                }
-                if ui.selectable_label(is_tint, "Tint").clicked() {
-                    theme.display_mode = *last_tint_mode;
-                    changed = true;
-                }
-            });
-            if is_tint {
-                ui.horizontal_wrapped(|ui| {
-                    for tint in [
-                        DisplayMode::Green,
-                        DisplayMode::Amber,
-                        DisplayMode::Blue,
-                        DisplayMode::Red,
-                        DisplayMode::Purple,
-                    ] {
+                    ui.separator();
+                    ui.label(RichText::new("Meter Style").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for style in [
+                            nexus_core::InstrumentStyle::Modern,
+                            nexus_core::InstrumentStyle::RetroVfd,
+                        ] {
+                            if ui
+                                .selectable_label(
+                                    theme.effective_instrument_style() == style,
+                                    style.label(),
+                                )
+                                .clicked()
+                            {
+                                set_instrument_style_override(theme, style);
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    ui.separator();
+                    ui.label(RichText::new("Display Mode").strong());
+                    let is_tint =
+                        !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
+                    ui.horizontal_wrapped(|ui| {
                         if ui
-                            .selectable_label(theme.display_mode == tint, tint.title())
+                            .selectable_label(theme.display_mode == DisplayMode::Color, "Color")
                             .clicked()
                         {
-                            theme.display_mode = tint;
-                            *last_tint_mode = tint;
+                            theme.display_mode = DisplayMode::Color;
                             changed = true;
                         }
+                        if ui
+                            .selectable_label(theme.display_mode == DisplayMode::Mono, "Mono")
+                            .clicked()
+                        {
+                            theme.display_mode = DisplayMode::Mono;
+                            changed = true;
+                        }
+                        if ui.selectable_label(is_tint, "Tint").clicked() {
+                            theme.display_mode = *last_tint_mode;
+                            changed = true;
+                        }
+                    });
+                    if is_tint {
+                        ui.horizontal_wrapped(|ui| {
+                            for tint in [
+                                DisplayMode::Green,
+                                DisplayMode::Amber,
+                                DisplayMode::Blue,
+                                DisplayMode::Red,
+                                DisplayMode::Purple,
+                            ] {
+                                if ui
+                                    .selectable_label(theme.display_mode == tint, tint.title())
+                                    .clicked()
+                                {
+                                    theme.display_mode = tint;
+                                    *last_tint_mode = tint;
+                                    changed = true;
+                                }
+                            }
+                        });
                     }
-                });
-            }
 
-            ui.add_space(4.0);
-            ui.label(RichText::new("VFD Color").strong());
-            ui.horizontal_wrapped(|ui| {
-                for (vc, label) in [
-                    (VfdTextColor::Automatic, "Auto"),
-                    (VfdTextColor::Amber, "Amber"),
-                    (VfdTextColor::Green, "Green"),
-                    (VfdTextColor::Blue, "Cyan"),
-                ] {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("VFD Color").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for (vc, label) in [
+                            (VfdTextColor::Automatic, "Auto"),
+                            (VfdTextColor::Amber, "Amber"),
+                            (VfdTextColor::Green, "Green"),
+                            (VfdTextColor::Blue, "Cyan"),
+                        ] {
+                            if ui
+                                .selectable_label(theme.vfd_text_color == vc, label)
+                                .clicked()
+                            {
+                                theme.vfd_text_color = vc;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Saturation");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut theme.display_saturation, 0.0..=1.5)
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut theme.visual_bloom, "Visual Bloom")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    theme.visual_bloom,
+                                    egui::Slider::new(&mut theme.visual_bloom_level, 1..=11),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    });
+
+                    ui.separator();
                     if ui
-                        .selectable_label(theme.vfd_text_color == vc, label)
+                        .link("All appearance settings...")
+                        .on_hover_text("Open Settings → Style & Theme")
                         .clicked()
                     {
-                        theme.vfd_text_color = vc;
-                        changed = true;
-                    }
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Saturation");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut theme.display_saturation, 0.0..=1.5)
-                                .fixed_decimals(2),
-                        )
-                        .changed()
-                    {
-                        changed = true;
+                        out.open_settings = true;
+                        ui.close();
                     }
                 });
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut theme.visual_bloom, "Visual Bloom")
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            theme.visual_bloom,
-                            egui::Slider::new(&mut theme.visual_bloom_level, 1..=11),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            });
         });
-    response.on_hover_text("Quick theme preset, display mode, VFD color, saturation, and bloom");
-    changed
-}
-
-fn draw_settings_search_input(ui: &mut egui::Ui, query: &mut String, width: f32) {
-    ui.horizontal(|ui| {
-        ui.set_max_width(width);
-        let edit_w = if query.is_empty() {
-            width
-        } else {
-            (width - 26.0).max(80.0)
-        };
-        ui.add(
-            egui::TextEdit::singleline(query)
-                .desired_width(edit_w)
-                .hint_text("Search settings..."),
-        );
-        if !query.is_empty()
-            && ui
-                .add_sized(Vec2::new(22.0, 22.0), egui::Button::new("×"))
-                .on_hover_text("Clear search")
-                .clicked()
-        {
-            query.clear();
-        }
-    });
-}
-
-fn draw_settings_nav_row(
-    ui: &mut egui::Ui,
-    tab: SettingsTab,
-    selected: bool,
-    is_strip: bool,
-    is_glass: bool,
-    accent: Color32,
-) -> egui::Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, NAV_ROW_H), egui::Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let dark = ui.visuals().dark_mode;
-        let fill = if selected {
-            if is_glass {
-                if dark {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 34)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 115)
-                }
-            } else if dark {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
-            } else {
-                Color32::from_rgba_unmultiplied(15, 23, 42, 18)
-            }
-        } else if resp.hovered() {
-            if dark {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 14)
-            } else {
-                Color32::from_rgba_unmultiplied(15, 23, 42, 10)
-            }
-        } else {
-            Color32::TRANSPARENT
-        };
-        if fill != Color32::TRANSPARENT {
-            let stroke = if selected && is_glass {
-                Stroke::new(
-                    1.0,
-                    if dark {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 56)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 180)
-                    },
-                )
-            } else {
-                Stroke::NONE
-            };
-            painter.rect(
-                rect,
-                CornerRadius::same(7),
-                fill,
-                stroke,
-                StrokeKind::Inside,
-            );
-        }
-        if selected {
-            let bar = Rect::from_min_size(
-                Pos2::new(rect.left() + 3.0, rect.center().y - 9.0),
-                Vec2::new(3.0, 18.0),
-            );
-            painter.rect_filled(bar, CornerRadius::same(2), accent);
-        }
-
-        let fg = if selected {
-            ui.visuals().strong_text_color()
-        } else {
-            ui.visuals().text_color()
-        };
-        let icon_center = if is_strip {
-            rect.center()
-        } else {
-            Pos2::new(rect.left() + 20.0, rect.center().y)
-        };
-        let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(16.0));
-        draw_settings_icon(
-            painter,
-            icon_rect,
-            tab.icon(),
-            if selected { accent } else { fg },
-        );
-
-        if !is_strip {
-            let text_pos = Pos2::new(rect.left() + 36.0, rect.center().y);
-            let font = if selected {
-                crate::theme::spacing::font_medium(14.0)
-            } else {
-                FontId::proportional(14.0)
-            };
-            painter.text(text_pos, egui::Align2::LEFT_CENTER, tab.label(), font, fg);
-        }
-    }
-    if is_strip {
-        resp.on_hover_text(tab.label())
-    } else {
-        resp
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn draw_settings_view(
-    ui: &mut egui::Ui,
-    active_tab: &mut SettingsTab,
-    theme: &mut ThemeEngine,
-    color_wheel: &mut ColorWheelState,
-    saved_custom_presets: &mut Vec<ThemePresetMetadata>,
-    preset_json_buf: &mut String,
-    quiet_hours: &mut QuietHoursService,
-    autobalance: &mut AutoBalanceService,
-    idle_throttle: &mut IdleThrottleService,
-    automation_auto_execute: &mut bool,
-    alerts_cpu_thresh: &mut f64,
-    alerts_mem_thresh: &mut f64,
-    alerts_temp_thresh: &mut f64,
-    alerts_disk_thresh: &mut f64,
-    alerts_webhook_buf: &mut String,
-    runtime_state: &AutomationRuntimeState,
-    remote_server: &mut Option<RemoteServerHandle>,
-    remote_allow_cgnat: &mut bool,
-    remote_advertise_bonjour: &mut bool,
-    sensor_ai: &mut SensorAndAiSettings,
-    tokio_handle: &tokio::runtime::Handle,
-    status_out: &mut String,
-    replay_welcome: &mut bool,
-    accent: Color32,
-    popout_display: &mut dyn FnMut(&mut egui::Ui, &mut ThemeEngine),
-    automation_extra: &mut dyn FnMut(&mut egui::Ui),
-    updates: &mut dyn FnMut(&mut egui::Ui),
-) -> bool {
-    let mut dirty = false;
-    let is_glass = theme.effective_nexusglass_enabled();
-    let ctx = ui.ctx().clone();
-
-    let search_id = egui::Id::unique("nexus_settings_search_query");
-    let studio_open_id = egui::Id::unique("nexus_settings_studio_open");
-    let mut search_query = ctx.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
-    let mut studio_open = ctx.data_mut(|d| d.get_temp::<bool>(studio_open_id).unwrap_or(false));
-
-    let avail_w = ui.available_width().max(260.0);
-    let col_w = avail_w.min(CONTENT_MAX_W);
-    let _ = (
-        NAV_RAIL_W,
-        NAV_STRIP_W,
-        nav_is_strip(avail_w),
-        draw_settings_nav_row,
+    out.changed |= changed;
+    let icon_rect = Rect::from_center_size(
+        Pos2::new(response.rect.left() + 15.0, response.rect.center().y),
+        Vec2::splat(14.0),
     );
-
-    ui.vertical(|ui| {
-        ui.set_max_width(col_w);
-
-        // Top Settings header row: title on left, inline search on right (no second sidebar)
-        ui.horizontal(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new("Settings")
-                    .font(crate::theme::spacing::font_semibold(20.0))
-                    .color(ui.visuals().strong_text_color()),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let search_w = (col_w * 0.32).clamp(180.0, 260.0);
-                draw_settings_search_input(ui, &mut search_query, search_w);
-            });
-        });
-
-        ui.add_space(SPACE_SM);
-
-        // Horizontal segmented tab bar replacing the inner vertical sidebar
-        let is_dark = ui.visuals().dark_mode;
-        let card_bg = ui.visuals().extreme_bg_color;
-        let tab_bar_fill = Color32::from_rgba_unmultiplied(
-            card_bg.r(),
-            card_bg.g(),
-            card_bg.b(),
-            if is_dark { 196 } else { 220 },
-        );
-        egui::Frame::new()
-            .fill(tab_bar_fill)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(4))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for tab in SettingsTab::ALL {
-                        let selected = search_query.trim().is_empty() && *active_tab == tab;
-                        let tab_fill = if selected {
-                            if is_dark {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 24)
-                            } else {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 235)
-                            }
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let fg = if selected {
-                            ui.visuals().strong_text_color()
-                        } else {
-                            ui.visuals().weak_text_color()
-                        };
-                        let resp = egui::Frame::new()
-                            .fill(tab_fill)
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let (ic_r, _) = ui.allocate_exact_size(
-                                        Vec2::splat(15.0),
-                                        Sense::hover(),
-                                    );
-                                    if ui.is_rect_visible(ic_r) {
-                                        draw_settings_icon(
-                                            ui.painter(),
-                                            ic_r,
-                                            tab.icon(),
-                                            if selected { accent } else { fg },
-                                        );
-                                    }
-                                    let font = if selected {
-                                        crate::theme::spacing::font_medium(13.5)
-                                    } else {
-                                        FontId::proportional(13.5)
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(tab.label()).font(font).color(fg),
-                                        )
-                                        .selectable(false),
-                                    );
-                                });
-                            })
-                            .response
-                            .interact(Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if !selected && resp.hovered() {
-                            let hover = if is_dark {
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                            } else {
-                                Color32::from_rgba_unmultiplied(15, 23, 42, 8)
-                            };
-                            ui.painter()
-                                .rect_filled(resp.rect, CornerRadius::same(7), hover);
-                        }
-                        if resp.clicked() {
-                            *active_tab = tab;
-                            search_query.clear();
-                        }
-                    }
-                });
-            });
-
-        ui.add_space(SPACE_MD);
-
-        // Scrollable Settings content column
-        let content_h = ui.available_height().max(240.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(col_w, content_h),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_max_width(col_w);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("settings_view_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width(col_w);
-                        ui.set_max_width(col_w);
-
-                        let trimmed = search_query.trim();
-                        if !trimmed.is_empty() {
-                            let matches = search_settings_entries(trimmed);
-                            ui.label(
-                                RichText::new(format!("Search results for \"{trimmed}\""))
-                                    .font(FontId::proportional(TEXT_SECTION))
-                                    .strong()
-                                    .color(ui.visuals().strong_text_color()),
-                            );
-                            ui.add_space(SPACE_SM);
-
-                            if matches.is_empty() {
-                                settings_group_card(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("No matching settings found.")
-                                            .font(FontId::proportional(TEXT_BODY))
-                                            .color(ui.visuals().weak_text_color()),
-                                    );
-                                });
-                            } else {
-                                for tab in SettingsTab::ALL {
-                                    let group: Vec<&SettingsSearchEntry> = matches
-                                        .iter()
-                                        .copied()
-                                        .filter(|e| e.tab == tab)
-                                        .collect();
-                                    if group.is_empty() {
-                                        continue;
-                                    }
-                                    settings_group_card(ui, |ui| {
-                                        settings_group_header(
-                                            ui,
-                                            tab.icon(),
-                                            tab.label(),
-                                            &format!("{} matching setting(s)", group.len()),
-                                            accent,
-                                            |_| {},
-                                        );
-                                        for (idx, entry) in group.iter().enumerate() {
-                                            if idx > 0 {
-                                                draw_hairline(ui);
-                                            }
-                                            let row_resp = ui
-                                                .horizontal(|ui| {
-                                                    ui.set_min_width(ui.available_width());
-                                                    ui.set_min_height(48.0);
-                                                    let (ic_r, _) = ui.allocate_exact_size(
-                                                        Vec2::splat(18.0),
-                                                        Sense::hover(),
-                                                    );
-                                                    if ui.is_rect_visible(ic_r) {
-                                                        draw_settings_icon(
-                                                            ui.painter(),
-                                                            ic_r,
-                                                            entry.icon,
-                                                            accent,
-                                                        );
-                                                    }
-                                                    ui.add_space(4.0);
-                                                    let max_text_w =
-                                                        (ui.available_width() - 72.0).max(120.0);
-                                                    ui.vertical(|ui| {
-                                                        ui.set_max_width(max_text_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(entry.title)
-                                                                    .font(FontId::proportional(
-                                                                        TEXT_BODY,
-                                                                    ))
-                                                                    .strong(),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!(
-                                                                    "{} · {}",
-                                                                    entry.section, entry.subtitle
-                                                                ))
-                                                                .font(FontId::proportional(
-                                                                    TEXT_CAPTION,
-                                                                ))
-                                                                .color(
-                                                                    ui.visuals().weak_text_color(),
-                                                                ),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                    });
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.label(
-                                                                RichText::new("Open →")
-                                                                    .font(FontId::proportional(
-                                                                        TEXT_CAPTION,
-                                                                    ))
-                                                                    .color(accent),
-                                                            );
-                                                        },
-                                                    );
-                                                })
-                                                .response
-                                                .interact(Sense::click());
-                                            if row_resp.hovered() {
-                                                ui.ctx()
-                                                    .set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            }
-                                            if row_resp.clicked() {
-                                                *active_tab = entry.tab;
-                                                if entry.expander_id == Some("theme_studio") {
-                                                    studio_open = true;
-                                                }
-                                                set_row_highlight(&ctx, entry.row_id);
-                                                search_query.clear();
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(SPACE_SM);
-                                }
-                            }
-                            return;
-                        }
-
-                        match *active_tab {
-                            SettingsTab::Appearance => {
-                                // Dedicated NexusGlass card at the top of Appearance
-                                settings_group_card(ui, |ui| {
-                                    settings_group_header(
-                                        ui,
-                                        SettingsIcon::Sparkles,
-                                        "NexusGlass",
-                                        "Live optical window backdrop. Changes apply immediately.",
-                                        accent,
-                                        |ui| {
-                                            if ui.button("Reset to defaults").clicked() {
-                                                theme.reset_nexusglass();
-                                                dirty = true;
-                                            }
-                                            ui.add_space(SPACE_XS);
-                                            let badge_col = if is_glass {
-                                                hig_blue(ui)
-                                            } else {
-                                                hig_gray(ui)
-                                            };
-                                            let badge_label = if theme.os_reduced_transparency {
-                                                "Reduced Transparency (Solid)"
-                                            } else if is_glass {
-                                                theme.glass_backend.label()
-                                            } else {
-                                                "Standard (Solid)"
-                                            };
-                                            hig_status_pill(ui, badge_label, badge_col);
-                                        },
-                                    );
-
-                                    if theme.os_reduced_transparency {
-                                        theme.nexusglass_enabled = false;
-                                    }
-
-                                    let (hl, scr) = consume_row_highlight(&ctx, "hg.backdrop");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Sparkles),
-                                        "NexusGlass Backdrop",
-                                        Some(if theme.os_reduced_transparency {
-                                            "Disabled because OS Reduce Transparency is active."
-                                        } else {
-                                            "Opt-in translucent window glass with live edge refraction and surface tint."
-                                        }),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            ui.add_enabled_ui(
-                                                !theme.os_reduced_transparency,
-                                                |ui| {
-                                                    if liquid_toggle(
-                                                        ui,
-                                                        &mut theme.nexusglass_enabled,
-                                                        is_glass,
-                                                    )
-                                                    .changed()
-                                                    {
-                                                        dirty = true;
-                                                    }
-                                                },
-                                            );
-                                        },
-                                    );
-
-                                    ui.add_enabled_ui(is_glass, |ui| {
-                                        draw_hairline(ui);
-                                        let (hl, scr) = consume_row_highlight(&ctx, "hg.frost");
-                                        settings_item_row(
-                                            ui,
-                                            None,
-                                            "Frost",
-                                            Some("How much the backdrop behind the window blurs."),
-                                            hl,
-                                            scr,
-                                            accent,
-                                            |ui| {
-                                                if liquid_slider(
-                                                    ui,
-                                                    &mut theme.nexusglass_frost,
-                                                    0..=100,
-                                                    "",
-                                                    is_glass,
-                                                )
-                                                .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            },
-                                        );
-
-                                        draw_hairline(ui);
-                                        let (hl, scr) = consume_row_highlight(&ctx, "hg.tint");
-                                        settings_item_row(
-                                            ui,
-                                            None,
-                                            "Tint",
-                                            Some("Theme tint strength and dark dimming over the glass."),
-                                            hl,
-                                            scr,
-                                            accent,
-                                            |ui| {
-                                                if liquid_slider(
-                                                    ui,
-                                                    &mut theme.nexusglass_tint,
-                                                    0..=100,
-                                                    "",
-                                                    is_glass,
-                                                )
-                                                .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            },
-                                        );
-
-                                        draw_hairline(ui);
-                                        let (hl, scr) =
-                                            consume_row_highlight(&ctx, "hg.refraction");
-                                        settings_item_row(
-                                            ui,
-                                            None,
-                                            "Edge refraction",
-                                            Some("How strongly the curved window edges bend the backdrop."),
-                                            hl,
-                                            scr,
-                                            accent,
-                                            |ui| {
-                                                if liquid_slider(
-                                                    ui,
-                                                    &mut theme.nexusglass_refraction,
-                                                    0..=100,
-                                                    "",
-                                                    is_glass,
-                                                )
-                                                .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            },
-                                        );
-
-                                        draw_hairline(ui);
-                                        let (hl, scr) =
-                                            consume_row_highlight(&ctx, "hg.saturation");
-                                        settings_item_row(
-                                            ui,
-                                            None,
-                                            "Color saturation",
-                                            Some("Richness of colors seen through the glass."),
-                                            hl,
-                                            scr,
-                                            accent,
-                                            |ui| {
-                                                if liquid_slider(
-                                                    ui,
-                                                    &mut theme.nexusglass_saturation,
-                                                    0..=100,
-                                                    "",
-                                                    is_glass,
-                                                )
-                                                .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            },
-                                        );
-
-                                        draw_hairline(ui);
-                                        let (hl, scr) =
-                                            consume_row_highlight(&ctx, "hg.surface_wash");
-                                        settings_item_row(
-                                            ui,
-                                            None,
-                                            "Surface wash",
-                                            Some("Veil opacity of Nexus panels and cards over the glass."),
-                                            hl,
-                                            scr,
-                                            accent,
-                                            |ui| {
-                                                if liquid_slider(
-                                                    ui,
-                                                    &mut theme.nexusglass_surface_wash,
-                                                    0..=100,
-                                                    "",
-                                                    is_glass,
-                                                )
-                                                .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            },
-                                        );
-
-                                        draw_hairline(ui);
-                                        let (hl, scr) = consume_row_highlight(&ctx, "hg.freeze");
-                                        settings_item_row(
-                                            ui,
-                                            Some(SettingsIcon::Clock),
-                                            "Freeze glass while not in front",
-                                            Some("Hold the last backdrop frame when the window is in the background."),
-                                            hl,
-                                            scr,
-                                            accent,
-                                            |ui| {
-                                                if liquid_toggle(
-                                                    ui,
-                                                    &mut theme.nexusglass_freeze_behind,
-                                                    is_glass,
-                                                )
-                                                .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-
-                                ui.add_space(SPACE_SM);
-
-                                // Theme & Visual Effects card
-                                settings_group_card(ui, |ui| {
-                                    let lum = theme.luminance_analyzer.current_luminance;
-                                    let floor = theme.luminance_analyzer.current_opacity_floor;
-                                    settings_group_header(
-                                        ui,
-                                        SettingsIcon::Appearance,
-                                        &format!(
-                                            "Theme & Visual Effects ({} Presets)",
-                                            CrystalGlassPreset::ALL.len()
-                                        ),
-                                        &format!(
-                                            "Wallpaper luminance {:.3} · Adaptive glass floor {:.2}",
-                                            lum, floor
-                                        ),
-                                        accent,
-                                        |_| {},
-                                    );
-
-                                    let (hl, scr) = consume_row_highlight(&ctx, "app.meter_style");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Sliders),
-                                        "Meter & Instrument Style",
-                                        Some("Clean modern bars by default, or classic 16-segment Retro VFD meters."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            ui.horizontal(|ui| {
-                                                for style in [
-                                                    nexus_core::InstrumentStyle::RetroVfd,
-                                                    nexus_core::InstrumentStyle::Modern,
-                                                ] {
-                                                    if ui
-                                                        .selectable_label(
-                                                            theme.instrument_style == style,
-                                                            style.label(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        theme.instrument_style = style;
-                                                        dirty = true;
-                                                    }
-                                                }
-                                            });
-                                        },
-                                    );
-
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "app.bloom");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Bloom),
-                                        "Visual Bloom (VFD Phosphor & Trace Glow)",
-                                        Some("Phosphor glow on VFD meters and trace highlights."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(ui, &mut theme.visual_bloom, is_glass)
-                                                .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-
-                                    if theme.visual_bloom {
-                                        draw_hairline(ui);
-                                        let (hl, scr) =
-                                            consume_row_highlight(&ctx, "app.bloom_level");
-                                        settings_item_row(
-                                            ui,
-                                            Some(SettingsIcon::Sliders),
-                                            "Bloom Level",
-                                            Some("Intensity of phosphor and trace bloom (1 to 11)."),
-                                            hl,
-                                            scr,
-                                            accent,
-                                            |ui| {
-                                                if liquid_slider(
-                                                    ui,
-                                                    &mut theme.visual_bloom_level,
-                                                    1..=11,
-                                                    "",
-                                                    is_glass,
-                                                )
-                                                .changed()
-                                                {
-                                                    dirty = true;
-                                                }
-                                            },
-                                        );
-                                    }
-
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "app.saturation");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Saturation),
-                                        "Display Saturation",
-                                        Some("Global color saturation multiplier across the interface."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_slider(
-                                                ui,
-                                                &mut theme.display_saturation,
-                                                0.0..=1.5,
-                                                "",
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "app.curves");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Curve),
-                                        "Smooth Graph Curves (Cubic Bezier)",
-                                        Some("Render telemetry charts with cubic Bezier curves."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut theme.smooth_graph_curves,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "app.hf_visuals");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Speed),
-                                        "High-Frequency Visuals (60 Hz Frame Pacing)",
-                                        Some("Smooth 60 Hz meter ballistics and animations."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut theme.high_frequency_visuals,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-
-                                    draw_hairline(ui);
-                                    let (hl, scr) =
-                                        consume_row_highlight(&ctx, "app.smooth_scroll");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Curve),
-                                        "Smooth 60 Hz graph scrolling",
-                                        Some("Continuously animates time-series graphs between 1 Hz updates (off by default to save CPU)."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut theme.smooth_graph_scrolling,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "app.density");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Density),
-                                        "Density",
-                                        Some("Spacing of cards, tables and page margins. Text sizes do not change."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            for d in crate::theme::Density::ALL {
-                                                if ui
-                                                    .selectable_label(theme.density == d, d.label())
-                                                    .clicked()
-                                                    && theme.density != d
-                                                {
-                                                    theme.density = d;
-                                                    dirty = true;
-                                                }
-                                            }
-                                        },
-                                    );
-
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "app.presets");
-                                    let selected_label = if let Some(custom) = &theme.custom_preset {
-                                        format!("{} (Custom)", custom.name)
-                                    } else {
-                                        theme.glass_preset.metadata().name.to_string()
-                                    };
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Appearance),
-                                        "Curated Theme Presets",
-                                        Some("Select a built-in Crystal-Glass or KDE scheme."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            egui::ComboBox::from_id_salt("settings_curated_presets_dropdown")
-                                                .width(230.0)
-                                                .selected_text(selected_label.as_str())
-                                                .show_ui(ui, |ui| {
-                                                    for p in CrystalGlassPreset::ALL {
-                                                        let meta = p.metadata();
-                                                        let sw = srgb_to_color32(meta.accent_srgb);
-                                                        let is_active = theme.glass_preset == p
-                                                            && theme.custom_preset.is_none();
-                                                        ui.horizontal(|ui| {
-                                                            let (r, _) = ui.allocate_exact_size(
-                                                                Vec2::new(12.0, 12.0),
-                                                                egui::Sense::hover(),
-                                                            );
-                                                            ui.painter().rect_filled(
-                                                                r,
-                                                                CornerRadius::same(3),
-                                                                sw,
-                                                            );
-                                                            if ui
-                                                                .selectable_label(
-                                                                    is_active,
-                                                                    format!(
-                                                                        "{} ({})",
-                                                                        meta.name, meta.accent_hex
-                                                                    ),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                apply_curated_theme_preset(
-                                                                    theme,
-                                                                    color_wheel,
-                                                                    p,
-                                                                );
-                                                                dirty = true;
-                                                                ui.close();
-                                                            }
-                                                        });
-                                                    }
-                                                });
-                                        },
-                                    );
-                                });
-
-                                ui.add_space(SPACE_SM);
-
-                                // Collapsible Expander Card: Custom Theme Studio (HSV Wheel & JSON)
-                                let (hl, scr) = consume_row_highlight(&ctx, "app.studio");
-                                if hl > 0.0 {
-                                    studio_open = true;
-                                }
-                                if scr {
-                                    ui.scroll_to_cursor(Some(egui::Align::Center));
-                                }
-                                settings_expander_card(
-                                    ui,
-                                    SettingsIcon::ThemeStudio,
-                                    "Custom Theme Studio (HSV Wheel & JSON)",
-                                    "Fine-tune accent and surface hues or import/export preset JSON.",
-                                    &mut studio_open,
-                                    accent,
-                                    |ui| {
-                                        if draw_hsv_color_wheel(
-                                            ui,
-                                            theme,
-                                            color_wheel,
-                                            saved_custom_presets,
-                                            preset_json_buf,
-                                            status_out,
-                                            accent,
-                                        ) {
-                                            dirty = true;
-                                        }
-                                        ui.add_space(6.0);
-                                        draw_hairline(ui);
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new("Advanced JSON Import / Export")
-                                                .font(FontId::proportional(TEXT_BODY))
-                                                .strong(),
-                                        );
-                                        ui.add_space(SPACE_XS);
-                                        ui.horizontal(|ui| {
-                                            if ui.button("Export Preset JSON").clicked()
-                                                && let Ok(j) = theme.export_active_preset_json()
-                                            {
-                                                *preset_json_buf = j;
-                                                *status_out =
-                                                    "Exported active theme preset to JSON box."
-                                                        .to_string();
-                                            }
-                                            if ui.button("Import Custom Preset JSON").clicked() {
-                                                match theme
-                                                    .import_custom_preset_json(preset_json_buf)
-                                                {
-                                                    Ok(m) => {
-                                                        color_wheel.sync_from_meta(&m);
-                                                        *status_out = format!(
-                                                            "Imported custom preset '{}'",
-                                                            m.name
-                                                        );
-                                                        dirty = true;
-                                                    }
-                                                    Err(e) => {
-                                                        *status_out =
-                                                            format!("Invalid preset JSON: {e}");
-                                                    }
-                                                }
-                                            }
-                                        });
-                                        ui.add_space(SPACE_XS);
-                                        ui.add(
-                                            egui::TextEdit::multiline(preset_json_buf)
-                                                .desired_rows(4)
-                                                .desired_width(f32::INFINITY),
-                                        );
-                                    },
-                                );
-
-                                ui.add_space(SPACE_SM);
-
-                                settings_group_card(ui, |ui| {
-                                    let (hl, scr) =
-                                        consume_row_highlight(&ctx, "app.welcome_tour");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Sparkles),
-                                        "Welcome Tour",
-                                        Some("Walk through telemetry honesty, NexusGlass, everyday tools, and power-user opt-ins."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if ui.button("Replay Welcome Tour").clicked() {
-                                                *replay_welcome = true;
-                                            }
-                                        },
-                                    );
-                                });
-                            }
-                            SettingsTab::PopoutAndDisplay => {
-                                popout_display(ui, theme);
-                            }
-                            SettingsTab::AutomationAndAlerts => {
-                                settings_group_card(ui, |ui| {
-                                    settings_group_header(
-                                        ui,
-                                        SettingsIcon::Clock,
-                                        "Quiet Hours & Background Automation",
-                                        "Control automatic background throttling and notification suppression windows.",
-                                        accent,
-                                        |ui| {
-                                            if quiet_hours.is_active() {
-                                                hig_status_pill(ui, "Quiet Active", hig_blue(ui));
-                                            } else {
-                                                hig_status_pill(ui, "Inactive", hig_gray(ui));
-                                            }
-                                        },
-                                    );
-                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.quiet_hours");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Clock),
-                                        "Quiet Hours Window",
-                                        Some("Suppress non-critical alerts during configured hours."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut quiet_hours.enabled,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.quiet_times");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Clock),
-                                        "Window (Start / End HH:MM)",
-                                        Some("24-hour local time window for Quiet Hours."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            let mut s = quiet_hours.start_hhmm.to_string();
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(&mut s)
-                                                        .desired_width(58.0),
-                                                )
-                                                .changed()
-                                            {
-                                                quiet_hours.start_hhmm = CompactString::from(s);
-                                                dirty = true;
-                                            }
-                                            ui.label("to");
-                                            let mut e = quiet_hours.end_hhmm.to_string();
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(&mut e)
-                                                        .desired_width(58.0),
-                                                )
-                                                .changed()
-                                            {
-                                                quiet_hours.end_hhmm = CompactString::from(e);
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.autobalance");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Automation),
-                                        "Auto-Balance High-CPU (>80% CPU to nice +10)",
-                                        Some("Automatically lower priority of sustained high-CPU processes."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut autobalance.enabled,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) =
-                                        consume_row_highlight(&ctx, "auto.idle_throttle");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Automation),
-                                        "Throttle Idle Background (nice +19)",
-                                        Some("Lower scheduling priority for idle background tasks."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut idle_throttle.enabled,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) =
-                                        consume_row_highlight(&ctx, "auto.auto_execute");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Automation),
-                                        "Execute automation actions automatically",
-                                        Some("Applies priority and Efficiency Mode (EcoQoS) changes to matching processes when enabled. Off by default."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                automation_auto_execute,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    if !runtime_state.recent_automation_actions.is_empty() {
-                                        draw_hairline(ui);
-                                        ui.add_space(SPACE_XS);
-                                        ui.label(
-                                            RichText::new("Recent Automated Executions")
-                                                .font(FontId::proportional(TEXT_CAPTION))
-                                                .strong(),
-                                        );
-                                        for rec in runtime_state
-                                            .recent_automation_actions
-                                            .iter()
-                                            .rev()
-                                            .take(5)
-                                        {
-                                            let color = if rec.succeeded {
-                                                hig_green(ui)
-                                            } else {
-                                                hig_amber(ui)
-                                            };
-                                            ui.colored_label(
-                                                color,
-                                                RichText::new(format!(
-                                                    "• {} (PID {}): {} - {}",
-                                                    rec.process_name,
-                                                    rec.pid,
-                                                    rec.action,
-                                                    rec.detail
-                                                ))
-                                                .font(FontId::proportional(TEXT_CAPTION)),
-                                            );
-                                        }
-                                    } else {
-                                        ui.add_space(SPACE_XS);
-                                        let note = if *automation_auto_execute {
-                                            "Automatic execution is enabled; matching rules and throttles will apply live changes."
-                                        } else {
-                                            "Dry-run evaluation only: rules and throttles are evaluated without modifying live processes."
-                                        };
-                                        ui.label(
-                                            RichText::new(note)
-                                                .font(FontId::proportional(TEXT_CAPTION))
-                                                .color(ui.visuals().weak_text_color()),
-                                        );
-                                    }
-                                });
-
-                                ui.add_space(SPACE_SM);
-
-                                settings_group_card(ui, |ui| {
-                                    settings_group_header(
-                                        ui,
-                                        SettingsIcon::Alert,
-                                        "Alert Thresholds & Webhook",
-                                        "Configure resource warning thresholds and optional outbound alert delivery.",
-                                        accent,
-                                        |_| {},
-                                    );
-                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.alert_cpu");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Alert),
-                                        "CPU Alert %",
-                                        Some("Trigger alert when system CPU exceeds threshold."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_slider(
-                                                ui,
-                                                alerts_cpu_thresh,
-                                                20.0..=100.0,
-                                                "%",
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.alert_mem");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Alert),
-                                        "Memory Alert %",
-                                        Some("Trigger alert when physical memory exceeds threshold."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_slider(
-                                                ui,
-                                                alerts_mem_thresh,
-                                                20.0..=100.0,
-                                                "%",
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.alert_temp");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Alert),
-                                        "Thermal Alert C",
-                                        Some("Trigger alert when sensor temperature exceeds threshold."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_slider(
-                                                ui,
-                                                alerts_temp_thresh,
-                                                40.0..=115.0,
-                                                "°C",
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.alert_disk");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Alert),
-                                        "Disk Alert %",
-                                        Some("Trigger alert when disk usage exceeds threshold."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_slider(
-                                                ui,
-                                                alerts_disk_thresh,
-                                                50.0..=99.0,
-                                                "%",
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "auto.webhook");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Remote),
-                                        "Webhook URL",
-                                        Some("Optional HTTP endpoint for alert delivery."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            let w = (ui.available_width() - 8.0).clamp(120.0, 260.0);
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(alerts_webhook_buf)
-                                                        .desired_width(w)
-                                                        .hint_text("https://hooks.example.com/nexus"),
-                                                )
-                                                .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    ui.add_space(SPACE_XS);
-                                    draw_hairline(ui);
-                                    ui.add_space(SPACE_XS);
-                                    ui.horizontal_wrapped(|ui| {
-                                        hig_status_pill(
-                                            ui,
-                                            &format!(
-                                                "Recent Alerts: {}",
-                                                runtime_state.recent_alerts.len()
-                                            ),
-                                            if runtime_state.recent_alerts.is_empty() {
-                                                hig_green(ui)
-                                            } else {
-                                                hig_amber(ui)
-                                            },
-                                        );
-                                        hig_status_pill(
-                                            ui,
-                                            &format!(
-                                                "Active Rules: {}",
-                                                runtime_state.active_rule_triggers.len()
-                                            ),
-                                            hig_blue(ui),
-                                        );
-                                        hig_status_pill(
-                                            ui,
-                                            &format!(
-                                                "Stored History Rows: {}",
-                                                runtime_state.storage_rows_written
-                                            ),
-                                            hig_gray(ui),
-                                        );
-                                    });
-                                    if runtime_state.recent_alerts.is_empty() {
-                                        ui.add_space(SPACE_XS);
-                                        ui.label(
-                                            RichText::new("No recent threshold alerts recorded.")
-                                                .font(FontId::proportional(TEXT_CAPTION))
-                                                .color(ui.visuals().weak_text_color()),
-                                        );
-                                    } else {
-                                        ui.add_space(SPACE_XS);
-                                        for al in runtime_state.recent_alerts.iter().rev().take(4) {
-                                            ui.label(format!(
-                                                "• {}: {:.1} >= {:.1}{}",
-                                                al.metric_name,
-                                                al.measured_value,
-                                                al.threshold,
-                                                if al.suppressed_by_quiet_hours {
-                                                    " (suppressed by Quiet Hours)"
-                                                } else {
-                                                    ""
-                                                }
-                                            ));
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(SPACE_SM);
-                                automation_extra(ui);
-                            }
-                            SettingsTab::RemoteAndUpdates => {
-                                settings_group_card(ui, |ui| {
-                                    let (srv_lbl, srv_col) = if remote_server.is_some() {
-                                        ("Active", hig_green(ui))
-                                    } else {
-                                        ("Stopped", hig_gray(ui))
-                                    };
-                                    settings_group_header(
-                                        ui,
-                                        SettingsIcon::Remote,
-                                        "Companion Remote Server",
-                                        &format!(
-                                            "Bonjour ({BONJOUR_SERVICE_TYPE}, Port {DEFAULT_REMOTE_PORT}) · ChaCha20-Poly1305 encrypted telemetry"
-                                        ),
-                                        accent,
-                                        |ui| {
-                                            hig_status_pill(ui, srv_lbl, srv_col);
-                                        },
-                                    );
-                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.server");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Remote),
-                                        "Encrypted Telemetry Server",
-                                        Some("Start or stop the encrypted companion endpoint."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if remote_server.is_none() {
-                                                if ui.button("Start Remote Server").clicked() {
-                                                    match RemoteServerHandle::start(
-                                                        tokio_handle,
-                                                        RemoteServerConfig {
-                                                            port: DEFAULT_REMOTE_PORT,
-                                                            allow_cgnat: *remote_allow_cgnat,
-                                                            advertise_bonjour: *remote_advertise_bonjour,
-                                                        },
-                                                    ) {
-                                                        Ok(handle) => {
-                                                            *remote_server = Some(handle);
-                                                            *status_out = "Companion remote server started."
-                                                                .to_string();
-                                                        }
-                                                        Err(err) => {
-                                                            *status_out = format!(
-                                                                "Remote server start failed: {err}"
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                            } else if ui.button("Stop Remote Server").clicked() {
-                                                if let Some(mut srv) = remote_server.take() {
-                                                    srv.stop();
-                                                }
-                                                *status_out =
-                                                    "Companion remote server stopped.".to_string();
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.cgnat");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Shield),
-                                        "Allow Tailscale / CGNAT peers (100.64.0.0/10)",
-                                        Some("Permit connections from Tailscale CGNAT addresses."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(ui, remote_allow_cgnat, is_glass)
-                                                .changed()
-                                                && let Some(srv) = remote_server
-                                                && let Ok(mut st) = srv.status.lock()
-                                            {
-                                                st.allow_cgnat = *remote_allow_cgnat;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.bonjour");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Remote),
-                                        "Advertise via Bonjour (dns-sd -R)",
-                                        Some("Broadcast companion server availability on local network."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                remote_advertise_bonjour,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                                && let Some(srv) = remote_server
-                                            {
-                                                match srv.set_bonjour_advertising(
-                                                    *remote_advertise_bonjour,
-                                                ) {
-                                                    Ok(active) => {
-                                                        *status_out = if active {
-                                                            "Bonjour dns-sd advertising started."
-                                                                .to_string()
-                                                        } else {
-                                                            "Bonjour dns-sd advertising stopped."
-                                                                .to_string()
-                                                        };
-                                                    }
-                                                    Err(err) => {
-                                                        *status_out = format!(
-                                                            "Bonjour toggle failed: {err}"
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    );
-                                    ui.add_space(4.0);
-                                    if let Some(srv) = remote_server
-                                        && let Ok(st) = srv.status.lock()
-                                    {
-                                        ui.label(format!(
-                                            "Status: {} · Pairing Code: {} · Last SAS: {}",
-                                            st.status_message,
-                                            st.pairing_code,
-                                            st.last_sas_code.as_deref().unwrap_or("None")
-                                        ));
-                                        if st.connected_peers.is_empty() {
-                                            ui.label(
-                                                RichText::new("Connected Peers: None")
-                                                    .color(ui.visuals().weak_text_color()),
-                                            );
-                                        } else {
-                                            for peer in &st.connected_peers {
-                                                ui.label(format!(
-                                                    "• {} ({}) @ {} [SAS {}]",
-                                                    peer.device_name,
-                                                    peer.device_id,
-                                                    peer.peer_addr,
-                                                    peer.sas_code
-                                                ));
-                                            }
-                                        }
-                                    } else {
-                                        ui.label(
-                                            RichText::new(
-                                                "Server stopped. Private RFC1918/link-local policy active with ChaCha20-Poly1305 sealed frames.",
-                                            )
-                                            .font(FontId::proportional(11.5))
-                                            .color(ui.visuals().weak_text_color()),
-                                        );
-                                    }
-                                });
-
-                                ui.add_space(SPACE_SM);
-
-                                // Sensors (Layer 2 Opt-In Bridge)
-                                settings_group_card(ui, |ui| {
-                                    let bridge_status = sensor_bridge_status();
-                                    let (bridge_pill, bridge_col) =
-                                        if let Some(ref src) = bridge_status.active_source {
-                                            (src.as_str(), hig_green(ui))
-                                        } else if sensor_ai.hwinfo_bridge_enabled
-                                            || sensor_ai.lhm_bridge_enabled
-                                        {
-                                            ("Configured", hig_amber(ui))
-                                        } else {
-                                            ("Off", hig_gray(ui))
-                                        };
-                                    settings_group_header(
-                                        ui,
-                                        SettingsIcon::Sliders,
-                                        "Sensors",
-                                        "Layer 2 Opt-In Hardware Sensor Bridge (Windows)",
-                                        accent,
-                                        |ui| {
-                                            hig_status_pill(ui, bridge_pill, bridge_col);
-                                        },
-                                    );
-                                    let mut bridge_changed = false;
-                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.sensors_hwinfo");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Sliders),
-                                        "HWiNFO Shared Memory (Windows)",
-                                        Some("Read temperatures, power, fans, and voltages from HWiNFO64 SM2 shared memory."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut sensor_ai.hwinfo_bridge_enabled,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                bridge_changed = true;
-                                            }
-                                        },
-                                    );
-                                    draw_hairline(ui);
-                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.sensors_lhm");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Sliders),
-                                        "LibreHardwareMonitor Local HTTP",
-                                        Some("Poll LibreHardwareMonitor JSON web server on loopback."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut sensor_ai.lhm_bridge_enabled,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                bridge_changed = true;
-                                            }
-                                        },
-                                    );
-                                    ui.add_space(SPACE_XS);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Localhost URL")
-                                                .font(FontId::proportional(TEXT_CAPTION))
-                                                .color(ui.visuals().weak_text_color()),
-                                        );
-                                        let url_w = (ui.available_width() - 90.0).clamp(160.0, 320.0);
-                                        if ui
-                                            .add(
-                                                egui::TextEdit::singleline(
-                                                    &mut sensor_ai.lhm_bridge_url,
-                                                )
-                                                .desired_width(url_w)
-                                                .hint_text("http://127.0.0.1:8085/data.json"),
-                                            )
-                                            .changed()
-                                        {
-                                            bridge_changed = true;
-                                        }
-                                        if ui.button("Reset").clicked() {
-                                            sensor_ai.lhm_bridge_url =
-                                                "http://127.0.0.1:8085/data.json".to_string();
-                                            bridge_changed = true;
-                                        }
-                                    });
-                                    if bridge_changed {
-                                        dirty = true;
-                                        set_sensor_bridge_config(SensorBridgeConfig {
-                                            hwinfo_enabled: sensor_ai.hwinfo_bridge_enabled,
-                                            lhm_enabled: sensor_ai.lhm_bridge_enabled,
-                                            lhm_url: sensor_ai.lhm_bridge_url.clone(),
-                                        });
-                                    }
-                                    let live_bridge = if bridge_changed {
-                                        sensor_bridge_status()
-                                    } else {
-                                        bridge_status
-                                    };
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Active Source: {} · Sensors: {} · {}",
-                                            live_bridge.active_source.as_deref().unwrap_or("None"),
-                                            live_bridge.sensor_count,
-                                            live_bridge.status_message
-                                        ))
-                                        .font(FontId::proportional(11.5))
-                                        .color(ui.visuals().weak_text_color()),
-                                    );
-                                });
-
-                                ui.add_space(SPACE_SM);
-
-                                // AI Access (nexus --mcp)
-                                settings_group_card(ui, |ui| {
-                                    let (ai_lbl, ai_col) = if sensor_ai.ai_mcp_enabled {
-                                        ("Enabled", hig_green(ui))
-                                    } else {
-                                        ("Off", hig_gray(ui))
-                                    };
-                                    settings_group_header(
-                                        ui,
-                                        SettingsIcon::Sparkles,
-                                        "AI Access",
-                                        "Local stdio Model Context Protocol server (nexus --mcp)",
-                                        accent,
-                                        |ui| {
-                                            hig_status_pill(ui, ai_lbl, ai_col);
-                                        },
-                                    );
-                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.ai_mcp");
-                                    settings_item_row(
-                                        ui,
-                                        Some(SettingsIcon::Sparkles),
-                                        "Enable Local AI Access (MCP)",
-                                        Some("Expose read-only telemetry tools over local stdio MCP without network listeners."),
-                                        hl,
-                                        scr,
-                                        accent,
-                                        |ui| {
-                                            if liquid_toggle(
-                                                ui,
-                                                &mut sensor_ai.ai_mcp_enabled,
-                                                is_glass,
-                                            )
-                                            .changed()
-                                            {
-                                                dirty = true;
-                                            }
-                                        },
-                                    );
-                                    if sensor_ai.ai_mcp_enabled {
-                                        draw_hairline(ui);
-                                        ui.add_space(SPACE_XS);
-                                        ui.label(
-                                            RichText::new(
-                                                "Privacy Summary (Read-Only): strips startup commands, service binary paths/accounts, remote endpoints, and hostname.",
-                                            )
-                                            .font(FontId::proportional(TEXT_CAPTION))
-                                            .color(ui.visuals().weak_text_color()),
-                                        );
-                                        let exe_path = resolve_nexus_mcp_executable_for(
-                                            sensor_ai.screenshot_redact,
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(format!("Resolved Binary: {exe_path}"))
-                                                .font(FontId::monospace(11.5)),
-                                        );
-                                        let mut json_cfg = build_mcp_json_config(&exe_path);
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::TextEdit::multiline(&mut json_cfg)
-                                                .font(egui::TextStyle::Monospace)
-                                                .desired_width(ui.available_width())
-                                                .desired_rows(6)
-                                                .interactive(false),
-                                        );
-                                        ui.add_space(4.0);
-                                        if ui.button("Copy MCP JSON Config").clicked() {
-                                            ui.ctx().copy_text(json_cfg);
-                                            *status_out =
-                                                "Copied MCP JSON config to clipboard.".to_string();
-                                        }
-                                    }
-                                });
-
-                                ui.add_space(SPACE_SM);
-
-                                settings_group_card(ui, |ui| {
-                                    let (hl, scr) = consume_row_highlight(&ctx, "rem.updates");
-                                    if scr {
-                                        ui.scroll_to_cursor(Some(egui::Align::Center));
-                                    }
-                                    let _ = hl;
-                                    settings_group_header(
-                                        ui,
-                                        SettingsIcon::Update,
-                                        "Updates",
-                                        "Manage automatic release checks and manually check for updates.",
-                                        accent,
-                                        |_| {},
-                                    );
-                                    updates(ui);
-                                });
-                            }
-                        }
-                        ui.add_space(12.0);
-                    });
-            },
-        );
-    });
-
-    ctx.data_mut(|d| {
-        d.insert_temp(search_id, search_query);
-        d.insert_temp(studio_open_id, studio_open);
-    });
-
-    dirty
+    crate::liquid::draw_settings_icon(
+        ui.painter(),
+        icon_rect,
+        crate::liquid::SettingsIcon::Appearance,
+        ui.visuals().text_color(),
+    );
+    if response.has_focus() {
+        let ring = crate::style_painters::solve_focus_ring_color(accent, ui.visuals().panel_fill);
+        crate::style_painters::draw_focus_ring_color(ui.painter(), response.rect, 6.0, ring);
+    }
+    response.on_hover_text("Quick style & theme: UI style, color theme, and workspace layout");
+    out
 }
 
 pub fn draw_disk_top_entries_list(
@@ -10821,6 +8804,15 @@ fn draw_modern_live_meter_inner(
     resp
 }
 
+/// Meter-style pickers write the override (the source of truth), then re-sync the cache.
+fn set_instrument_style_override(theme: &mut ThemeEngine, style: nexus_core::InstrumentStyle) {
+    theme.instrument_style_override = match style {
+        nexus_core::InstrumentStyle::Modern => crate::style::InstrumentStyleOverride::Modern,
+        nexus_core::InstrumentStyle::RetroVfd => crate::style::InstrumentStyleOverride::RetroVfd,
+    };
+    theme.sync_instrument_style();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_single_vfd_bar_inner(
     ui: &mut egui::Ui,
@@ -10833,7 +8825,7 @@ fn draw_single_vfd_bar_inner(
     compact_clickable: bool,
     hover_hint: Option<&str>,
 ) -> egui::Response {
-    if theme.instrument_style == nexus_core::InstrumentStyle::Modern {
+    if theme.effective_instrument_style() == nexus_core::InstrumentStyle::Modern {
         return draw_modern_live_meter_inner(
             ui,
             title,
@@ -11990,20 +9982,24 @@ pub fn draw_file_lock_finder_modal(
         return actions;
     }
 
-    let mut open = state.open;
     let mut close_clicked = false;
     let style = ctx.global_style();
     let solid = egui::Frame::window(&style).fill(style.visuals.panel_fill.to_opaque());
-    egui::Window::new("File Lock Finder")
+    let modal_id = egui::Id::unique("nexus_file_lock_finder_modal");
+    let modal = egui::Modal::new(modal_id)
+        .backdrop_color(Color32::from_black_alpha(150))
         .frame(solid)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .default_size([680.0, 480.0])
-        .min_width(500.0)
-        .min_height(340.0)
+        .area(egui::Modal::default_area(modal_id).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO))
         .show(ctx, |ui| {
+            ui.set_width(680.0);
+            ui.set_min_height(340.0);
+            ui.set_max_height(480.0);
+            ui.label(
+                RichText::new("File Lock Finder")
+                    .font(FontId::proportional(TEXT_BODY))
+                    .strong(),
+            );
+            ui.add_space(SPACE_XS);
             let picker_open = state.picker_rx.is_some();
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -12231,7 +10227,8 @@ pub fn draw_file_lock_finder_modal(
                 });
         });
 
-    if close_clicked || !open {
+    // Close button, Escape (top modal, no popup open) or a backdrop click closes the dialog.
+    if close_clicked || modal.should_close() {
         state.close_dialog();
     }
     actions
@@ -12813,20 +10810,6 @@ mod layout_polish_tests {
     }
 
     #[test]
-    fn settings_tab_defaults_to_appearance_with_four_tabs() {
-        assert_eq!(SettingsTab::default(), SettingsTab::Appearance);
-        assert_eq!(
-            SettingsTab::ALL.map(SettingsTab::label),
-            [
-                "Appearance",
-                "Popout & Display",
-                "Automation & Alerts",
-                "Remote & Updates"
-            ]
-        );
-    }
-
-    #[test]
     fn perf_subtab_defaults_to_cpu_with_eight_variants() {
         use crate::views::PerfSubTab;
         assert_eq!(PerfSubTab::default(), PerfSubTab::Cpu);
@@ -12837,7 +10820,7 @@ mod layout_polish_tests {
     }
 
     #[test]
-    fn colors_themes_button_opens_popover_and_dismisses_on_outside_click() {
+    fn quick_appearance_button_opens_popover_and_dismisses_on_outside_click() {
         let ctx = egui::Context::default();
         ctx.set_visuals(egui::Visuals::dark());
         let mut theme = ThemeEngine::default();
@@ -12858,12 +10841,13 @@ mod layout_polish_tests {
             |ui| {
                 ui.horizontal(|ui| {
                     btn_id = ui.next_auto_id();
-                    let _ = draw_colors_themes_button(
+                    let _ = draw_quick_appearance_popover(
                         ui,
                         &mut theme,
                         &mut wheel,
                         &mut last_tint,
                         Color32::LIGHT_BLUE,
+                        true,
                     );
                     btn_center = ui.min_rect().center();
                 });
@@ -12902,12 +10886,13 @@ mod layout_polish_tests {
             };
             let mut out = ctx.run_ui(std::mem::take(&mut input), |ui| {
                 ui.horizontal(|ui| {
-                    let _ = draw_colors_themes_button(
+                    let _ = draw_quick_appearance_popover(
                         ui,
                         &mut theme,
                         &mut wheel,
                         &mut last_tint,
                         Color32::LIGHT_BLUE,
+                        true,
                     );
                 });
             });
@@ -12958,12 +10943,13 @@ mod layout_polish_tests {
             };
             let mut out = ctx.run_ui(std::mem::take(&mut input), |ui| {
                 ui.horizontal(|ui| {
-                    let _ = draw_colors_themes_button(
+                    let _ = draw_quick_appearance_popover(
                         ui,
                         &mut theme,
                         &mut wheel,
                         &mut last_tint,
                         Color32::LIGHT_BLUE,
+                        true,
                     );
                 });
             });
@@ -13438,116 +11424,6 @@ mod layout_polish_tests {
     }
 
     #[test]
-    fn settings_search_matches_across_all_four_tabs() {
-        let frost = search_settings_entries("frost");
-        assert!(
-            frost
-                .iter()
-                .any(|e| e.tab == SettingsTab::Appearance && e.row_id == "hg.frost")
-        );
-
-        let popout = search_settings_entries("popout opacity");
-        assert!(
-            popout
-                .iter()
-                .any(|e| e.tab == SettingsTab::PopoutAndDisplay && e.row_id == "pop.opacity")
-        );
-
-        let quiet = search_settings_entries("quiet");
-        assert!(
-            quiet.iter().any(
-                |e| e.tab == SettingsTab::AutomationAndAlerts && e.row_id == "auto.quiet_hours"
-            )
-        );
-
-        let bonjour = search_settings_entries("bonjour");
-        assert!(
-            bonjour
-                .iter()
-                .any(|e| e.tab == SettingsTab::RemoteAndUpdates && e.row_id == "rem.bonjour")
-        );
-
-        assert!(search_settings_entries("   ").is_empty());
-        assert!(search_settings_entries("nonexistent-xyzzy-setting").is_empty());
-    }
-
-    #[test]
-    fn draw_settings_view_renders_wide_and_narrow_strip_layouts() {
-        let ctx = egui::Context::default();
-        ctx.set_visuals(egui::Visuals::dark());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        let mut active_tab = SettingsTab::Appearance;
-        let mut theme = ThemeEngine::new();
-        let mut wheel = ColorWheelState::new();
-        let mut custom_presets = Vec::new();
-        let mut preset_json = String::new();
-        let mut quiet_hours = QuietHoursService::default();
-        let mut autobalance = AutoBalanceService::default();
-        let mut idle_throttle = IdleThrottleService::default();
-        let mut automation_auto_execute = false;
-        let mut cpu_t = 95.0;
-        let mut mem_t = 90.0;
-        let mut temp_t = 105.0;
-        let mut disk_t = 95.0;
-        let mut webhook = String::new();
-        let runtime_state = AutomationRuntimeState::default();
-        let mut remote_srv = None;
-        let mut allow_cgnat = false;
-        let mut adv_bonjour = false;
-        let mut sensor_ai = SensorAndAiSettings::default();
-        let mut status = String::new();
-        let mut replay_welcome = false;
-
-        for width in [960.0_f32, 600.0_f32] {
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    time: Some(0.1),
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::Vec2::new(width, 720.0),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    let _ = draw_settings_view(
-                        ui,
-                        &mut active_tab,
-                        &mut theme,
-                        &mut wheel,
-                        &mut custom_presets,
-                        &mut preset_json,
-                        &mut quiet_hours,
-                        &mut autobalance,
-                        &mut idle_throttle,
-                        &mut automation_auto_execute,
-                        &mut cpu_t,
-                        &mut mem_t,
-                        &mut temp_t,
-                        &mut disk_t,
-                        &mut webhook,
-                        &runtime_state,
-                        &mut remote_srv,
-                        &mut allow_cgnat,
-                        &mut adv_bonjour,
-                        &mut sensor_ai,
-                        rt.handle(),
-                        &mut status,
-                        &mut replay_welcome,
-                        Color32::from_rgb(10, 132, 255),
-                        &mut |_, _| {},
-                        &mut |_| {},
-                        &mut |_| {},
-                    );
-                },
-            );
-            out.textures_delta.clear();
-        }
-    }
-
-    #[test]
     fn file_lock_finder_state_transitions_open_report_and_clear() {
         let mut state = FileLockFinderState::default();
         assert!(!state.open);
@@ -13705,30 +11581,6 @@ mod layout_polish_tests {
         assert!(!tt.loading);
         assert!(tt.moment_rows.is_empty());
         assert!(tt.range_rows.is_empty());
-    }
-
-    #[test]
-    fn settings_search_finds_sensors_and_ai_access() {
-        assert!(
-            search_settings_entries("hwinfo")
-                .iter()
-                .any(|e| e.tab == SettingsTab::RemoteAndUpdates && e.row_id == "rem.sensors_hwinfo")
-        );
-        assert!(
-            search_settings_entries("librehardwaremonitor")
-                .iter()
-                .any(|e| e.tab == SettingsTab::RemoteAndUpdates && e.row_id == "rem.sensors_lhm")
-        );
-        assert!(
-            search_settings_entries("mcp")
-                .iter()
-                .any(|e| e.tab == SettingsTab::RemoteAndUpdates && e.row_id == "rem.ai_mcp")
-        );
-        assert!(
-            search_settings_entries("welcome")
-                .iter()
-                .any(|e| e.tab == SettingsTab::Appearance && e.row_id == "app.welcome_tour")
-        );
     }
 
     #[test]

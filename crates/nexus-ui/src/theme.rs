@@ -1,4 +1,5 @@
 use crate::assets::{load_standalone_fonts, load_standalone_skins};
+use crate::style::{InstrumentStyleOverride, UiStyle, WorkspaceLayout};
 use compact_str::CompactString;
 use nexus_core::{
     DisplayMode, InstrumentStyle, PopoutMode, PopoutSkin, SkinChannelColors, SurfaceFill,
@@ -219,6 +220,30 @@ pub fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     (h.rem_euclid(360.0), s.clamp(0.0, 1.0), max)
 }
 
+/// Applies display saturation (clamped `0.0..=1.5`, forced `0.0` in `DisplayMode::Mono`)
+/// to a normalized sRGB colour. Free-function form of
+/// [`ThemeEngine::apply_display_saturation`] so callers without an engine can reuse it.
+pub fn apply_display_saturation_rgb(
+    rgb: [f32; 3],
+    display_mode: DisplayMode,
+    display_saturation: f32,
+) -> [f32; 3] {
+    let factor = if display_mode == DisplayMode::Mono {
+        0.0
+    } else {
+        display_saturation.clamp(0.0, 1.5)
+    };
+    if (factor - 1.0).abs() <= 1e-4 {
+        return [
+            rgb[0].clamp(0.0, 1.0),
+            rgb[1].clamp(0.0, 1.0),
+            rgb[2].clamp(0.0, 1.0),
+        ];
+    }
+    let (h, s, v) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+    hsv_to_rgb(h, (s * factor).clamp(0.0, 1.0), v)
+}
+
 /// Converts `(hue_deg, sat [0, 1], val [0, 1])` to normalized sRGB `[r, g, b]`.
 pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     let h = h.rem_euclid(360.0);
@@ -255,7 +280,8 @@ pub fn rgb_to_hex(rgb: [f32; 3]) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
-/// Exact 20 Nexus Crystal-Glass theme presets matching `BuiltInThemePresets.cs`.
+/// 23 Nexus Crystal-Glass theme presets: 20 built-in (matching `BuiltInThemePresets.cs`)
+/// plus 3 KDE colour schemes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CrystalGlassPreset {
     #[serde(alias = "CobaltDeep")]
@@ -733,11 +759,18 @@ impl CrystalGlassPreset {
 
 /// Queries macOS global dark mode preference (`AppleInterfaceStyle == "Dark"`).
 pub fn detect_system_dark_mode() -> bool {
-    std::process::Command::new("/usr/bin/defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("Dark"))
-        .unwrap_or(true)
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "-g", "AppleInterfaceStyle"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Dark"))
+            .unwrap_or(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
 }
 
 /// Default opt-in state for NexusGlass translucent backdrop on fresh installs.
@@ -768,6 +801,156 @@ pub fn os_prefers_reduced_transparency() -> bool {
             false
         }
     })
+}
+
+/// Poll interval for the OS environment probes.
+const OS_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ON_BATTERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts the single background poller once. Never probes on the caller's thread.
+fn ensure_env_poller() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("nexus-env-poller".into())
+            .spawn(|| {
+                loop {
+                    REDUCED_MOTION
+                        .store(probe_reduced_motion(), std::sync::atomic::Ordering::Relaxed);
+                    ON_BATTERY.store(probe_on_battery(), std::sync::atomic::Ordering::Relaxed);
+                    std::thread::sleep(OS_PROBE_INTERVAL);
+                }
+            });
+    });
+}
+
+/// Whether the OS prefers reduced motion. Returns the last polled value (false until
+/// the first probe finishes); a background thread refreshes it every 30 s.
+/// macOS: `defaults read com.apple.universalaccess reduceMotion` == "1".
+/// Linux: `AnimationDurationFactor=0` in `~/.config/kdeglobals`, then
+/// `gsettings get org.gnome.desktop.interface enable-animations` == `false`.
+/// Windows: `reg query HKCU\Control Panel\Desktop\WindowMetrics /v MinAnimate` == 0.
+pub fn os_prefers_reduced_motion() -> bool {
+    ensure_env_poller();
+    REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the machine runs on battery power. Same polling pattern as
+/// [`os_prefers_reduced_motion`]; false until the first probe finishes.
+pub fn os_on_battery_power() -> bool {
+    ensure_env_poller();
+    ON_BATTERY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn probe_on_battery() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("pmset")
+            .args(["-g", "batt"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("Battery Power"))
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+            return false;
+        };
+        let supplies: Vec<(String, String)> = entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                let kind = std::fs::read_to_string(path.join("type")).unwrap_or_default();
+                let online = std::fs::read_to_string(path.join("online")).unwrap_or_default();
+                (kind, online)
+            })
+            .collect();
+        linux_on_battery_from_supplies(supplies.iter().map(|(k, o)| (k.as_str(), o.as_str())))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Pure decision for Linux `/sys/class/power_supply`: each item is `(type, online)`.
+/// Only `Mains` supplies count. On battery only when at least one Mains supply exists
+/// and none reports `online == "1"`.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn linux_on_battery_from_supplies<'a>(
+    supplies: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    let mut any_mains = false;
+    let mut any_online = false;
+    for (kind, online) in supplies {
+        if kind.trim() == "Mains" {
+            any_mains = true;
+            if online.trim() == "1" {
+                any_online = true;
+            }
+        }
+    }
+    any_mains && !any_online
+}
+
+fn probe_reduced_motion() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let kde_zero = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".config/kdeglobals"))
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| {
+                text.lines().any(|line| {
+                    line.split_once('=').is_some_and(|(key, value)| {
+                        key.trim() == "AnimationDurationFactor"
+                            && value.trim().parse::<f64>().is_ok_and(|v| v == 0.0)
+                    })
+                })
+            });
+        kde_zero
+            || std::process::Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+                .output()
+                .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "false")
+                .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW keeps a console from flashing.
+        std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Control Panel\Desktop\WindowMetrics",
+                "/v",
+                "MinAnimate",
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .find(|l| l.trim_start().starts_with("MinAnimate"))
+                        .and_then(|l| l.split_whitespace().last())
+                        .is_some_and(|v| v == "0")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
 }
 
 /// Nexus BT.601 `WallpaperLuminanceAnalyzer` ($Y = 0.299R + 0.587G + 0.114B$)
@@ -897,7 +1080,7 @@ pub fn glass_bar_wash(_is_dark: bool, surface_wash: u8) -> f32 {
 }
 
 /// Unified `ThemeEngine` combining 7 `DisplayMode` phosphor palettes, 4 `VfdTextColor`s,
-/// 16-step positional VFD ramp, 19 Crystal-Glass presets + custom preset import/export +
+/// 16-step positional VFD ramp, 23 Crystal-Glass presets + custom preset import/export +
 /// BT.601 luminance analyzer, `cosmic-text` font database (`Michroma-Regular.ttf` + `LED Dot-Matrix.ttf`),
 /// and 5 `.nexusskin` v1 definitions.
 pub struct ThemeEngine {
@@ -932,6 +1115,9 @@ pub struct ThemeEngine {
     pub skins: Vec<PopoutSkin>,
     font_system: std::sync::OnceLock<cosmic_text::FontSystem>,
     kde_user_scheme: std::sync::OnceLock<kde::KdeScheme>,
+    pub ui_style: UiStyle,
+    pub workspace_layout: WorkspaceLayout,
+    pub instrument_style_override: InstrumentStyleOverride,
 }
 
 impl Default for ThemeEngine {
@@ -977,7 +1163,21 @@ impl ThemeEngine {
             skins,
             font_system: std::sync::OnceLock::new(),
             kde_user_scheme: std::sync::OnceLock::new(),
+            ui_style: UiStyle::default(),
+            workspace_layout: WorkspaceLayout::default(),
+            instrument_style_override: InstrumentStyleOverride::default(),
         }
+    }
+
+    /// Instrument style after applying the per-style override (Auto follows `ui_style`).
+    pub fn effective_instrument_style(&self) -> InstrumentStyle {
+        self.instrument_style_override.resolve(self.ui_style)
+    }
+
+    /// Re-derives `instrument_style` from `ui_style` + `instrument_style_override`.
+    /// Call after changing either field.
+    pub fn sync_instrument_style(&mut self) {
+        self.instrument_style = self.effective_instrument_style();
     }
 
     pub fn effective_nexusglass_enabled(&self) -> bool {
@@ -1064,20 +1264,7 @@ impl ThemeEngine {
 
     /// Applies `display_saturation` (clamped `0.0..=1.5`, forced `0.0` in `DisplayMode::Mono`).
     pub fn apply_display_saturation(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let factor = if self.display_mode == DisplayMode::Mono {
-            0.0
-        } else {
-            self.display_saturation.clamp(0.0, 1.5)
-        };
-        if (factor - 1.0).abs() <= 1e-4 {
-            return [
-                rgb[0].clamp(0.0, 1.0),
-                rgb[1].clamp(0.0, 1.0),
-                rgb[2].clamp(0.0, 1.0),
-            ];
-        }
-        let (h, s, v) = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
-        hsv_to_rgb(h, (s * factor).clamp(0.0, 1.0), v)
+        apply_display_saturation_rgb(rgb, self.display_mode, self.display_saturation)
     }
 
     #[inline]
@@ -1252,6 +1439,28 @@ impl ThemeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_battery_counts_only_mains_supplies() {
+        // No supplies, or only non-Mains supplies: not on battery.
+        assert!(!linux_on_battery_from_supplies([]));
+        assert!(!linux_on_battery_from_supplies([
+            ("Battery\n", "0\n"),
+            ("USB\n", "0\n"),
+            ("ACAdapter\n", "0\n"),
+        ]));
+        // Mains offline: on battery, even if USB is online.
+        assert!(linux_on_battery_from_supplies([
+            ("Mains\n", "0\n"),
+            ("USB\n", "1\n"),
+            ("Battery\n", ""),
+        ]));
+        // Any Mains online: not on battery.
+        assert!(!linux_on_battery_from_supplies([
+            ("Mains\n", "0\n"),
+            ("Mains\n", "1\n"),
+        ]));
+    }
 
     #[test]
     fn glass_washes_match_rustyfiles_curves() {

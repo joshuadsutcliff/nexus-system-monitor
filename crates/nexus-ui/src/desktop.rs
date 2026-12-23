@@ -1,22 +1,27 @@
+#[path = "dashboard_concepts.rs"]
+mod dashboard_concepts;
+#[path = "rail_icons.rs"]
+mod rail_icons;
+
 use crate::TaskManagerApp;
 use crate::assets::{UI_APP_ICON_PNG, load_standalone_fonts};
 use crate::confirm::ProcAction;
 use crate::desktop_views::{
     AutomationActionRecord, AutomationRuntimeState, ColorWheelState, DiskSubTab,
     FileLockFinderState, FileLockModalAction, GuiView, PlatformDataCache, SensorAndAiSettings,
-    SettingsTab, SlimBannerSpec, SysInfoCategory, WelcomeTourState, draw_clickable_vfd_bar,
-    draw_colors_themes_button, draw_configure_columns_panel, draw_connections_view,
-    draw_disk_space_extra_tabs, draw_disk_top_entries_list, draw_drivers_view,
-    draw_file_lock_finder_modal, draw_hig_command_box, draw_inline_hbar, draw_inline_sparkline,
-    draw_installed_apps_view, draw_mini_sparkline_f32, draw_multi_series_history_canvas,
-    draw_multi_series_history_canvas_with_units, draw_power_and_freq_view, draw_power_rail_row,
-    draw_services_view, draw_settings_view, draw_single_vfd_bar, draw_slim_permission_banner,
-    draw_startup_view, draw_system_info_and_health_view, draw_users_view, draw_welcome_tour_modal,
-    draw_wireless_radar_view, format_bytes, format_metric_bytes, format_unix_timestamp_utc,
-    health_level_hig_color, hig_amber, hig_blue, hig_card, hig_card_header,
-    hig_card_header_with_pill, hig_columns_2_equal, hig_columns_2_equal_idx, hig_gray, hig_green,
-    hig_purple, hig_red, hig_status_pill, hig_view_header, metric_mib, open_macos_privacy_pane,
-    provenance_badge_label, srgb_rgba_to_color32, srgb_to_color32, trigger_wireless_scans,
+    SlimBannerSpec, SysInfoCategory, WelcomeTourState, draw_configure_columns_panel,
+    draw_connections_view, draw_disk_space_extra_tabs, draw_disk_top_entries_list,
+    draw_drivers_view, draw_file_lock_finder_modal, draw_hig_command_box, draw_inline_hbar,
+    draw_inline_sparkline, draw_installed_apps_view, draw_mini_sparkline_f32,
+    draw_multi_series_history_canvas, draw_multi_series_history_canvas_with_units,
+    draw_power_and_freq_view, draw_power_rail_row, draw_services_view, draw_single_vfd_bar,
+    draw_slim_permission_banner, draw_startup_view, draw_system_info_and_health_view,
+    draw_users_view, draw_welcome_tour_modal, draw_wireless_radar_view, format_bytes,
+    format_metric_bytes, format_unix_timestamp_utc, health_level_hig_color, hig_amber, hig_blue,
+    hig_card, hig_card_header, hig_card_header_with_pill, hig_columns_2_equal,
+    hig_columns_2_equal_idx, hig_gray, hig_green, hig_purple, hig_red, hig_status_pill,
+    hig_view_header, metric_mib, open_macos_privacy_pane, provenance_badge_label,
+    srgb_rgba_to_color32, srgb_to_color32, trigger_wireless_scans,
 };
 use crate::faces::{
     ColumnDisplayStyle, CompressedHistoryGraph, DashboardTile, FaceKind, SensorPath,
@@ -30,6 +35,7 @@ use crate::ipc::{
 use crate::prefs::{
     UserPreferences, app_support_dir, clamp_text_size_percent, default_telemetry_db_path,
 };
+use crate::settings_views::{SettingsTab, SettingsViewCtx, draw_settings_view};
 use crate::shaders::{
     GpuDiskBlob, GpuDiskUniforms, GpuNexusGlassUniforms, GpuTunnelUniforms, SHADER_BENCHMARK_WGSL,
     SHADER_DISK_SPACE_WGSL, SHADER_NEXUSGLASS_WGSL, SHADER_VECTOR_TUNNEL_WGSL,
@@ -98,7 +104,17 @@ enum UserEvent {
     Ipc(IpcCommand),
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     TrayMenu(MenuId),
+    AccessKit(WindowId, egui_winit::accesskit_winit::WindowEvent),
 }
+
+impl From<egui_winit::accesskit_winit::Event> for UserEvent {
+    fn from(ev: egui_winit::accesskit_winit::Event) -> Self {
+        Self::AccessKit(ev.window_id, ev.window_event)
+    }
+}
+
+/// Debounce window for coalescing preference writes.
+const PREFS_SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 struct TrayMenuState {
@@ -115,6 +131,11 @@ struct TrayMenuState {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 struct TrayMenuState;
+
+/// Width reserved at the left of the top toolbar for the macOS traffic lights,
+/// which float over the full-size content view.
+#[cfg(target_os = "macos")]
+const MACOS_TRAFFIC_LIGHT_INSET: f32 = 76.0;
 
 /// Pins the DX12 shader compiler to Fxc (built into Windows).
 ///
@@ -1307,6 +1328,9 @@ enum PageMenuAction {
     Export(crate::pages::model::PageId),
     /// Import Page: a `.nexuspage` file as a new page.
     Import,
+    /// Use Studio Dashboard: render the built-in Dashboard concept again instead of the
+    /// saved custom tiles.
+    UseStudioDashboard,
 }
 
 /// What an open page file dialog is for.
@@ -1414,10 +1438,65 @@ fn release_payload<T: std::any::Any + Send + Sync>(resp: &egui::Response) -> Opt
     }
 }
 
-/// A sidebar section caption (OVERVIEW, PAGES, ...).
+/// Collapsed sidebar icon rail width (outer, including margins).
+const SIDEBAR_RAIL_W: f32 = 56.0;
+/// Expanded Instrument Console sidebar width (outer).
+const SIDEBAR_CONSOLE_W: f32 = 240.0;
+/// Expanded Bento Studio sidebar width (outer).
+const SIDEBAR_BENTO_W: f32 = 220.0;
+/// Instrument Console auto-collapses to the rail below this viewport width.
+const SIDEBAR_AUTO_COLLAPSE_BELOW: f32 = 960.0;
+/// Below this animated width the sidebar draws rail content (monograms) instead of rows.
+const SIDEBAR_RAIL_CONTENT_BELOW: f32 = 150.0;
+/// Width spring stiffness: settles in roughly 250 ms.
+const SIDEBAR_WIDTH_OMEGA: f32 = 16.0;
+
+/// Top toolbar height per workspace layout (outer, including margins).
+fn toolbar_height(layout: crate::style::WorkspaceLayout) -> f32 {
+    match layout {
+        crate::style::WorkspaceLayout::InstrumentConsole => 38.0,
+        crate::style::WorkspaceLayout::BentoStudio => 42.0,
+    }
+}
+
+/// Target sidebar width (outer).
+///
+/// - Instrument Console: a 56 px rail when the user collapsed it, the active view is
+///   Settings, or the viewport is narrower than 960 px. Otherwise 240 px. Hover and pin
+///   do not apply.
+/// - Bento Studio: a 56 px rail by default, 220 px while hovered or pinned.
+fn sidebar_target_width(
+    layout: crate::style::WorkspaceLayout,
+    view_is_settings: bool,
+    viewport_w: f32,
+    collapsed: bool,
+    hovered: bool,
+    pinned: bool,
+) -> f32 {
+    match layout {
+        crate::style::WorkspaceLayout::InstrumentConsole => {
+            if collapsed || view_is_settings || viewport_w < SIDEBAR_AUTO_COLLAPSE_BELOW {
+                SIDEBAR_RAIL_W
+            } else {
+                SIDEBAR_CONSOLE_W
+            }
+        }
+        crate::style::WorkspaceLayout::BentoStudio => {
+            if view_is_settings {
+                SIDEBAR_RAIL_W
+            } else if hovered || pinned {
+                SIDEBAR_BENTO_W
+            } else {
+                SIDEBAR_RAIL_W
+            }
+        }
+    }
+}
+
+/// A sidebar section caption ("Overview", "Pages", ...), sentence case, no tracking.
 fn sidebar_section_title(ui: &mut egui::Ui, title: &str) {
     let weak = ui.visuals().weak_text_color();
-    let muted = Color32::from_rgba_unmultiplied(weak.r(), weak.g(), weak.b(), 190);
+    let muted = Color32::from_rgba_unmultiplied(weak.r(), weak.g(), weak.b(), 210);
     egui::Frame::new()
         .inner_margin(egui::Margin {
             left: 10,
@@ -1426,70 +1505,261 @@ fn sidebar_section_title(ui: &mut egui::Ui, title: &str) {
             bottom: 3,
         })
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(title)
-                    .font(crate::theme::spacing::font_semibold(11.5))
-                    .color(muted),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .font(crate::theme::spacing::font_semibold(12.0))
+                        .color(muted),
+                )
+                .selectable(false),
             );
         });
 }
 
-/// One sidebar row: comfortable 14 px native sizing with soft fill, hover highlight,
-/// and a 3 px left-edge accent pill when selected (matching macOS System Settings / RustyFiles).
+/// Visual inputs shared by every sidebar row in one frame.
+#[derive(Clone, Copy)]
+struct SidebarRowStyle<'a> {
+    spec: &'a crate::style::StyleSpec,
+    tokens: &'a crate::style::ResolvedStyleTokens,
+    /// Row corner radius (`inner_radius(panel_radius, pad)` inside a floating panel).
+    radius: f32,
+    /// Draw as a compact icon-rail row.
+    rail: bool,
+}
+
+/// One sidebar row. Expanded: 14 px label. Rail: >= 28x28 monogram tile with a tooltip.
+/// The active row uses the optical row highlight; keyboard focus draws a 2 px ring.
 fn sidebar_nav_row(
     ui: &mut egui::Ui,
     title: &str,
     selected: bool,
     accent: Color32,
+    row: SidebarRowStyle<'_>,
 ) -> egui::Response {
     let is_dark = ui.visuals().dark_mode;
-    let row_fill = if selected {
-        Color32::from_rgba_unmultiplied(
-            accent.r(),
-            accent.g(),
-            accent.b(),
-            if is_dark { 32 } else { 24 },
-        )
+    let h = if row.rail { 32.0 } else { 30.0 };
+    let w = ui.available_width().max(28.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if row.rail {
+        resp.on_hover_text(title)
     } else {
-        Color32::TRANSPARENT
+        resp
     };
-    let text = if selected {
-        RichText::new(title)
-            .font(crate::theme::spacing::font_medium(14.0))
-            .color(ui.visuals().strong_text_color())
-    } else {
-        RichText::new(title)
-            .font(FontId::proportional(14.0))
-            .color(ui.visuals().text_color())
-    };
-    let resp = egui::Frame::new()
-        .fill(row_fill)
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(egui::Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.add(egui::Label::new(text).selectable(false));
-        })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if selected {
-        let pill_rect = Rect::from_min_max(
-            Pos2::new(resp.rect.min.x + 2.0, resp.rect.min.y + 7.0),
-            Pos2::new(resp.rect.min.x + 5.0, resp.rect.max.y - 7.0),
-        );
-        ui.painter()
-            .rect_filled(pill_rect, CornerRadius::same(2), accent);
-    } else if resp.hovered() {
-        let hover_fill = if is_dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 15)
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, title));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if selected {
+            crate::style_painters::draw_optical_row_highlight(
+                painter, rect, row.spec, row.tokens, 0.0,
+            );
+        } else if resp.hovered() {
+            let hover_fill = if is_dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 15)
+            } else {
+                Color32::from_rgba_unmultiplied(15, 23, 42, 11)
+            };
+            painter.rect_filled(rect, CornerRadius::same(row.radius as u8), hover_fill);
+        }
+        let color = if selected {
+            ui.visuals().strong_text_color()
         } else {
-            Color32::from_rgba_unmultiplied(15, 23, 42, 11)
+            ui.visuals().text_color()
         };
-        ui.painter()
-            .rect_filled(resp.rect, CornerRadius::same(7), hover_fill);
+        if row.rail {
+            rail_icons::paint_rail_icon(
+                painter,
+                rail_icons::rail_icon_for(title),
+                rect.center(),
+                if selected { accent } else { color },
+            );
+        } else {
+            let font = if selected {
+                crate::theme::spacing::font_medium(14.0)
+            } else {
+                FontId::proportional(14.0)
+            };
+            let galley = painter.layout_no_wrap(title.to_string(), font, color);
+            let pos = Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
+            painter.with_clip_rect(rect).galley(pos, galley, color);
+        }
+        if resp.has_focus() {
+            crate::style_painters::draw_focus_ring(
+                painter,
+                rect.shrink(2.0),
+                row.radius,
+                row.tokens,
+            );
+        }
     }
     resp
+}
+
+/// Reads a measured metric value, `None` when unavailable.
+fn metric_value(m: &nexus_core::Metric<f64>) -> Option<f64> {
+    match m.reading {
+        nexus_core::MetricReading::Measured { value, .. } => Some(value),
+        nexus_core::MetricReading::Unavailable(_) => None,
+    }
+}
+
+/// Bento Studio load pill text, e.g. "CPU 33% · MEM 77%" ("--" when unavailable).
+/// Monospace rendering supplies the slashed zero.
+fn toolbar_load_text(cpu: Option<f64>, mem: Option<f64>) -> String {
+    let pct = |v: Option<f64>| {
+        v.filter(|v| v.is_finite())
+            .map_or_else(|| "--".to_string(), |v| format!("{v:.0}%"))
+    };
+    crate::style_painters::format_slashed_zero_telemetry(&format!(
+        "CPU {} · MEM {}",
+        pct(cpu),
+        pct(mem)
+    ))
+}
+
+/// Bento Studio temperature pill text, e.g. "62°C". `None` (pill omitted) when unavailable.
+fn toolbar_temp_text(temp_c: Option<f64>) -> Option<String> {
+    temp_c
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| crate::style_painters::format_slashed_zero_telemetry(&format!("{t:.0}°C")))
+}
+
+/// A compact clickable monospace telemetry pill (>= 24 px tall, 2 px focus ring).
+/// Text uses the contrast-solved `pill_fg` on `pill_bg`.
+fn telemetry_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    tokens: &crate::style::ResolvedStyleTokens,
+    spec: &crate::style::StyleSpec,
+) -> egui::Response {
+    let radius = spec.geometry.pill_radius.clamp(0.0, 13.0);
+    let resp = ui
+        .add(
+            egui::Button::new(
+                RichText::new(text)
+                    .font(FontId::monospace(12.0))
+                    .color(tokens.pill_fg),
+            )
+            .fill(tokens.pill_bg)
+            .corner_radius(CornerRadius::same(radius as u8))
+            .min_size(Vec2::new(0.0, 26.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.has_focus() {
+        crate::style_painters::draw_focus_ring(ui.painter(), resp.rect, radius, tokens);
+    }
+    resp
+}
+
+/// Three-bar sidebar toggle glyph with hover fill and a 2 px focus ring.
+fn paint_sidebar_toggle_glyph(
+    ui: &egui::Ui,
+    rect: Rect,
+    resp: &egui::Response,
+    color: Color32,
+    tokens: &crate::style::ResolvedStyleTokens,
+) {
+    let painter = ui.painter();
+    if resp.hovered() {
+        let c = ui.visuals().widgets.hovered.weak_bg_fill;
+        painter.rect_filled(rect, CornerRadius::same(6), c);
+    }
+    let stroke = Stroke::new(1.6, color);
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    for dy in [-5.0, 0.0, 5.0] {
+        painter.line_segment(
+            [Pos2::new(cx - 7.0, cy + dy), Pos2::new(cx + 7.0, cy + dy)],
+            stroke,
+        );
+    }
+    if resp.has_focus() {
+        crate::style_painters::draw_focus_ring(painter, rect, 6.0, tokens);
+    }
+}
+
+/// Style-specific top chrome painted over the luminance-floored toolbar fill:
+/// XP Luna gradient band, Windows 7 / Vista Aero top sheen, Minimalist bottom hairline,
+/// Retro terminal strip, Futuristic HUD accent rail. Other styles keep the plain fill.
+fn paint_toolbar_chrome(
+    painter: &egui::Painter,
+    rect: Rect,
+    spec: &crate::style::StyleSpec,
+    tokens: &crate::style::ResolvedStyleTokens,
+) {
+    use crate::style::UiStyle;
+    match spec.style {
+        UiStyle::WindowsXp => {
+            // Vertical Luna gradient in 12 bands; the header fg is WCAG-solved upstream
+            // (`classic_header_fg`).
+            const BANDS: usize = 12;
+            let top = tokens.classic_header_bg_top;
+            let bot = tokens.classic_header_bg_bottom;
+            let h = rect.height() / BANDS as f32;
+            for i in 0..BANDS {
+                let t = i as f32 / (BANDS - 1) as f32;
+                let c = Color32::from_rgb(
+                    lerp_u8(top.r(), bot.r(), t),
+                    lerp_u8(top.g(), bot.g(), t),
+                    lerp_u8(top.b(), bot.b(), t),
+                );
+                let band = Rect::from_min_max(
+                    Pos2::new(rect.left(), rect.top() + h * i as f32),
+                    Pos2::new(rect.right(), rect.top() + h * (i + 1) as f32 + 0.5),
+                );
+                painter.rect_filled(band, CornerRadius::ZERO, c);
+            }
+        }
+        UiStyle::Windows7 | UiStyle::WindowsVista => {
+            let sheen = Rect::from_min_max(
+                rect.min,
+                Pos2::new(rect.right(), rect.top() + rect.height() * 0.45),
+            );
+            let s = tokens.specular;
+            painter.rect_filled(
+                sheen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(s.r(), s.g(), s.b(), 22),
+            );
+        }
+        UiStyle::Minimalist => {
+            painter.hline(
+                rect.x_range(),
+                rect.bottom() - 0.5,
+                Stroke::new(spec.geometry.hairline_width.max(0.5), tokens.border),
+            );
+        }
+        UiStyle::Retro => {
+            painter.hline(
+                rect.x_range(),
+                rect.bottom() - 1.0,
+                Stroke::new(1.0, tokens.accent),
+            );
+        }
+        UiStyle::Futuristic => {
+            let a = tokens.accent;
+            painter.hline(
+                rect.x_range(),
+                rect.bottom() - 1.0,
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 140),
+                ),
+            );
+            let tick = Rect::from_min_size(
+                Pos2::new(rect.left(), rect.bottom() - 2.5),
+                Vec2::new(rect.width() * 0.18, 2.5),
+            );
+            painter.rect_filled(tick, CornerRadius::ZERO, a);
+        }
+        _ => {}
+    }
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
 #[derive(Clone, PartialEq)]
@@ -1506,6 +1776,73 @@ struct CachedThemeSignature {
     glass_alpha: u8,
     nexusglass_surface_wash: u8,
     accent: Color32,
+    /// Wallpaper opacity floor quantized to 8 bits (`round(clamp(floor) * 255)`).
+    opacity_floor_q: u8,
+    ui_style: crate::style::UiStyle,
+    workspace_layout: crate::style::WorkspaceLayout,
+    instrument_style_override: crate::style::InstrumentStyleOverride,
+    os_reduced_motion: bool,
+    os_reduced_transparency: bool,
+    on_battery: bool,
+}
+
+/// Quantizes the wallpaper opacity floor to the 8-bit value used for painting and caching.
+fn quantize_opacity_floor(floor: f64) -> u8 {
+    if floor.is_finite() {
+        (floor.clamp(0.0, 1.0) * 255.0).round() as u8
+    } else {
+        0
+    }
+}
+
+/// Native material hint matching a style's `GlassPreference`.
+fn glass_material_hint(pref: crate::style::GlassPreference) -> nexus_glass::GlassMaterialHint {
+    use crate::style::GlassPreference;
+    use nexus_glass::GlassMaterialHint;
+    match pref {
+        GlassPreference::Preferred => GlassMaterialHint::Default,
+        GlassPreference::Subtle => GlassMaterialHint::Sidebar,
+        GlassPreference::AeroGloss => GlassMaterialHint::HudWindow,
+        GlassPreference::Opaque => GlassMaterialHint::Opaque,
+    }
+}
+
+/// Native glass configuration for the active `UiStyle`.
+fn glass_config_for(theme: &crate::theme::ThemeEngine) -> nexus_glass::GlassConfig {
+    let spec = theme.ui_style.spec();
+    nexus_glass::GlassConfig {
+        corner_radius: Some(spec.geometry.window_radius),
+        material_hint: glass_material_hint(spec.surface.glass_preference),
+    }
+}
+
+/// Resolves contrast-safe style tokens from the theme state and the environment inputs.
+/// Every input read here must also be part of `CachedThemeSignature`.
+fn resolve_theme_tokens(
+    theme: &crate::theme::ThemeEngine,
+    floor_q: u8,
+    reduced_motion: bool,
+    on_battery: bool,
+) -> (
+    crate::style::ResolvedStyleTokens,
+    &'static crate::style::StyleSpec,
+) {
+    let meta = theme.active_preset_metadata();
+    let env = crate::style::EnvFlags {
+        dark_mode: meta.is_dark || theme.display_mode.forces_dark_appearance(),
+        reduced_motion,
+        reduced_transparency: theme.os_reduced_transparency,
+        wallpaper_opacity_floor: f32::from(floor_q) / 255.0,
+        on_battery,
+    };
+    let tokens = crate::style::resolve_surface_tokens(
+        theme.ui_style,
+        &meta,
+        theme.display_mode,
+        theme.display_saturation,
+        env,
+    );
+    (tokens, theme.ui_style.spec())
 }
 
 const HISTORY_GRACE_WINDOW: Duration = Duration::from_secs(120);
@@ -1556,13 +1893,20 @@ struct GuiApp {
     target_format: wgpu::TextureFormat,
     main_surface_transparent: bool,
     glass_controller: nexus_glass::GlassWindowController,
-    last_glass_applied: Option<(bool, bool)>,
+    last_glass_applied: Option<(bool, bool, nexus_glass::GlassConfig)>,
+    /// Contrast-safe tokens for the active style; recomputed on a theme-signature miss.
+    style_tokens: crate::style::ResolvedStyleTokens,
+    style_spec: &'static crate::style::StyleSpec,
     latest_backdrop_frame: Option<Arc<nexus_glass::BackdropFrame>>,
     backdrop_poll_only: bool,
     next_egui_repaint_at: Option<Instant>,
     tokio_rt: tokio::runtime::Runtime,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     event_proxy: EventLoopProxy<UserEvent>,
+    /// Earliest time an unsaved preference change was recorded (debounced write).
+    prefs_dirty_at: Option<Instant>,
+    /// True once edits to the built-in Dashboard page are saved: the saved custom tiles
+    /// render instead of the Studio concept (persisted in `UserPreferences`).
+    dashboard_uses_custom_tiles: bool,
 
     tray: Option<TrayMenuState>,
     _ipc_guard: Option<SingleInstanceGuard>,
@@ -1676,6 +2020,15 @@ struct GuiApp {
 
     // Modals & Overlays
     command_palette_open: bool,
+    /// Instrument Console: the user collapsed the sidebar to the icon rail (session-only).
+    sidebar_user_collapsed: bool,
+    /// Bento Studio: the rail is pinned open (session-only).
+    sidebar_pinned: bool,
+    /// Animated sidebar outer width and its spring velocity.
+    sidebar_anim_w: f32,
+    sidebar_anim_v: f32,
+    /// Last frame's sidebar rect, for Bento hover-to-expand.
+    sidebar_last_rect: Option<Rect>,
     command_palette_query: String,
     welcome_seen: bool,
     welcome_tour: WelcomeTourState,
@@ -2069,9 +2422,8 @@ impl GuiApp {
             }
         }
         saved_prefs.apply_to_theme(&mut app.theme);
-        if app.theme.os_reduced_transparency {
-            app.theme.nexusglass_enabled = false;
-        }
+        // OS reduced transparency is honored at runtime by `effective_nexusglass_enabled()`;
+        // the saved preference is never overwritten.
         if harness.nexusglass && !app.theme.os_reduced_transparency {
             app.theme.nexusglass_enabled = true;
         }
@@ -2277,8 +2629,16 @@ impl GuiApp {
             lhm_url: sensor_ai.lhm_bridge_url.clone(),
         });
 
+        let (initial_tokens, initial_spec) = resolve_theme_tokens(
+            &app.theme,
+            quantize_opacity_floor(app.theme.luminance_analyzer.current_opacity_floor),
+            crate::theme::os_prefers_reduced_motion(),
+            crate::theme::os_on_battery_power(),
+        );
         let mut app_obj = Self {
             window: None,
+            prefs_dirty_at: None,
+            dashboard_uses_custom_tiles: saved_prefs.dashboard_uses_custom_tiles,
             window_visible: true,
             hidden_since: None,
             hidden_trimmed: false,
@@ -2291,6 +2651,8 @@ impl GuiApp {
             main_surface_transparent: true,
             glass_controller: nexus_glass::GlassWindowController::new(),
             last_glass_applied: None,
+            style_tokens: initial_tokens,
+            style_spec: initial_spec,
             latest_backdrop_frame: None,
             backdrop_poll_only: false,
             next_egui_repaint_at: None,
@@ -2381,6 +2743,17 @@ impl GuiApp {
             color_wheel,
             saved_custom_presets,
             command_palette_open: false,
+            sidebar_user_collapsed: false,
+            sidebar_pinned: false,
+            sidebar_anim_w: if initial_view == GuiView::Dest(Destination::Settings)
+                || saved_prefs.workspace_layout == crate::style::WorkspaceLayout::BentoStudio
+            {
+                SIDEBAR_RAIL_W
+            } else {
+                SIDEBAR_CONSOLE_W
+            },
+            sidebar_anim_v: 0.0,
+            sidebar_last_rect: None,
             command_palette_query: String::new(),
             welcome_seen: saved_prefs.welcome_seen,
             welcome_tour: WelcomeTourState::new(welcome_open),
@@ -2693,10 +3066,11 @@ impl GuiApp {
         };
     }
 
-    fn save_preferences(&self) {
+    /// Returns false only when the preferences write failed.
+    fn save_preferences(&self) -> bool {
         self.sync_automation_config();
         if self.skip_save_prefs {
-            return;
+            return true;
         }
         let mut prefs = UserPreferences::capture_from(
             &self.app.theme,
@@ -2737,7 +3111,38 @@ impl GuiApp {
         prefs.lhm_bridge_url = self.sensor_ai.lhm_bridge_url.clone();
         prefs.ai_mcp_enabled = self.sensor_ai.ai_mcp_enabled;
         prefs.welcome_seen = self.welcome_seen;
-        let _ = prefs.save_to(&self.prefs_path);
+        prefs.dashboard_uses_custom_tiles = self.dashboard_uses_custom_tiles;
+        if let Err(e) = prefs.save_to(&self.prefs_path) {
+            eprintln!(
+                "nexus: failed to save preferences to {}: {e}",
+                self.prefs_path.display()
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Records a preference change. The write is debounced and runs from
+    /// `flush_prefs_if_dirty`. Automation config still syncs immediately.
+    fn mark_prefs_dirty(&mut self) {
+        self.sync_automation_config();
+        if self.prefs_dirty_at.is_none() {
+            self.prefs_dirty_at = Some(Instant::now());
+        }
+    }
+
+    /// Writes preferences when dirty and the debounce window passed, or always when `force`.
+    fn flush_prefs_if_dirty(&mut self, force: bool) {
+        if let Some(t) = self.prefs_dirty_at
+            && (force || Instant::now().duration_since(t) >= PREFS_SAVE_DEBOUNCE)
+        {
+            // Re-arm on failure so the write retries after the next debounce window.
+            self.prefs_dirty_at = if self.save_preferences() {
+                None
+            } else {
+                Some(Instant::now())
+            };
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2906,7 +3311,7 @@ impl GuiApp {
             PopoutMode::Off
         };
         self.sync_window_level();
-        self.save_preferences();
+        self.mark_prefs_dirty();
     }
 
     fn sync_window_level(&self) {
@@ -2928,7 +3333,7 @@ impl GuiApp {
             && dirty_at.elapsed() >= Duration::from_millis(400)
         {
             self.popout_pos_dirty_at = None;
-            self.save_preferences();
+            self.mark_prefs_dirty();
         }
     }
 
@@ -3229,6 +3634,10 @@ impl GuiApp {
             }
             PageMenuAction::Export(id) => self.start_page_export(&id),
             PageMenuAction::Import => self.start_page_import(),
+            PageMenuAction::UseStudioDashboard => {
+                self.dashboard_uses_custom_tiles = false;
+                self.mark_prefs_dirty();
+            }
         }
     }
 
@@ -3478,6 +3887,10 @@ impl GuiApp {
                 }
                 self.page_save_warning = warning;
                 debug_assert_eq!(page.id, self.active_page);
+                if self.active_page_is_dashboard() {
+                    self.dashboard_uses_custom_tiles = true;
+                    self.mark_prefs_dirty();
+                }
                 self.after_page_edit_closed();
                 if let Some(intent) = intent {
                     self.run_edit_intent(intent);
@@ -3673,7 +4086,7 @@ impl GuiApp {
             2 => self.toggle_page_edit(),
             3 => {
                 self.sleep_preventing = !self.sleep_preventing;
-                self.save_preferences();
+                self.mark_prefs_dirty();
             }
             4 => self.screensaver_active = true,
             5 => self.optimize_memory_dry_run(),
@@ -3816,7 +4229,7 @@ impl GuiApp {
         {
             domains |= DomainMask::PROCESSES;
         }
-        if self.window_visible {
+        if self.should_render() {
             match self.active_view {
                 GuiView::Dest(Destination::Summary | Destination::FlightRecorder) => {
                     domains |= DomainMask::SOC_POWER
@@ -4306,11 +4719,28 @@ impl GuiApp {
         }
     }
 
+    /// NexusGlass is on and the active `UiStyle` does not demand an opaque surface.
+    fn glass_active(&self) -> bool {
+        self.app.theme.effective_nexusglass_enabled()
+            && self.app.theme.ui_style.spec().surface.glass_preference
+                != crate::style::GlassPreference::Opaque
+    }
+
+    /// Single shared predicate: the main window is shown, not occluded and not minimized.
+    /// Gates redraw requests, collection cadence and frame pacing.
+    fn should_render(&self) -> bool {
+        self.window_visible
+            && !self.window_occluded
+            && !self
+                .window
+                .as_ref()
+                .is_some_and(|w| w.is_minimized().unwrap_or(false))
+    }
+
     fn active_accent_color32(&self) -> Color32 {
         if self.app.theme.display_mode == DisplayMode::Color {
-            let meta = self.app.theme.active_preset_metadata();
-            let sat = self.app.theme.apply_display_saturation(meta.accent_srgb);
-            srgb_to_color32(sat)
+            // WCAG >= 4.5:1 accent text; tokens already apply display saturation.
+            self.style_tokens.text_accent
         } else {
             let srgb = self.app.theme.primary_vfd_srgb();
             srgb_to_color32([srgb[0], srgb[1], srgb[2]])
@@ -4341,7 +4771,7 @@ impl GuiApp {
         }
         self.app.theme.luminance_analyzer.step(dt_s);
         self.app.step_meters(&self.snapshot, dt_s);
-        let accent = self.active_accent_color32();
+        let mut accent = self.active_accent_color32();
         let mut prefs_dirty = false;
 
         let view_at_frame_start = self.active_view;
@@ -4379,7 +4809,7 @@ impl GuiApp {
             return;
         }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         let win_resize_dir = {
             let vp_rect = ui.ctx().viewport_rect();
             let caption_rect = ui
@@ -4396,7 +4826,7 @@ impl GuiApp {
                     } else {
                         6.0
                     };
-                    windows_border_resize_direction(pos, vp_rect, border)
+                    crate::frameless_chrome::border_resize_direction(pos, vp_rect, border)
                 })
             } else {
                 None
@@ -4414,21 +4844,25 @@ impl GuiApp {
         let active_meta = self.app.theme.active_preset_metadata();
         let active_dark =
             active_meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
-        if self.app.theme.os_reduced_transparency {
-            self.app.theme.nexusglass_enabled = false;
-        }
-        let glass_on = self.app.theme.effective_nexusglass_enabled();
-        if self.last_glass_applied != Some((glass_on, active_dark))
+        // OS reduced transparency: `glass_active()` goes through
+        // `effective_nexusglass_enabled()`, so the saved preference stays untouched.
+        let glass_on = self.glass_active();
+        let glass_cfg = glass_config_for(&self.app.theme);
+        if self.last_glass_applied != Some((glass_on, active_dark, glass_cfg))
             && let Some(window) = &self.window
         {
             #[cfg(target_os = "macos")]
             window.set_transparent(glass_on);
             if let Ok(handle) = window.window_handle() {
-                self.app.theme.glass_backend =
-                    self.glass_controller
-                        .apply(handle, glass_on, active_dark, 10.0);
+                self.app.theme.glass_backend = self.glass_controller.apply_config(
+                    handle,
+                    glass_on,
+                    active_dark,
+                    10.0,
+                    &glass_cfg,
+                );
             }
-            self.last_glass_applied = Some((glass_on, active_dark));
+            self.last_glass_applied = Some((glass_on, active_dark, glass_cfg));
         }
         if let Some(window) = &self.window
             && let Ok(handle) = window.window_handle()
@@ -4464,9 +4898,13 @@ impl GuiApp {
         } else {
             255
         };
-        let theme_sig = CachedThemeSignature {
+        let opacity_floor_q =
+            quantize_opacity_floor(self.app.theme.luminance_analyzer.current_opacity_floor);
+        let os_reduced_motion = crate::theme::os_prefers_reduced_motion();
+        let on_battery = crate::theme::os_on_battery_power();
+        let mut theme_sig = CachedThemeSignature {
             display_mode: self.app.theme.display_mode,
-            instrument_style: self.app.theme.instrument_style,
+            instrument_style: self.app.theme.effective_instrument_style(),
             glass_preset: self.app.theme.glass_preset,
             custom_preset: self.app.theme.custom_preset.clone(),
             nexusglass_enabled: glass_on,
@@ -4477,6 +4915,13 @@ impl GuiApp {
             glass_alpha,
             nexusglass_surface_wash: self.app.theme.nexusglass_surface_wash,
             accent,
+            opacity_floor_q,
+            ui_style: self.app.theme.ui_style,
+            workspace_layout: self.app.theme.workspace_layout,
+            instrument_style_override: self.app.theme.instrument_style_override,
+            os_reduced_motion,
+            os_reduced_transparency: self.app.theme.os_reduced_transparency,
+            on_battery,
         };
         let (meta, win_bg) = if let Some((cached_sig, cached_meta, cached_win_bg)) =
             &self.cached_theme_state
@@ -4484,6 +4929,21 @@ impl GuiApp {
         {
             (cached_meta.clone(), *cached_win_bg)
         } else {
+            // Tokens first: the accent (a signature field) derives from them.
+            let (tokens, spec) = resolve_theme_tokens(
+                &self.app.theme,
+                opacity_floor_q,
+                os_reduced_motion,
+                on_battery,
+            );
+            crate::liquid::set_focus_ring_color(&self.egui_ctx, tokens.focus_ring);
+            crate::liquid::set_focus_ring_color(&self.popout_egui_ctx, tokens.focus_ring);
+            crate::desktop_views::publish_ui_style(&self.egui_ctx, spec.style, tokens);
+            crate::desktop_views::publish_ui_style(&self.popout_egui_ctx, spec.style, tokens);
+            self.style_tokens = tokens;
+            self.style_spec = spec;
+            accent = self.active_accent_color32();
+            theme_sig.accent = accent;
             let meta = self.app.theme.active_preset_metadata();
             let is_dark = meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
             let mut visuals = if is_dark {
@@ -4498,13 +4958,19 @@ impl GuiApp {
                 let raw_card = (card_wash * 255.0).round().clamp(0.0, 255.0) as u8;
                 // Keep vibrancy on the sidebar/backdrop while keeping content cards calm and readable.
                 let min_card = if is_dark { 222 } else { 236 };
-                (raw_win, raw_card.max(min_card))
+                // Luminance floor: never let the window surface drop below the wallpaper floor.
+                (raw_win.max(opacity_floor_q), raw_card.max(min_card))
             } else {
                 (255, 255)
             };
             let win_bg = if let Some(bg) = self.app.theme.display_mode.window_background_srgb() {
                 let c = srgb_rgba_to_color32(bg);
                 Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), win_alpha)
+            } else if self.app.theme.ui_style != crate::style::UiStyle::ModernGlass {
+                // Non-default styles: drive the window surface from the resolved style
+                // tokens (contrast-conditioned fill). Alpha keeps the luminance floor clamp.
+                let t = tokens.window_fill;
+                Color32::from_rgba_unmultiplied(t.r(), t.g(), t.b(), win_alpha)
             } else {
                 let bg = self.app.theme.apply_display_saturation(meta.window_bg_srgb);
                 Color32::from_rgba_unmultiplied(
@@ -4559,12 +5025,8 @@ impl GuiApp {
             visuals.selection.bg_fill =
                 Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 64);
             visuals.selection.stroke = Stroke::new(1.0, accent);
-            let text_acc = srgb_to_color32(
-                self.app
-                    .theme
-                    .apply_display_saturation(meta.text_accent_srgb),
-            );
-            visuals.hyperlink_color = text_acc;
+            // Already saturation-adjusted and contrast-solved by the token resolver.
+            visuals.hyperlink_color = self.style_tokens.text_accent;
             if meta.is_specular_enabled {
                 let spec_alpha = (meta.specular_intensity.clamp(0.1, 1.0) * 24.0) as u8;
                 let border_col = if is_dark {
@@ -4574,7 +5036,7 @@ impl GuiApp {
                 };
                 visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border_col);
             }
-            let (primary_fg, strong_fg, weak_fg) = if is_dark {
+            let (mut primary_fg, strong_fg, mut weak_fg) = if is_dark {
                 (
                     Color32::from_rgb(241, 245, 249),
                     Color32::from_rgb(255, 255, 255),
@@ -4587,6 +5049,11 @@ impl GuiApp {
                     Color32::from_rgb(51, 65, 85),
                 )
             };
+            if self.app.theme.ui_style != crate::style::UiStyle::ModernGlass {
+                // Foregrounds straight from the resolved (WCAG-solved) style tokens.
+                primary_fg = tokens.text_primary;
+                weak_fg = tokens.text_secondary;
+            }
             visuals.override_text_color = None;
             visuals.weak_text_color = Some(weak_fg);
             visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, primary_fg);
@@ -4613,8 +5080,16 @@ impl GuiApp {
                 egui::Theme::Light
             });
             let density = self.app.theme.density;
+            // `os_reduced_motion` is a signature field, so this runs only when it changes
+            // (or another theme input does), and covers both the dark and light styles.
+            let animation_time = if os_reduced_motion {
+                0.0
+            } else {
+                egui::Style::default().animation_time
+            };
             ui.ctx().all_styles_mut(|style| {
                 crate::theme::spacing::apply_to_style(style, density);
+                style.animation_time = animation_time;
                 style.spacing.scroll.dormant_handle_opacity = 0.45;
                 style.spacing.scroll.dormant_background_opacity = 0.15;
                 style.visuals = visuals.clone();
@@ -4661,13 +5136,15 @@ impl GuiApp {
                 ));
         }
 
-        // Clean Apple HIG Top Toolbar: title, health chip, command palette, more features menu.
-        let top_bar_fill = if glass_on {
-            Color32::TRANSPARENT
-        } else {
-            win_bg
-        };
-        let top_bar_margin = if cfg!(target_os = "windows") {
+        // Unified frameless top toolbar: sidebar toggle, view title, (Bento) telemetry pills,
+        // health dot, command palette pill, quick actions, quick style & theme popover.
+        // Always the luminance-floored window surface, never transparent over the wallpaper.
+        let top_bar_fill = win_bg;
+        let layout = self.app.theme.workspace_layout;
+        let is_bento = layout == crate::style::WorkspaceLayout::BentoStudio;
+        let style_spec = self.style_spec;
+        let style_tokens = self.style_tokens;
+        let top_bar_margin = if cfg!(any(target_os = "windows", target_os = "linux")) {
             egui::Margin {
                 left: SPACE_MD as i8,
                 right: 4,
@@ -4675,44 +5152,127 @@ impl GuiApp {
                 bottom: 4,
             }
         } else {
-            egui::Margin::symmetric(SPACE_MD as i8, SPACE_SM as i8)
+            egui::Margin::symmetric(SPACE_MD as i8, 4)
         };
+        let active_title: String = if self.active_view == GuiView::Dest(Destination::Summary) {
+            self.page_library
+                .entries()
+                .into_iter()
+                .find(|e| e.id == self.active_page)
+                .map_or_else(|| "Dashboard".to_string(), |e| e.title)
+        } else if self.active_view == GuiView::Dest(Destination::Settings) {
+            "Settings".to_string()
+        } else {
+            self.active_view.title().to_string()
+        };
+        let cpu_now = metric_value(&self.snapshot.system.cpu_percent);
+        let mem_now = metric_value(&self.snapshot.system.mem_used_percent);
+        let temp_now = metric_value(&self.snapshot.hardware_telemetry.thermals.max_die_celsius);
+        let reduced_motion = os_reduced_motion;
+        let mut appearance_outcome = crate::desktop_views::QuickAppearanceOutcome::default();
+        let mut toolbar_page_action: Option<PageMenuAction> = None;
         egui::Panel::top("nexus_top_toolbar")
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(top_bar_fill)
                     .inner_margin(top_bar_margin),
             )
+            .exact_size(toolbar_height(layout))
+            .resizable(false)
             .show(ui, |ui| {
-                #[cfg(target_os = "windows")]
+                paint_toolbar_chrome(
+                    ui.painter(),
+                    ui.max_rect().expand2(Vec2::new(SPACE_MD, 4.0)),
+                    style_spec,
+                    &style_tokens,
+                );
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 let top_drag_resp = ui.interact(
                     ui.max_rect().expand2(Vec2::new(SPACE_MD, 4.0)),
                     ui.scope_id().with("nexus_top_toolbar_drag"),
                     egui::Sense::click_and_drag(),
                 );
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Nexus System Monitor")
-                            .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
-                            .color(ui.visuals().strong_text_color()),
-                    );
-                    let h_word = match health_summary.overall_level {
-                        HealthLevel::Excellent => "Optimal",
-                        HealthLevel::Good => "Good",
-                        HealthLevel::Fair => "Fair",
-                        HealthLevel::Poor => "Degraded",
-                        HealthLevel::Critical => "Critical",
+                // macOS: the transparent titlebar overlays the toolbar, so the
+                // background is a drag handle and the traffic lights need room.
+                #[cfg(target_os = "macos")]
+                let top_drag_resp = ui.interact(
+                    ui.max_rect().expand2(Vec2::new(SPACE_MD, SPACE_SM)),
+                    ui.scope_id().with("nexus_top_toolbar_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                ui.horizontal_centered(|ui| {
+                    #[cfg(target_os = "macos")]
+                    ui.add_space(MACOS_TRAFFIC_LIGHT_INSET);
+                    let header_fg = if style_spec.surface.luna_header_gradient {
+                        style_tokens.classic_header_fg
+                    } else {
+                        style_tokens.text_primary
                     };
-                    let h_col = health_level_hig_color(ui, health_summary.overall_level);
-                    hig_status_pill(
-                        ui,
-                        &format!("Health: {:.0} · {h_word}", health_summary.overall_score),
-                        h_col,
+                    // Sidebar collapse (Instrument Console) / pin (Bento Studio) toggle.
+                    let (toggle_rect, toggle_resp) =
+                        ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
+                    let toggle_tip = if is_bento {
+                        if self.sidebar_pinned {
+                            "Unpin sidebar"
+                        } else {
+                            "Pin sidebar open"
+                        }
+                    } else if self.sidebar_user_collapsed {
+                        "Expand sidebar"
+                    } else {
+                        "Collapse sidebar to icons"
+                    };
+                    let toggle_resp = toggle_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(toggle_tip);
+                    toggle_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, toggle_tip)
+                    });
+                    paint_sidebar_toggle_glyph(ui, toggle_rect, &toggle_resp, header_fg, &style_tokens);
+                    if toggle_resp.clicked() {
+                        if is_bento {
+                            self.sidebar_pinned = !self.sidebar_pinned;
+                        } else {
+                            self.sidebar_user_collapsed = !self.sidebar_user_collapsed;
+                        }
+                    }
+                    ui.add_space(SPACE_XS);
+                    let title_text = if is_bento {
+                        format!("Nexus › {active_title}")
+                    } else {
+                        active_title.clone()
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title_text)
+                                .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
+                                .color(header_fg),
+                        )
+                        .selectable(false)
+                        .truncate(),
                     );
+                    if is_bento {
+                        ui.add_space(SPACE_MD);
+                        let load_text = toolbar_load_text(cpu_now, mem_now);
+                        if telemetry_pill(ui, &load_text, &style_tokens, style_spec)
+                            .on_hover_text("Open CPU and memory telemetry in Performance")
+                            .clicked()
+                        {
+                            self.navigate_to_perf_subtab(PerfSubTab::Cpu);
+                        }
+                        if let Some(temp_text) = toolbar_temp_text(temp_now)
+                            && telemetry_pill(ui, &temp_text, &style_tokens, style_spec)
+                                .on_hover_text("Open Thermals in Performance")
+                                .clicked()
+                        {
+                            self.navigate_to_perf_subtab(PerfSubTab::Thermals);
+                        }
+                    }
                     ui.add_space(SPACE_SM);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        #[cfg(target_os = "windows")]
+                        #[cfg(any(target_os = "windows", target_os = "linux"))]
                         {
+                            use crate::frameless_chrome::{CaptionKind, draw_caption_button};
                             let prev_gap = ui.spacing().item_spacing.x;
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let is_maximized =
@@ -4722,24 +5282,23 @@ impl GuiApp {
                             } else {
                                 "Close"
                             };
-                            let close_resp = draw_windows_caption_button(
+                            let close_resp =
+                                draw_caption_button(ui, CaptionKind::Close, active_dark, header_fg)
+                                    .on_hover_text(close_tip);
+                            let max_resp = draw_caption_button(
                                 ui,
-                                WindowsCaptionKind::Close,
-                                active_dark,
-                            )
-                            .on_hover_text(close_tip);
-                            let max_resp = draw_windows_caption_button(
-                                ui,
-                                WindowsCaptionKind::Maximize {
+                                CaptionKind::Maximize {
                                     maximized: is_maximized,
                                 },
                                 active_dark,
+                                header_fg,
                             )
                             .on_hover_text(if is_maximized { "Restore" } else { "Maximize" });
-                            let min_resp = draw_windows_caption_button(
+                            let min_resp = draw_caption_button(
                                 ui,
-                                WindowsCaptionKind::Minimize,
+                                CaptionKind::Minimize,
                                 active_dark,
+                                header_fg,
                             )
                             .on_hover_text("Minimize");
                             ui.spacing_mut().item_spacing.x = prev_gap;
@@ -4766,7 +5325,8 @@ impl GuiApp {
                             if close_resp.clicked() {
                                 if self.tray.is_some() && self.auto_exit_ms.is_none() {
                                     let win_opt = self.window.clone();
-                                    self.save_preferences();
+                                    self.mark_prefs_dirty();
+                                    self.flush_prefs_if_dirty(true);
                                     self.window_visible = false;
                                     self.hidden_since = Some(Instant::now());
                                     self.hidden_trimmed = false;
@@ -4780,8 +5340,25 @@ impl GuiApp {
                             }
                         }
 
-                        // Overflow menu (rightmost on macOS/Linux, left of caption buttons on Windows): quick toggles only.
-                        ui.menu_button("More Features", |ui| {
+                        // Quick Style & Theme popover (rightmost, left of the caption buttons).
+                        let out = crate::desktop_views::draw_quick_appearance_popover(
+                            ui,
+                            &mut self.app.theme,
+                            &mut self.color_wheel,
+                            &mut self.last_tint_mode,
+                            accent,
+                            reduced_motion,
+                        );
+                        appearance_outcome.changed |= out.changed;
+                        appearance_outcome.open_settings |= out.open_settings;
+
+                        // Quick actions: the former "More Features" items plus page actions.
+                        let actions_btn = egui::Button::new(
+                            RichText::new("     Actions").font(FontId::proportional(13.0)),
+                        )
+                        .min_size(Vec2::new(0.0, 26.0));
+                        let (actions_resp, _) =
+                            egui::containers::menu::MenuButton::from_button(actions_btn).ui(ui, |ui| {
                             let gm_label = if self.gaming_mode.active {
                                 "Gaming Mode: ON"
                             } else {
@@ -4855,24 +5432,114 @@ impl GuiApp {
                                 );
                                 prefs_dirty = true;
                             }
-                        })
-                        .response
-                        .on_hover_text(
-                            "More Features: gaming mode, popout, optimize memory, screensaver, text zoom",
+                            if self.active_view == GuiView::Dest(Destination::Summary) {
+                                ui.separator();
+                                let editing = self.page_editor.is_editing();
+                                if ui
+                                    .button(if editing {
+                                        "Finish editing page"
+                                    } else {
+                                        "Edit page"
+                                    })
+                                    .on_hover_text("Add, reorder, remove, or configure tiles on this page")
+                                    .clicked()
+                                {
+                                    self.toggle_page_edit();
+                                    ui.close();
+                                }
+                                ui.menu_button("Page actions", |ui| {
+                                    let id = self.active_page.clone();
+                                    toolbar_page_action = self.page_actions_menu(ui, &id, true);
+                                });
+                            }
+                        });
+                        let actions_resp = actions_resp.on_hover_text(
+                            "Quick actions: gaming mode, popout, optimize memory, screensaver, text zoom, page actions",
                         );
-                        if ui
-                            .button("Cmd+K")
-                            .on_hover_text(
-                                "Open quick navigation and action command palette (Cmd+K)",
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(actions_resp.rect.left() + 15.0, actions_resp.rect.center().y),
+                            Vec2::splat(14.0),
+                        );
+                        crate::liquid::draw_settings_icon(
+                            ui.painter(),
+                            icon_rect,
+                            crate::liquid::SettingsIcon::Sparkles,
+                            ui.visuals().text_color(),
+                        );
+                        if actions_resp.has_focus() {
+                            crate::style_painters::draw_focus_ring(
+                                ui.painter(),
+                                actions_resp.rect,
+                                6.0,
+                                &style_tokens,
+                            );
+                        }
+
+                        // Command palette trigger pill.
+                        let palette_label = if cfg!(target_os = "macos") {
+                            "Cmd+K"
+                        } else {
+                            "Ctrl+K"
+                        };
+                        let palette_resp = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Search  {palette_label}"))
+                                        .font(FontId::proportional(12.5))
+                                        .color(ui.visuals().weak_text_color()),
+                                )
+                                .corner_radius(CornerRadius::same(13))
+                                .min_size(Vec2::new(0.0, 26.0)),
                             )
-                            .clicked()
-                        {
+                            .on_hover_text(format!(
+                                "Open the command palette: go to any view or run an action ({palette_label})"
+                            ));
+                        if palette_resp.has_focus() {
+                            crate::style_painters::draw_focus_ring(
+                                ui.painter(),
+                                palette_resp.rect,
+                                13.0,
+                                &style_tokens,
+                            );
+                        }
+                        if palette_resp.clicked() {
                             self.command_palette_open = !self.command_palette_open;
                             self.command_palette_query.clear();
                         }
+
+                        // Compact health status: dot + concise text, no loud badge.
+                        ui.add_space(SPACE_XS);
+                        let h_word = match health_summary.overall_level {
+                            HealthLevel::Excellent => "Optimal",
+                            HealthLevel::Good => "Good",
+                            HealthLevel::Fair => "Fair",
+                            HealthLevel::Poor => "Degraded",
+                            HealthLevel::Critical => "Critical",
+                        };
+                        let h_col = health_level_hig_color(ui, health_summary.overall_level);
+                        let status_fg = if style_spec.surface.luna_header_gradient {
+                            style_tokens.classic_header_fg
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{h_word} · {:.0}",
+                                        health_summary.overall_score
+                                    ))
+                                    .font(FontId::proportional(12.5))
+                                    .color(status_fg),
+                                )
+                                .selectable(false),
+                            )
+                            .on_hover_text("System health score");
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 4.0, h_col);
                     });
                 });
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 if let Some(win) = &self.window {
                     if top_drag_resp.double_clicked_by(egui::PointerButton::Primary) {
                         win.set_maximized(!win.is_maximized());
@@ -4883,7 +5550,28 @@ impl GuiApp {
                         let _ = win.drag_window();
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(win) = &self.window
+                    && top_drag_resp.drag_started_by(egui::PointerButton::Primary)
+                    && !ui.ctx().any_popup_open()
+                {
+                    let _ = win.drag_window();
+                }
             });
+        // Same write path as the Settings appearance controls: mutate `self.app.theme`,
+        // then mark prefs dirty (flushed by the frame's `prefs_dirty` handling).
+        if appearance_outcome.changed {
+            prefs_dirty = true;
+        }
+        if appearance_outcome.open_settings {
+            self.settings_tab = SettingsTab::StyleAndTheme;
+            self.active_view = GuiView::Dest(Destination::Settings);
+            self.platform_cache
+                .ensure_loaded_sync_for_view(self.active_view);
+        }
+        if let Some(action) = toolbar_page_action {
+            self.apply_page_menu_action(action);
+        }
 
         // Quiet Bottom Health Strip
         let rt_state = self
@@ -4915,10 +5603,11 @@ impl GuiApp {
 
         // Left 4-Section Grouped macOS Sidebar (navigation + pinned bottom footer)
         let sidebar_alpha = if glass_on {
-            (crate::theme::glass_bar_wash(active_dark, self.app.theme.nexusglass_surface_wash)
+            ((crate::theme::glass_bar_wash(active_dark, self.app.theme.nexusglass_surface_wash)
                 * 255.0)
                 .round()
-                .clamp(0.0, 255.0) as u8
+                .clamp(0.0, 255.0) as u8)
+                .max(opacity_floor_q)
         } else {
             255
         };
@@ -4926,7 +5615,12 @@ impl GuiApp {
             .app
             .theme
             .apply_display_saturation(meta.sidebar_bg_srgb);
-        let sidebar_base = if self.app.theme.display_mode == DisplayMode::Color {
+        let sidebar_base = if self.app.theme.display_mode == DisplayMode::Color
+            && self.app.theme.ui_style != crate::style::UiStyle::ModernGlass
+        {
+            // Non-default styles: sidebar surface from the resolved style tokens.
+            style_tokens.sidebar_fill
+        } else if self.app.theme.display_mode == DisplayMode::Color {
             srgb_to_color32(sidebar_rgb)
         } else {
             win_bg
@@ -4939,14 +5633,90 @@ impl GuiApp {
         );
         let mut page_click: Option<crate::pages::model::PageId> = None;
         let mut sidebar_action: Option<PageMenuAction> = None;
-        egui::Panel::left("nexus_sidebar")
-            .frame(
-                egui::Frame::side_top_panel(ui.style())
-                    .fill(sidebar_fill)
-                    .inner_margin(egui::Margin::symmetric(10, 12)),
-            )
-            .default_size(240.0)
-            .min_size(226.0)
+        // Sidebar choreography: target width from layout + state, smoothed by a critically
+        // damped spring (snaps under reduced motion).
+        let viewport_w = ui.ctx().viewport_rect().width();
+        let pointer_over_sidebar = self.sidebar_last_rect.is_some_and(|r| {
+            ui.ctx()
+                .pointer_hover_pos()
+                .is_some_and(|p| r.expand(2.0).contains(p))
+        });
+        // Keep Bento expanded while a popup (page context menu) is open from it.
+        let sidebar_hovered = pointer_over_sidebar
+            || (is_bento
+                && self.sidebar_anim_w > SIDEBAR_RAIL_W + 1.0
+                && ui.ctx().any_popup_open());
+        let target_w = sidebar_target_width(
+            layout,
+            self.active_view == GuiView::Dest(Destination::Settings),
+            viewport_w,
+            self.sidebar_user_collapsed,
+            sidebar_hovered,
+            self.sidebar_pinned,
+        );
+        let dt = ui.input(|i| i.stable_dt);
+        self.sidebar_anim_w = crate::style_painters::critically_damped_step(
+            self.sidebar_anim_w,
+            &mut self.sidebar_anim_v,
+            target_w,
+            dt,
+            SIDEBAR_WIDTH_OMEGA,
+            os_reduced_motion,
+        );
+        if (self.sidebar_anim_w - target_w).abs() < 0.25 {
+            self.sidebar_anim_w = target_w;
+            self.sidebar_anim_v = 0.0;
+        } else {
+            ui.ctx().request_repaint();
+        }
+        let sidebar_w = self.sidebar_anim_w.round();
+        let rail = sidebar_w < SIDEBAR_RAIL_CONTENT_BELOW;
+        let floating = style_spec.geometry.sidebar_floating && !rail;
+        let float_inset: i8 = 10;
+        let row_pad: f32 = 6.0;
+        let row_radius = if floating {
+            crate::style::GeometrySpec::inner_radius(style_spec.geometry.panel_radius, row_pad)
+        } else {
+            style_spec.geometry.control_radius
+        };
+        let sidebar_frame = if floating {
+            egui::Frame::new()
+                .fill(sidebar_fill)
+                .inner_margin(egui::Margin::same(row_pad as i8))
+                .outer_margin(egui::Margin::same(float_inset))
+                .corner_radius(CornerRadius::same(
+                    style_spec.geometry.panel_radius.clamp(0.0, 255.0) as u8,
+                ))
+                .stroke(Stroke::new(
+                    style_spec.geometry.hairline_width.max(0.5),
+                    style_tokens.border,
+                ))
+                .shadow(egui::Shadow {
+                    offset: [0, 2],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_black_alpha(if active_dark { 70 } else { 28 }),
+                })
+        } else {
+            egui::Frame::side_top_panel(ui.style())
+                .fill(sidebar_fill)
+                .inner_margin(if rail {
+                    egui::Margin::symmetric(8, 12)
+                } else {
+                    egui::Margin::symmetric(10, 12)
+                })
+        };
+        let row_style = SidebarRowStyle {
+            spec: style_spec,
+            tokens: &style_tokens,
+            radius: row_radius,
+            rail,
+        };
+        let sidebar_resp = egui::Panel::left("nexus_sidebar")
+            .frame(sidebar_frame)
+            .exact_size(sidebar_w)
+            .resizable(false)
+            .show_separator_line(!floating)
             .show(ui, |ui| {
                 egui::Panel::bottom("nexus_sidebar_footer")
                     .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(
@@ -4958,37 +5728,17 @@ impl GuiApp {
                         },
                     ))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = SPACE_XS;
-                            let settings_selected =
-                                self.active_view == GuiView::Dest(Destination::Settings);
-                            let settings_btn = egui::Button::new(RichText::new("Settings").color(
-                                if settings_selected {
-                                    accent
-                                } else {
-                                    ui.visuals().text_color()
-                                },
-                            ))
-                            .selected(settings_selected);
-                            if ui
-                                .add(settings_btn)
-                                .on_hover_text("Open Settings")
-                                .clicked()
-                            {
-                                self.active_view = GuiView::Dest(Destination::Settings);
-                                self.platform_cache
-                                    .ensure_loaded_sync_for_view(self.active_view);
-                            }
-                            if draw_colors_themes_button(
-                                ui,
-                                &mut self.app.theme,
-                                &mut self.color_wheel,
-                                &mut self.last_tint_mode,
-                                accent,
-                            ) {
-                                prefs_dirty = true;
-                            }
-                        });
+                        // Single pinned Settings row (appearance moved to the toolbar).
+                        let settings_selected =
+                            self.active_view == GuiView::Dest(Destination::Settings);
+                        if sidebar_nav_row(ui, "Settings", settings_selected, accent, row_style)
+                            .on_hover_text("Open Settings")
+                            .clicked()
+                        {
+                            self.active_view = GuiView::Dest(Destination::Settings);
+                            self.platform_cache
+                                .ensure_loaded_sync_for_view(self.active_view);
+                        }
                     });
 
                 let nav_height = (ui.available_height() - 6.0).max(120.0);
@@ -5006,12 +5756,15 @@ impl GuiApp {
                             crate::pages::store::DASHBOARD_PAGE_ID.to_string(),
                         );
                         if show_pages {
-                            sidebar_section_title(ui, "PAGES");
+                            if !rail {
+                                sidebar_section_title(ui, "Pages");
+                            }
                             for entry in &visible {
                                 let selected = self.active_view
                                     == GuiView::Dest(Destination::Summary)
                                     && self.active_page == entry.id;
-                                let resp = sidebar_nav_row(ui, &entry.title, selected, accent);
+                                let resp =
+                                    sidebar_nav_row(ui, &entry.title, selected, accent, row_style);
                                 if resp.clicked() {
                                     page_click = Some(entry.id.clone());
                                 }
@@ -5026,10 +5779,18 @@ impl GuiApp {
                         for (sec_idx, (section_title, views)) in
                             GuiView::SIDEBAR_SECTIONS.iter().enumerate()
                         {
-                            if sec_idx > 0 {
-                                ui.add_space(SPACE_MD);
+                            if rail {
+                                if sec_idx > 0 {
+                                    ui.add_space(SPACE_XS);
+                                    ui.separator();
+                                    ui.add_space(SPACE_XS);
+                                }
+                            } else {
+                                if sec_idx > 0 {
+                                    ui.add_space(SPACE_MD);
+                                }
+                                sidebar_section_title(ui, section_title);
                             }
-                            sidebar_section_title(ui, section_title);
                             for &nav in *views {
                                 let is_page_host = nav == GuiView::Dest(Destination::Summary);
                                 if is_page_host && show_pages {
@@ -5046,7 +5807,7 @@ impl GuiApp {
                                 } else {
                                     nav.title()
                                 };
-                                let resp = sidebar_nav_row(ui, title, selected, accent);
+                                let resp = sidebar_nav_row(ui, title, selected, accent, row_style);
                                 if is_page_host {
                                     resp.context_menu(|ui| {
                                         if let Some(a) =
@@ -5069,6 +5830,7 @@ impl GuiApp {
                         ui.add_space(SPACE_MD);
                     });
             });
+        self.sidebar_last_rect = Some(sidebar_resp.response.rect);
         if let Some(id) = page_click {
             self.request_open_page(id);
             if self.active_view == GuiView::Dest(Destination::Summary) {
@@ -5217,19 +5979,32 @@ impl GuiApp {
                                 );
                                 ui.add_space(SPACE_XS);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Quit").clicked() {
-                                        self.request_process_action(
-                                            vec![(d.key, d.name.to_string())],
-                                            ProcAction::Quit,
-                                            None,
+                                    let style_spec = self.style_spec;
+                                    let style_tokens = self.style_tokens;
+                                    let reduced_motion = crate::theme::os_prefers_reduced_motion();
+                                    for (label, action) in [
+                                        ("Hold to Quit", ProcAction::Quit),
+                                        ("Hold to Force Quit", ProcAction::ForceQuit),
+                                    ] {
+                                        let (resp, confirmed) =
+                                            crate::style_painters::hold_to_confirm_button(
+                                                ui,
+                                                label,
+                                                crate::style_painters::DEFAULT_HOLD_SECS,
+                                                style_spec,
+                                                &style_tokens,
+                                                reduced_motion,
+                                            );
+                                        resp.on_hover_text(
+                                            "Press and hold (pointer, Space or Enter) for about 0.7 s",
                                         );
-                                    }
-                                    if ui.button("Force Quit").clicked() {
-                                        self.request_process_action(
-                                            vec![(d.key, d.name.to_string())],
-                                            ProcAction::ForceQuit,
-                                            None,
-                                        );
+                                        if confirmed {
+                                            self.request_process_action(
+                                                vec![(d.key, d.name.to_string())],
+                                                action,
+                                                None,
+                                            );
+                                        }
                                     }
                                     if ui.button("Suspend").clicked() {
                                         self.request_process_action(
@@ -5389,63 +6164,68 @@ impl GuiApp {
                     let new_rule_cpu_threshold = &mut self.new_rule_cpu_threshold;
                     let last_tint_mode = &mut self.last_tint_mode;
                     let mut replay_welcome = false;
-                    let settings_dirty = draw_settings_view(
-                        ui,
-                        &mut self.settings_tab,
-                        &mut self.app.theme,
-                        &mut self.color_wheel,
-                        &mut self.saved_custom_presets,
-                        &mut self.preset_json_buf,
-                        &mut self.quiet_hours,
-                        &mut self.autobalance,
-                        &mut self.idle_throttle,
-                        &mut self.automation_auto_execute,
-                        &mut self.alerts_cpu_thresh,
-                        &mut self.alerts_mem_thresh,
-                        &mut self.alerts_temp_thresh,
-                        &mut self.alerts_disk_thresh,
-                        &mut self.alerts_webhook_buf,
-                        &rt_state,
-                        &mut self.remote_server,
-                        &mut self.remote_allow_cgnat,
-                        &mut self.remote_advertise_bonjour,
-                        &mut self.sensor_ai,
-                        self.tokio_rt.handle(),
-                        &mut self.action_status,
-                        &mut replay_welcome,
-                        accent,
-                        &mut |ui, theme| {
-                            let (dirty, actions) = draw_chrome_controls(
-                                ui,
-                                theme,
-                                last_tint_mode,
-                                rate_ms,
-                                gaming_active,
-                                popout_active,
-                                accent,
-                            );
-                            chrome_dirty |= dirty;
-                            chrome_actions.extend(actions);
-                        },
-                        &mut |ui| {
-                            if draw_watchdog_rules_card(
-                                ui,
-                                snap,
-                                rules_engine,
-                                mem_reclaim,
-                                new_rule_pattern,
-                                new_rule_cpu_threshold,
-                                accent,
-                            ) {
-                                rules_dirty = true;
-                            }
-                            ui.add_space(SPACE_SM);
-                            if draw_confirmations_card(ui, skips_set, accent) {
-                                reset_confirmations = true;
-                            }
-                        },
-                        &mut |ui| self.update.settings_controls(ui),
-                    );
+                    let settings_dirty = {
+                        let mut settings_ctx = SettingsViewCtx {
+                            active_tab: &mut self.settings_tab,
+                            theme: &mut self.app.theme,
+                            color_wheel: &mut self.color_wheel,
+                            saved_custom_presets: &mut self.saved_custom_presets,
+                            preset_json_buf: &mut self.preset_json_buf,
+                            quiet_hours: &mut self.quiet_hours,
+                            autobalance: &mut self.autobalance,
+                            idle_throttle: &mut self.idle_throttle,
+                            automation_auto_execute: &mut self.automation_auto_execute,
+                            alerts_cpu_thresh: &mut self.alerts_cpu_thresh,
+                            alerts_mem_thresh: &mut self.alerts_mem_thresh,
+                            alerts_temp_thresh: &mut self.alerts_temp_thresh,
+                            alerts_disk_thresh: &mut self.alerts_disk_thresh,
+                            alerts_webhook_buf: &mut self.alerts_webhook_buf,
+                            runtime_state: &rt_state,
+                            remote_server: &mut self.remote_server,
+                            remote_allow_cgnat: &mut self.remote_allow_cgnat,
+                            remote_advertise_bonjour: &mut self.remote_advertise_bonjour,
+                            sensor_ai: &mut self.sensor_ai,
+                            tokio_handle: self.tokio_rt.handle(),
+                            status_out: &mut self.action_status,
+                            replay_welcome: &mut replay_welcome,
+                            accent,
+                            popout_display: &mut |ui, theme, card| {
+                                let (dirty, actions) = if card == "pop.popout" {
+                                    draw_popout_card(ui, theme, popout_active, accent)
+                                } else {
+                                    draw_display_cadence_card(
+                                        ui,
+                                        theme,
+                                        last_tint_mode,
+                                        rate_ms,
+                                        gaming_active,
+                                        accent,
+                                    )
+                                };
+                                chrome_dirty |= dirty;
+                                chrome_actions.extend(actions);
+                            },
+                            automation_extra: &mut |ui, card| {
+                                if card == "auto.confirm" {
+                                    if draw_confirmations_card(ui, skips_set, accent) {
+                                        reset_confirmations = true;
+                                    }
+                                } else if draw_watchdog_rules_card(
+                                    ui,
+                                    snap,
+                                    rules_engine,
+                                    mem_reclaim,
+                                    new_rule_pattern,
+                                    new_rule_cpu_threshold,
+                                    accent,
+                                ) {
+                                    rules_dirty = true;
+                                }
+                            },
+                            updates: &mut |ui| self.update.settings_controls(ui),
+                        };
+                        draw_settings_view(ui, &mut settings_ctx)
+                    };
                     if replay_welcome {
                         self.welcome_tour.replay();
                     }
@@ -5576,15 +6356,16 @@ impl GuiApp {
         self.sync_cadence_lease();
 
         if prefs_dirty {
-            self.save_preferences();
+            self.mark_prefs_dirty();
         }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(dir) = win_resize_dir
             && !ui.ctx().egui_is_using_pointer()
             && !ui.ctx().any_popup_open()
         {
-            ui.ctx().set_cursor_icon(windows_resize_cursor(dir));
+            ui.ctx()
+                .set_cursor_icon(crate::frameless_chrome::resize_cursor(dir));
         }
     }
 
@@ -5700,7 +6481,7 @@ impl GuiApp {
         }
 
         if pop_dirty {
-            self.save_preferences();
+            self.mark_prefs_dirty();
         }
         self.sync_popout_window(event_loop);
     }
@@ -5722,11 +6503,16 @@ impl GuiApp {
                 (rgba[3] * alpha).clamp(0.15, 1.0),
             ])
         };
+        // The popout paints directly over the wallpaper, so it honors the luminance floor too.
+        let opacity_floor = f32::from(quantize_opacity_floor(
+            self.app.theme.luminance_analyzer.current_opacity_floor,
+        )) / 255.0;
         let win_alpha = if alpha >= 0.70 {
             (pop.window_bg_rgba[3].max(0.95) * alpha.max(0.94)).clamp(0.88, 1.0)
         } else {
             (pop.window_bg_rgba[3] * alpha).clamp(0.35, 1.0)
-        };
+        }
+        .max(opacity_floor);
         let win_bg = srgb_rgba_to_color32([
             pop.window_bg_rgba[0],
             pop.window_bg_rgba[1],
@@ -6111,19 +6897,33 @@ impl GuiApp {
     }
 
     fn draw_command_palette_modal(&mut self, ui: &mut egui::Ui, accent: Color32) {
-        let mut open = self.command_palette_open;
-        egui::Window::new("Command Palette (Cmd+K / Ctrl+K)")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 72.0))
-            .default_size([440.0, 320.0])
+        let modal_id = egui::Id::unique("nexus_command_palette_modal");
+        // Detect the first frame after opening: the modal was not shown on the previous frame.
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        let shown_key = modal_id.with("last_shown_frame");
+        let just_opened = ui.ctx().data_mut(|d| {
+            let prev = d.get_temp::<u64>(shown_key);
+            d.insert_temp(shown_key, frame_nr);
+            prev.is_none_or(|p| p.saturating_add(1) < frame_nr)
+        });
+        let modal = egui::Modal::new(modal_id)
+            .backdrop_color(Color32::from_black_alpha(150))
+            .area(
+                egui::Modal::default_area(modal_id)
+                    .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 72.0)),
+            )
             .show(ui.ctx(), |ui| {
-                ui.add(
+                ui.set_width(440.0);
+                ui.label(RichText::new("Command Palette (Cmd+K / Ctrl+K)").strong());
+                ui.add_space(4.0);
+                let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.command_palette_query)
                         .hint_text("Type a destination or action...")
                         .desired_width(ui.available_width()),
                 );
+                if just_opened {
+                    resp.request_focus();
+                }
                 ui.separator();
                 let q = self.command_palette_query.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical()
@@ -6184,7 +6984,8 @@ impl GuiApp {
                         }
                     });
             });
-        if !open {
+        // Escape (top modal, no popup open) or a backdrop click closes the palette.
+        if modal.should_close() {
             self.command_palette_open = false;
         }
     }
@@ -6837,12 +7638,12 @@ impl GuiApp {
                 hig_view_header(ui, &page_title, dash_sub, accent);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                ui.menu_button("...", |ui| {
+                ui.menu_button("Page actions", |ui| {
                     let id = self.active_page.clone();
                     menu_action = self.page_actions_menu(ui, &id, true);
                 })
                 .response
-                .on_hover_text("Page actions");
+                .on_hover_text("Add, rename, reorder, and manage pages");
                 let editing = self.page_editor.is_editing();
                 if ui
                     .selectable_label(editing, "Edit")
@@ -6868,8 +7669,10 @@ impl GuiApp {
             self.draw_page_edit_toolbar(ui, accent);
         }
 
-        if is_dashboard && !self.page_editor.is_editing() {
-            self.draw_summary_one_screen(ui, positional, accent);
+        // Default Dashboard renders Concept A or B for the workspace layout. Edit mode
+        // (and every non-dashboard page) uses the page model path below unchanged.
+        if is_dashboard && !self.page_editor.is_editing() && !self.dashboard_uses_custom_tiles {
+            self.draw_dashboard_concept(ui, accent);
             return;
         }
 
@@ -6907,789 +7710,88 @@ impl GuiApp {
         self.active_view = GuiView::Dest(Destination::Processes);
     }
 
-    /// Clean one-viewport 3-band Summary layout:
-    /// - Top band: VFD meter column | CPU Overview | Top CPU Processes
-    /// - Middle band: full-width Memory Utilization chart + available/cached/swap strip
-    /// - Bottom band: 4 clickable tiles (Network, Disks, ANE / NPU, System Pressure / Health)
-    fn draw_summary_one_screen(&mut self, ui: &mut egui::Ui, positional: bool, accent: Color32) {
-        let avail_w = ui.available_width().max(480.0);
-        let avail_h = ui.available_height().max(420.0);
-        let gap = SPACE_SM;
-        let card_margin = ui.style().spacing.window_margin;
-        let card_pad_y = f32::from(card_margin.top) + f32::from(card_margin.bottom) + 2.0;
-
-        let bot_band_h = (avail_h * 0.16).clamp(84.0, 96.0);
-        let remaining_h = (avail_h - bot_band_h - gap * 2.0).max(280.0);
-        let top_band_h = (remaining_h * 0.56).clamp(224.0, 268.0);
-        let mid_band_h = (remaining_h - top_band_h).clamp(150.0, 224.0);
-
-        let top_inner_h = (top_band_h - card_pad_y).max(180.0);
-        let mid_inner_h = (mid_band_h - card_pad_y).max(120.0);
-        let bot_inner_h = (bot_band_h - card_pad_y).max(56.0);
-
-        let col1_w = (avail_w * 0.23).clamp(198.0, 248.0);
-        let rem_w = (avail_w - col1_w - gap * 2.0).max(320.0);
-        let col2_w = (rem_w * 0.52).floor();
-        let col3_w = (rem_w - col2_w).max(160.0);
-
-        // Band 1: 3 columns side by side
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(
-                Vec2::new(col1_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(col1_w);
-                    self.draw_summary_vfd_column(ui, top_inner_h, positional, accent);
-                },
-            );
-            ui.add_space(gap);
-            ui.allocate_ui_with_layout(
-                Vec2::new(col2_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(col2_w);
-                    self.draw_summary_cpu_overview(ui, top_inner_h, accent);
-                },
-            );
-            ui.add_space(gap);
-            ui.allocate_ui_with_layout(
-                Vec2::new(col3_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(col3_w);
-                    self.draw_summary_top_cpu_processes(ui, top_inner_h, accent);
-                },
-            );
-        });
-
-        ui.add_space(gap);
-
-        // Band 2: Full-width Memory Utilization chart + available/cached/swap strip
-        self.draw_summary_memory_band(ui, mid_inner_h, accent);
-
-        ui.add_space(gap);
-
-        // Band 3: 4 compact clickable bottom tiles
-        self.draw_summary_bottom_tiles(ui, avail_w, gap, bot_inner_h, accent);
-    }
-
-    fn draw_summary_vfd_column(
-        &mut self,
-        ui: &mut egui::Ui,
-        inner_h: f32,
-        positional: bool,
-        accent: Color32,
-    ) {
-        let mut clicked_target: Option<SummaryTileTarget> = None;
-        let mut inner_min: Option<Pos2> = None;
+    /// Default Dashboard body (Concept A / B by `theme.workspace_layout`). Gathers the
+    /// inputs, runs the headless-testable free function, and applies its single action.
+    fn draw_dashboard_concept(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        use dashboard_concepts::{DashAction, DashInputs, draw_dashboard_concept};
         let snap = Arc::clone(&self.snapshot);
-        let sp = &snap.hardware_telemetry.soc_power;
-        let th = &snap.hardware_telemetry.thermals;
-
-        let cpu_txt = snap.system.cpu_percent.format_with_unit(1, "%");
-        let cpu_lvl = self.app.cpu_meter.displayed_level;
-
-        let pkg_watts = measured_opt(&sp.package_watts);
-        let pwr_txt = sp.package_watts.format_with_unit(1, "W");
-        let pwr_lvl = pkg_watts.map_or(0.0, |w| (w / 60.0).clamp(0.0, 1.0));
-
-        let die_c = measured_opt(&th.max_die_celsius);
-        let temp_txt = th.max_die_celsius.format_with_unit(1, "C");
-        let temp_lvl = die_c.map_or(0.0, |c| ((c - 20.0) / 85.0).clamp(0.0, 1.0));
-
-        let gpu_txt = snap.system.gpu_utilization_percent.format_with_unit(1, "%");
-        let gpu_lvl = self.app.gpu_meter.displayed_level;
-
-        let card = hig_card(ui, |ui| {
-            inner_min = Some(ui.max_rect().min);
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(inner_h);
-            ui.label(
-                RichText::new("LIVE METERS")
-                    .font(crate::theme::spacing::font_semibold(TEXT_CAPTION))
-                    .color(ui.visuals().weak_text_color()),
-            );
-            ui.add_space(4.0);
-            let meters = [
-                (
-                    "CPU",
-                    cpu_txt.as_str(),
-                    cpu_lvl,
-                    SummaryTileTarget::CpuMeter,
-                    "Open CPU telemetry in Performance",
-                ),
-                (
-                    "Power",
-                    pwr_txt.as_str(),
-                    pwr_lvl,
-                    SummaryTileTarget::PowerMeter,
-                    "Open Energy telemetry in Performance",
-                ),
-                (
-                    "Temp",
-                    temp_txt.as_str(),
-                    temp_lvl,
-                    SummaryTileTarget::TempMeter,
-                    "Open Thermals in Performance",
-                ),
-                (
-                    "GPU",
-                    gpu_txt.as_str(),
-                    gpu_lvl,
-                    SummaryTileTarget::GpuMeter,
-                    "Open GPU telemetry in Performance",
-                ),
-            ];
-            for (idx, (title, readout, level, target, hint)) in meters.into_iter().enumerate() {
-                if idx > 0 {
-                    ui.add_space(5.0);
-                }
-                if draw_clickable_vfd_bar(
-                    ui,
-                    title,
-                    readout,
-                    level,
-                    positional,
-                    accent,
-                    &self.app.theme,
-                    hint,
-                )
-                .clicked()
-                {
-                    clicked_target = Some(target);
-                }
-            }
+        let at = snap.sampled_at_ns;
+        if self.top_cpu_cache.as_ref().is_none_or(|(t, _, _)| *t != at) {
+            let top = top_cpu_indices(&snap.processes, 5);
+            let mut buf = [0usize; 5];
+            let cnt = top.len().min(5);
+            buf[..cnt].copy_from_slice(&top[..cnt]);
+            self.top_cpu_cache = Some((at, buf, cnt));
+        }
+        let (_, cpu_buf, cpu_cnt) = self.top_cpu_cache.unwrap_or((at, [0; 5], 0));
+        let mut top_mem: Vec<usize> = (0..snap.processes.len())
+            .filter(|&i| measured_opt(&snap.processes[i].phys_footprint_bytes).is_some())
+            .collect();
+        top_mem.sort_by(|&a, &b| {
+            let ma = measured_zero(&snap.processes[a].phys_footprint_bytes);
+            let mb = measured_zero(&snap.processes[b].phys_footprint_bytes);
+            mb.partial_cmp(&ma).unwrap_or(std::cmp::Ordering::Equal)
         });
-        if self.screenshot_out.is_some()
-            && !self.layout_probe.contains("card_padding")
-            && let Some(m) = inner_min
-        {
-            let outer = card.response.rect;
-            self.layout_probe.push_str(&format!(
-                " first_card=`Live Meters` card_padding_px=[left {:.0}, top {:.0}]",
-                m.x - outer.min.x,
-                m.y - outer.min.y
-            ));
-        }
-        if let Some(target) = clicked_target {
-            let (_, subtab) = summary_tile_route(target);
-            self.navigate_to_perf_subtab(subtab);
-        }
-    }
-
-    fn draw_summary_cpu_overview(&mut self, ui: &mut egui::Ui, inner_h: f32, accent: Color32) {
-        let mut open_cpu = false;
-        hig_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(inner_h);
-            ui.horizontal(|ui| {
-                let title_resp = ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new("CPU Overview")
-                                .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
-                                .color(ui.visuals().strong_text_color()),
-                        )
-                        .sense(egui::Sense::click()),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Open CPU telemetry in Performance");
-                if title_resp.clicked() {
-                    open_cpu = true;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("Details ›")
-                        .on_hover_text("Open CPU telemetry in Performance")
-                        .clicked()
-                    {
-                        open_cpu = true;
-                    }
-                    ui.label(
-                        RichText::new(self.snapshot.system.cpu_percent.format_with_unit(1, "%"))
-                            .font(FontId::monospace(TEXT_BODY))
-                            .color(accent),
-                    );
-                });
-            });
-            ui.add_space(4.0);
-            let chart_h = (inner_h - 82.0).clamp(80.0, 146.0);
-            let series = [
-                ("Total", accent, &self.app.cpu_history),
-                ("User", hig_blue(ui), &self.perf_cpu_user_history),
-                ("System", hig_red(ui), &self.perf_cpu_sys_history),
-            ];
-            draw_multi_series_history_canvas(
-                ui,
-                "",
-                &series,
-                accent,
-                chart_h,
-                true,
-                48,
-                true,
-                self.app.theme.smooth_graph_curves,
-                self.app.theme.visual_bloom,
-                self.app.theme.visual_bloom_level,
-                false,
-                0.0,
-                100.0,
-                "%",
-            );
-            ui.add_space(4.0);
-            let sp = &self.snapshot.hardware_telemetry.soc_power;
-            let p_mhz_part = measured_opt(&sp.p_cluster_mhz)
-                .map_or_else(String::new, |m| format!(" ({m:.0} MHz)"));
-            let e_mhz_part = measured_opt(&sp.e_cluster_mhz)
-                .map_or_else(String::new, |m| format!(" ({m:.0} MHz)"));
-            let footer = format!(
-                "P-Cluster {}{} · E-Cluster {}{} · Load {}",
-                sp.p_cluster_active_residency_percent
-                    .format_with_unit(1, "%"),
-                p_mhz_part,
-                sp.e_cluster_active_residency_percent
-                    .format_with_unit(1, "%"),
-                e_mhz_part,
-                self.snapshot.system.load_avg_1m.format_with_unit(2, "")
-            );
-            ui.add(
-                egui::Label::new(
-                    RichText::new(footer.as_str())
-                        .font(FontId::proportional(TEXT_CAPTION))
-                        .color(ui.visuals().weak_text_color()),
-                )
-                .truncate(),
-            )
-            .on_hover_text(footer);
-        });
-        if open_cpu {
-            let (_, subtab) = summary_tile_route(SummaryTileTarget::CpuOverview);
-            self.navigate_to_perf_subtab(subtab);
-        }
-    }
-
-    fn draw_summary_top_cpu_processes(&mut self, ui: &mut egui::Ui, inner_h: f32, accent: Color32) {
-        let mut jump_target: Option<ProcessKey> = None;
-        let mut inspect_target: Option<ProcessKey> = None;
-        let mut throttle_target: Option<(ProcessKey, String)> = None;
-        let mut open_all = false;
-
-        hig_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(inner_h);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Top CPU Processes")
-                        .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
-                        .color(ui.visuals().strong_text_color()),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("All ›")
-                        .on_hover_text("View all processes")
-                        .clicked()
-                    {
-                        open_all = true;
-                    }
-                });
-            });
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Process")
-                        .font(FontId::proportional(TEXT_CAPTION))
-                        .color(ui.visuals().weak_text_color()),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(60.0, 14.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.set_min_width(60.0);
-                            ui.label(
-                                RichText::new("Mem")
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        },
-                    );
-                    ui.add_space(10.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(48.0, 14.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            ui.set_min_width(48.0);
-                            ui.label(
-                                RichText::new("CPU")
-                                    .font(FontId::proportional(TEXT_CAPTION))
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                        },
-                    );
-                });
-            });
-            ui.add_space(2.0);
-
-            let at = self.snapshot.sampled_at_ns;
-            if self.top_cpu_cache.as_ref().is_none_or(|(t, _, _)| *t != at) {
-                let top_indices = top_cpu_indices(&self.snapshot.processes, 5);
-                let mut buf = [0usize; 5];
-                let cnt = top_indices.len().min(5);
-                buf[..cnt].copy_from_slice(&top_indices[..cnt]);
-                self.top_cpu_cache = Some((at, buf, cnt));
-            }
-            let (_, cached_buf, cached_cnt) = self.top_cpu_cache.unwrap_or((at, [0; 5], 0));
-            if cached_cnt == 0 {
-                ui.label(RichText::new("No active processes in snapshot.").weak());
-            } else {
-                let row_bg_even = ui.visuals().faint_bg_color;
-                let row_hover_bg = Color32::from_rgba_unmultiplied(
-                    accent.r(),
-                    accent.g(),
-                    accent.b(),
-                    if ui.visuals().dark_mode { 28 } else { 20 },
-                );
-                for (idx, &proc_idx) in cached_buf[..cached_cnt].iter().enumerate() {
-                    let Some(proc_snap) = self.snapshot.processes.get(proc_idx) else {
-                        continue;
-                    };
-                    let cpu_val = measured_opt(&proc_snap.cpu_percent).unwrap_or(0.0);
-                    let mem_mib = metric_mib(&proc_snap.phys_footprint_bytes);
-                    let cpu_lbl = proc_snap.cpu_percent.format_with_unit(1, "%");
-                    let mem_lbl = if mem_mib >= 1024.0 {
-                        format!("{:.1} GiB", mem_mib / 1024.0)
-                    } else {
-                        format!("{mem_mib:.0} MiB")
-                    };
-                    let cpu_col = if cpu_val >= 35.0 {
-                        hig_red(ui)
-                    } else if cpu_val >= 10.0 {
-                        hig_amber(ui)
-                    } else {
-                        accent
-                    };
-                    let fill = if idx % 2 == 0 {
-                        row_bg_even
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    ui.push_id(proc_snap.key, |ui| {
-                        let row_frame = egui::Frame::new()
-                            .fill(fill)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(6, 5));
-                        let inner = row_frame.show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let name_max_w = (ui.available_width() - 128.0).max(60.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(name_max_w, 18.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.set_min_width(name_max_w);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(proc_snap.name.as_str())
-                                                    .font(FontId::proportional(TEXT_BODY))
-                                                    .strong(),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(60.0, 18.0),
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.set_min_width(60.0);
-                                                ui.label(
-                                                    RichText::new(mem_lbl)
-                                                        .font(FontId::monospace(TEXT_CAPTION))
-                                                        .color(ui.visuals().weak_text_color()),
-                                                );
-                                            },
-                                        );
-                                        ui.add_space(10.0);
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(56.0, 18.0),
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.set_min_width(56.0);
-                                                ui.label(
-                                                    RichText::new(cpu_lbl)
-                                                        .font(FontId::monospace(TEXT_BODY))
-                                                        .color(cpu_col),
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                            });
-                        });
-                        let resp = inner
-                            .response
-                            .interact(egui::Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!(
-                                "{} (PID {}) · Click to locate in Processes. Right-click for actions.",
-                                proc_snap.name, proc_snap.key.pid
-                            ));
-                        if resp.hovered() {
-                            ui.painter().rect_filled(
-                                resp.rect,
-                                CornerRadius::same(6),
-                                row_hover_bg,
-                            );
-                            ui.painter().rect_stroke(
-                                resp.rect,
-                                CornerRadius::same(6),
-                                Stroke::new(1.0, accent),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if resp.clicked() {
-                            jump_target = Some(proc_snap.key);
-                        }
-                        let target_id = resp.id.with("top_cpu_menu_target");
-                        if resp.secondary_clicked() {
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(target_id, proc_snap.key));
-                        }
-                        resp.context_menu(|ui| {
-                            let captured: Option<ProcessKey> =
-                                ui.ctx().data(|d| d.get_temp(target_id));
-                            let target = resolve_menu_target(
-                                captured,
-                                self.snapshot.processes.iter().map(|p| p.key),
-                            );
-                            let Some(target) = target else {
-                                ui.label("Process has exited.");
-                                return;
-                            };
-                            if ui.button("Locate in Processes").clicked() {
-                                jump_target = Some(target);
-                                ui.close();
-                            }
-                            if ui.button("Inspect").clicked() {
-                                inspect_target = Some(target);
-                                ui.close();
-                            }
-                            if ui
-                                .button("Throttle (Nice +10)")
-                                .on_hover_text(
-                                    "Lower process scheduling priority (Nice +10, PID+token verified dry-run)",
-                                )
-                                .clicked()
-                            {
-                                if let Some(p) =
-                                    self.snapshot.processes.iter().find(|p| p.key == target)
-                                {
-                                    throttle_target = Some((target, p.name.to_string()));
-                                }
-                                ui.close();
-                            }
-                        });
-                    });
-                    ui.add_space(2.0);
-                }
-            }
-        });
-
-        if open_all {
-            self.active_view = GuiView::Dest(Destination::Processes);
-        }
-        if let Some(key) = jump_target {
-            self.jump_to_process_pid(key);
-        }
-        if let Some(key) = inspect_target {
-            self.selected_pid = Some(key.pid);
-            self.app.process_table.selected_key = Some(key);
-            self.app.process_table.selection.click(
-                &key,
-                crate::selection::ClickMods::default(),
-                &[key],
-            );
-            self.app.process_table.inspector_open = true;
-            self.page_drawer = None;
-        }
-        if let Some((key, name)) = throttle_target {
-            self.request_process_action(vec![(key, name)], ProcAction::SetPriority, Some(10));
-        }
-    }
-
-    fn draw_summary_memory_band(&mut self, ui: &mut egui::Ui, inner_h: f32, accent: Color32) {
-        let mut open_mem = false;
-        hig_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(inner_h);
-
-            let mem_pct = measured_opt(&self.snapshot.system.mem_used_percent);
-            let total_b = measured_zero(&self.snapshot.system.mem_total_bytes).max(1.0);
-            let active_b = measured_zero(&self.snapshot.system.mem_active_bytes);
-            let wired_b = measured_zero(&self.snapshot.system.mem_wired_bytes);
-            let comp_b = measured_zero(&self.snapshot.system.mem_compressed_bytes);
-            let cached_b = measured_zero(&self.snapshot.system.mem_cached_files_bytes);
-            let free_b = measured_zero(&self.snapshot.system.mem_free_bytes);
-            let avail_b = cached_b + free_b;
-            let (pres_lbl, pres_col) = match mem_pct {
-                Some(m) if m > 88.0 => ("High Pressure", hig_red(ui)),
-                Some(m) if m >= 75.0 => ("Moderate Pressure", hig_amber(ui)),
-                _ => ("Normal Pressure", hig_green(ui)),
-            };
-
-            ui.horizontal(|ui| {
-                let title_resp = ui
-                    .add(
-                        egui::Label::new(
-                            RichText::new("Memory Utilization")
-                                .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
-                                .color(ui.visuals().strong_text_color()),
-                        )
-                        .sense(egui::Sense::click()),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Open Memory telemetry in Performance");
-                if title_resp.clicked() {
-                    open_mem = true;
-                }
-                hig_status_pill(ui, pres_lbl, pres_col);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("Details ›")
-                        .on_hover_text("Open Memory telemetry in Performance")
-                        .clicked()
-                    {
-                        open_mem = true;
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            "{} / {}",
-                            format_metric_bytes(&self.snapshot.system.mem_used_bytes),
-                            format_bytes(total_b as u64)
-                        ))
-                        .font(FontId::monospace(TEXT_BODY))
-                        .color(ui.visuals().strong_text_color()),
-                    );
-                });
-            });
-            ui.add_space(3.0);
-
-            let chart_h = (inner_h - 94.0).clamp(58.0, 108.0);
-            let mem_series = [("Memory %", hig_blue(ui), &self.perf_mem_history)];
-            draw_multi_series_history_canvas(
-                ui,
-                "",
-                &mem_series,
-                accent,
-                chart_h,
-                true,
-                40,
-                true,
-                self.app.theme.smooth_graph_curves,
-                self.app.theme.visual_bloom,
-                self.app.theme.visual_bloom_level,
-                false,
-                0.0,
-                100.0,
-                "%",
-            );
-            ui.add_space(4.0);
-
-            let mem_segs = [
-                ("App", active_b, hig_blue(ui)),
-                ("Wired", wired_b, hig_amber(ui)),
-                ("Compressed", comp_b, hig_purple(ui)),
-                ("Available", avail_b, hig_green(ui)),
-            ];
-            draw_stacked_bar(ui, ui.available_width(), 10.0, 4, &mem_segs, total_b);
-            ui.add_space(4.0);
-
-            ui.horizontal_wrapped(|ui| {
-                for (lbl, bytes, col) in mem_segs {
-                    draw_legend_item(
-                        ui,
-                        col,
-                        &format!("{lbl}: {}", format_bytes(bytes as u64)),
-                        FontId::proportional(TEXT_CAPTION),
-                    );
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "· Cached: {} · Swap: {} / {}",
-                        format_bytes(cached_b as u64),
-                        format_metric_bytes(&self.snapshot.system.swap_used_bytes),
-                        format_metric_bytes(&self.snapshot.system.swap_total_bytes),
-                    ))
-                    .font(FontId::proportional(TEXT_CAPTION))
-                    .color(ui.visuals().weak_text_color()),
-                );
-            });
-        });
-        if open_mem {
-            let (_, subtab) = summary_tile_route(SummaryTileTarget::MemoryUtilization);
-            self.navigate_to_perf_subtab(subtab);
-        }
-    }
-
-    fn draw_summary_bottom_tiles(
-        &mut self,
-        ui: &mut egui::Ui,
-        avail_w: f32,
-        gap: f32,
-        inner_h: f32,
-        accent: Color32,
-    ) {
-        let tile_w = ((avail_w - gap * 3.0) / 4.0).max(120.0);
-        let mut clicked: Option<SummaryTileTarget> = None;
-
-        // Gather metrics up front so closures have clean immutable data.
-        let n_down =
-            sum_measured_metrics(self.snapshot.networks.iter().map(|n| &n.rx_bytes_per_sec))
-                .unwrap_or(0.0)
-                * 8.0
-                / 1_000_000.0;
-        let n_up = sum_measured_metrics(self.snapshot.networks.iter().map(|n| &n.tx_bytes_per_sec))
-            .unwrap_or(0.0)
-            * 8.0
-            / 1_000_000.0;
-        let net_kpi = format!("Down {n_down:.1} · Up {n_up:.1} Mbps");
-        let ip_lbl = self
-            .platform_cache
-            .primary_ip
-            .as_deref()
-            .unwrap_or("IP unavailable");
-        let net_detail = format!("{ip_lbl} · {} ifaces", self.snapshot.networks.len());
-
-        let d_read =
-            sum_measured_metrics(self.snapshot.disks.iter().map(|d| &d.read_bytes_per_sec))
-                .unwrap_or(0.0)
-                / (1024.0 * 1024.0);
-        let d_write =
-            sum_measured_metrics(self.snapshot.disks.iter().map(|d| &d.write_bytes_per_sec))
-                .unwrap_or(0.0)
-                / (1024.0 * 1024.0);
-        let disk_kpi = format!("R {d_read:.1} · W {d_write:.1} MB/s");
-        let (vol_total_b, vol_used_b, vol_avail_b) = if let Some(root_v) = self
+        top_mem.truncate(5);
+        // Root volume from the platform cache, else the snapshot's root disk. No guess.
+        let volume = self
             .platform_cache
             .volumes
             .iter()
             .find(|v| v.mount_point == "/")
             .or_else(|| self.platform_cache.volumes.first())
-        {
-            let tot = measured_zero(&root_v.total_bytes) as u64;
-            let avail = measured_zero(&root_v.available_bytes) as u64;
-            let used = tot.saturating_sub(avail);
-            (tot.max(1), used, avail)
-        } else {
-            let (t, a, u) =
-                statvfs_volume_bytes(Path::new(&self.disk_scan_path_input)).unwrap_or((1, 0, 0));
-            (t.max(1), u, a)
+            .and_then(|v| measured_opt(&v.total_bytes).zip(measured_opt(&v.available_bytes)))
+            .or_else(|| {
+                snap.disks.iter().find_map(|d| {
+                    measured_opt(&d.root_total_bytes).zip(measured_opt(&d.root_available_bytes))
+                })
+            });
+        let tokens = self.style_tokens;
+        let theme = &self.app.theme;
+        let inputs = DashInputs {
+            snap: &snap,
+            cpu_history: &self.app.cpu_history,
+            mem_history: &self.perf_mem_history,
+            layout: theme.workspace_layout,
+            spec: theme.ui_style.spec(),
+            tokens: &tokens,
+            instrument: theme.effective_instrument_style(),
+            instrument_override: theme.instrument_style_override,
+            reduced_motion: crate::theme::os_prefers_reduced_motion(),
+            accent,
+            top_cpu: &cpu_buf[..cpu_cnt],
+            top_mem: &top_mem,
+            volume,
+            on_battery: crate::theme::os_on_battery_power(),
+            npu_label: PerfSubTab::Npu.label(),
         };
-        let used_pct = (vol_used_b as f64 / vol_total_b as f64 * 100.0).clamp(0.0, 100.0);
-        let disk_detail = format!(
-            "{}: {used_pct:.0}% used ({} free)",
-            HostPlatform::current().system_drive_title(),
-            format_bytes(vol_avail_b)
-        );
-
-        let sp = &self.snapshot.hardware_telemetry.soc_power;
-        let npu_title = PerfSubTab::Npu.label();
-        let npu_kpi = sp.ane_active_residency_percent.format_with_unit(1, "%");
-        let npu_detail = if HostPlatform::current().is_macos() {
-            format!(
-                "Power: {} · Media: {}",
-                sp.ane_watts.format_with_unit(1, "W"),
-                sp.media_blocks.len()
-            )
-        } else {
-            format!("Power: {}", sp.ane_watts.format_with_unit(1, "W"))
-        };
-
-        let health = self.health_report();
-        let health_col = health_level_hig_color(ui, health.overall_level);
-        let health_kpi = format!(
-            "{:.0}/100 · {}",
-            health.overall_score,
-            health.overall_level.as_str()
-        );
-        let health_detail = format!(
-            "Pressure: {} · Die: {}",
-            self.snapshot
-                .system
-                .system_pressure_percent
-                .format_with_unit(0, "%"),
-            self.snapshot
-                .hardware_telemetry
-                .thermals
-                .max_die_celsius
-                .format_with_unit(1, "C")
-        );
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let tiles = [
-                (
-                    "Network",
-                    net_kpi.as_str(),
-                    net_detail.as_str(),
-                    ui.visuals().strong_text_color(),
-                    SummaryTileTarget::Network,
-                    "Open Network throughput in Performance",
-                ),
-                (
-                    "Disks",
-                    disk_kpi.as_str(),
-                    disk_detail.as_str(),
-                    ui.visuals().strong_text_color(),
-                    SummaryTileTarget::Disks,
-                    "Open Disk I/O in Performance",
-                ),
-                (
-                    npu_title,
-                    npu_kpi.as_str(),
-                    npu_detail.as_str(),
-                    ui.visuals().strong_text_color(),
-                    SummaryTileTarget::AneNpu,
-                    "Open Neural Engine / NPU in Performance",
-                ),
-                (
-                    "System Pressure / Health",
-                    health_kpi.as_str(),
-                    health_detail.as_str(),
-                    health_col,
-                    SummaryTileTarget::SystemPressureHealth,
-                    "Open System Pressure & Memory in Performance",
-                ),
-            ];
-            for (idx, (title, kpi, detail, kpi_col, target, hint)) in tiles.into_iter().enumerate()
-            {
-                if idx > 0 {
-                    ui.add_space(gap);
-                }
-                ui.allocate_ui_with_layout(
-                    Vec2::new(tile_w, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_width(tile_w);
-                        if draw_summary_bottom_tile(
-                            ui, inner_h, title, kpi, detail, kpi_col, accent, hint,
-                        )
-                        .clicked()
-                        {
-                            clicked = Some(target);
-                        }
-                    },
-                );
+        let action = draw_dashboard_concept(ui, &inputs);
+        match action {
+            Some(DashAction::Open(target)) => {
+                let (_, subtab) = summary_tile_route(target);
+                self.navigate_to_perf_subtab(subtab);
             }
-        });
-
-        if let Some(target) = clicked {
-            let (_, subtab) = summary_tile_route(target);
-            self.navigate_to_perf_subtab(subtab);
+            Some(DashAction::Inspect(key)) => {
+                self.selected_pid = Some(key.pid);
+                self.app.process_table.selected_key = Some(key);
+                self.app.process_table.selection.click(
+                    &key,
+                    crate::selection::ClickMods::default(),
+                    &[key],
+                );
+                self.app.process_table.inspector_open = true;
+                self.page_drawer = None;
+            }
+            Some(DashAction::JumpToProcess(key)) => self.jump_to_process_pid(key),
+            Some(DashAction::OpenProcesses) => {
+                self.active_view = GuiView::Dest(Destination::Processes);
+            }
+            Some(DashAction::SetInstrument(o)) => {
+                self.app.theme.instrument_style_override = o;
+                self.app.theme.sync_instrument_style();
+                self.mark_prefs_dirty();
+            }
+            None => {}
         }
     }
 
@@ -9098,6 +9200,17 @@ impl GuiApp {
         {
             pick(ui, PageMenuAction::Import);
         }
+        if id.as_str() == crate::pages::store::DASHBOARD_PAGE_ID
+            && ui
+                .add_enabled(
+                    self.dashboard_uses_custom_tiles,
+                    egui::Button::new("Use Studio Dashboard"),
+                )
+                .on_hover_text("Show the built-in Studio Dashboard instead of the custom tiles")
+                .clicked()
+        {
+            pick(ui, PageMenuAction::UseStudioDashboard);
+        }
         let hidden: Vec<_> = entries.iter().filter(|e| e.hidden).collect();
         if with_hidden_list && !hidden.is_empty() {
             ui.separator();
@@ -9782,12 +9895,13 @@ impl GuiApp {
                     }
                     legend.push((lbl.clone(), col, v));
                 }
-                let center_font =
-                    if self.app.theme.instrument_style == nexus_core::InstrumentStyle::RetroVfd {
-                        FontId::new(TEXT_SECTION, FontFamily::Name("led".into()))
-                    } else {
-                        FontId::monospace(TEXT_SECTION)
-                    };
+                let center_font = if self.app.theme.effective_instrument_style()
+                    == nexus_core::InstrumentStyle::RetroVfd
+                {
+                    FontId::new(TEXT_SECTION, FontFamily::Name("led".into()))
+                } else {
+                    FontId::monospace(TEXT_SECTION)
+                };
                 painter.text(
                     center,
                     egui::Align2::CENTER_CENTER,
@@ -9919,12 +10033,13 @@ impl GuiApp {
                     .map(|v| format_sensor_value(&v, unit))
                     .unwrap_or_else(|| "Unavailable".to_string());
                 let kpi_size = if compact { TEXT_SECTION } else { TEXT_TITLE };
-                let kpi_font =
-                    if self.app.theme.instrument_style == nexus_core::InstrumentStyle::RetroVfd {
-                        FontId::new(kpi_size, FontFamily::Name("led".into()))
-                    } else {
-                        crate::theme::spacing::font_semibold(kpi_size)
-                    };
+                let kpi_font = if self.app.theme.effective_instrument_style()
+                    == nexus_core::InstrumentStyle::RetroVfd
+                {
+                    FontId::new(kpi_size, FontFamily::Name("led".into()))
+                } else {
+                    crate::theme::spacing::font_semibold(kpi_size)
+                };
                 ui.label(RichText::new(display).font(kpi_font).color(accent));
             }
             FaceKind::HorizontalCompositionBar => {
@@ -10575,59 +10690,52 @@ impl GuiApp {
                                         cluster_col
                                     };
 
-                                    egui::Frame::new()
-                                        .fill(ui.visuals().faint_bg_color)
-                                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(egui::Margin::same(SPACE_MD as i8))
-                                        .show(ui, |ui| {
-                                            ui.vertical(|ui| {
-                                                ui.set_min_width(134.0);
-                                                ui.set_max_width(160.0);
+                                    crate::desktop_views::hig_inner_tile(ui, SPACE_MD, |ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(134.0);
+                                            ui.set_max_width(160.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Core {} · {cluster_tag}",
+                                                    core.core_index + 1
+                                                ))
+                                                .font(FontId::proportional(TEXT_BODY))
+                                                .strong(),
+                                            );
+                                            ui.add_space(SPACE_XS);
+                                            ui.horizontal(|ui| {
                                                 ui.label(
-                                                    RichText::new(format!(
-                                                        "Core {} · {cluster_tag}",
-                                                        core.core_index + 1
-                                                    ))
-                                                    .font(FontId::proportional(TEXT_BODY))
-                                                    .strong(),
+                                                    RichText::new(&pct_text)
+                                                        .font(FontId::proportional(TEXT_SECTION))
+                                                        .strong()
+                                                        .color(val_col),
                                                 );
-                                                ui.add_space(SPACE_XS);
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&pct_text)
-                                                            .font(FontId::proportional(
-                                                                TEXT_SECTION,
-                                                            ))
-                                                            .strong()
-                                                            .color(val_col),
-                                                    );
-                                                    let badge = match core.class {
-                                                        LogicalProcessorClass::Efficiency => "E",
-                                                        LogicalProcessorClass::Performance => "P",
-                                                        LogicalProcessorClass::Unknown => "C",
-                                                    };
-                                                    hig_status_pill(ui, badge, cluster_col);
-                                                });
-                                                ui.add_space(SPACE_XS);
-                                                draw_hig_progress_bar(
-                                                    ui, 126.0, 6.0, pct_frac, val_col,
-                                                );
-                                                if let Some(spark) = self
-                                                    .perf_core_sparklines
-                                                    .get(core.core_index as usize)
-                                                {
-                                                    ui.add_space(SPACE_XS);
-                                                    draw_inline_sparkline(
-                                                        ui,
-                                                        spark,
-                                                        true,
-                                                        "",
-                                                        cluster_col,
-                                                    );
-                                                }
+                                                let badge = match core.class {
+                                                    LogicalProcessorClass::Efficiency => "E",
+                                                    LogicalProcessorClass::Performance => "P",
+                                                    LogicalProcessorClass::Unknown => "C",
+                                                };
+                                                hig_status_pill(ui, badge, cluster_col);
                                             });
+                                            ui.add_space(SPACE_XS);
+                                            draw_hig_progress_bar(
+                                                ui, 126.0, 6.0, pct_frac, val_col,
+                                            );
+                                            if let Some(spark) = self
+                                                .perf_core_sparklines
+                                                .get(core.core_index as usize)
+                                            {
+                                                ui.add_space(SPACE_XS);
+                                                draw_inline_sparkline(
+                                                    ui,
+                                                    spark,
+                                                    true,
+                                                    "",
+                                                    cluster_col,
+                                                );
+                                            }
                                         });
+                                    });
                                     if (idx + 1).is_multiple_of(core_cols) {
                                         ui.end_row();
                                     }
@@ -12004,13 +12112,18 @@ impl GuiApp {
             let mut toggle_node: Option<ProcessKey> = None;
             let n_sel = self.app.process_table.selection.len();
             if n_sel > 0 {
+                let style_spec = self.style_spec;
+                let style_tokens = self.style_tokens;
+                let reduced_motion = crate::theme::os_prefers_reduced_motion();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("{n_sel} selected"))
                             .font(FontId::proportional(TEXT_CAPTION))
                             .color(ui.visuals().weak_text_color()),
                     );
-                    if let Some(a) = process_action_buttons(ui, true) {
+                    if let Some(a) =
+                        process_action_bar(ui, true, style_spec, &style_tokens, reduced_motion)
+                    {
                         chosen_action = Some(a);
                     }
                 });
@@ -12335,6 +12448,11 @@ impl GuiApp {
                                                     .selected_key
                                                     .map(|k| k.pid);
                                                 self.page_drawer = None;
+                                                // Inspect is the primary action: a plain
+                                                // click (no range/toggle modifier) opens it.
+                                                if !click_mods.range && !click_mods.toggle {
+                                                    self.app.process_table.inspector_open = true;
+                                                }
                                             }
                                             if resp.double_clicked() {
                                                 self.app.process_table.inspector_open = true;
@@ -14208,7 +14326,7 @@ impl GuiApp {
 
                                     match active_tab {
                                         BenchmarkSubTab::OverallScore => {
-                                            let score_font = if self.app.theme.instrument_style
+                                            let score_font = if self.app.theme.effective_instrument_style()
                                                 == nexus_core::InstrumentStyle::RetroVfd
                                             {
                                                 FontId::new(34.0, FontFamily::Name("led".into()))
@@ -15364,6 +15482,14 @@ impl GuiApp {
         };
         let mut run = false;
         let mut cancel = false;
+        let style_spec = self.style_spec;
+        let style_tokens = self.style_tokens;
+        let reduced_motion = crate::theme::os_prefers_reduced_motion();
+        // Ending a process needs a press-and-hold, not a single click.
+        let destructive = matches!(
+            p.action,
+            ProcAction::Quit | ProcAction::ForceQuit | ProcAction::Signal
+        );
         let modal = egui::Modal::new(egui::Id::unique("process_confirm_modal")).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.heading(format!("{}?", p.args.label(p.action)));
@@ -15406,7 +15532,23 @@ impl GuiApp {
                 if cancel_btn.clicked() {
                     cancel = true;
                 }
-                if ui.button(p.args.label(p.action)).clicked() {
+                if destructive {
+                    let label = format!("Hold to {}", p.args.label(p.action));
+                    let (resp, confirmed) = crate::style_painters::hold_to_confirm_button(
+                        ui,
+                        &label,
+                        crate::style_painters::DEFAULT_HOLD_SECS,
+                        style_spec,
+                        &style_tokens,
+                        reduced_motion,
+                    );
+                    resp.on_hover_text(
+                        "Press and hold (pointer, Space or Enter) for about 0.7 s to confirm",
+                    );
+                    if confirmed {
+                        run = true;
+                    }
+                } else if ui.button(p.args.label(p.action)).clicked() {
                     run = true;
                 }
             });
@@ -15417,7 +15559,7 @@ impl GuiApp {
         if run {
             if p.dont_ask && crate::confirm::can_skip(p.action) {
                 self.confirm_skips.set(p.action, true);
-                self.save_preferences();
+                self.mark_prefs_dirty();
             }
             let refused: Vec<String> = Vec::new();
             self.execute_process_action(&p.targets, p.action, &p.args, &refused);
@@ -15657,6 +15799,158 @@ fn process_action_buttons(ui: &mut egui::Ui, enabled: bool) -> Option<ProcessRow
     out
 }
 
+/// Inline actions on the dense Processes toolbar (at most three). `Inspect` is primary.
+const PROCESS_BAR_INLINE: [ProcessRowAction; 3] = [
+    ProcessRowAction::Inspect,
+    ProcessRowAction::Suspend,
+    ProcessRowAction::Resume,
+];
+
+/// Secondary actions in the "More actions" overflow menu.
+const PROCESS_BAR_OVERFLOW: &[ProcessRowAction] = &[
+    ProcessRowAction::Priority,
+    #[cfg(not(target_os = "macos"))]
+    ProcessRowAction::Affinity,
+    ProcessRowAction::Pin,
+    ProcessRowAction::CopyPid,
+    ProcessRowAction::CopyName,
+];
+
+/// Destructive actions, last in the overflow menu. Each one opens the hold-to-confirm dialog.
+const PROCESS_BAR_DESTRUCTIVE: [ProcessRowAction; 2] =
+    [ProcessRowAction::Quit, ProcessRowAction::ForceQuit];
+
+/// One dense toolbar button: hit target >= 24x24, tooltip, accessible name, and a 2.0 px
+/// focus ring while it has keyboard focus.
+fn process_bar_button(
+    ui: &mut egui::Ui,
+    action: ProcessRowAction,
+    enabled: bool,
+    primary: bool,
+    spec: &crate::style::StyleSpec,
+    tokens: &crate::style::ResolvedStyleTokens,
+) -> egui::Response {
+    let reason = action.platform_reason();
+    let text = if primary {
+        RichText::new(action.label())
+            .strong()
+            .color(tokens.text_accent)
+    } else {
+        RichText::new(action.label())
+    };
+    let mut button = egui::Button::new(text)
+        .min_size(Vec2::splat(24.0))
+        .corner_radius(CornerRadius::same(
+            spec.geometry.control_radius.round().clamp(0.0, 255.0) as u8,
+        ));
+    if primary {
+        button = button.stroke(Stroke::new(1.0, tokens.accent));
+    }
+    let resp = ui.add_enabled(enabled && reason.is_none(), button);
+    let label = action.label();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), label));
+    if resp.has_focus() {
+        crate::style_painters::draw_focus_ring(
+            ui.painter(),
+            resp.rect,
+            spec.geometry.control_radius,
+            tokens,
+        );
+    }
+    match reason {
+        Some(why) => resp.on_disabled_hover_text(why),
+        None => resp.on_hover_text(action.hint()),
+    }
+}
+
+/// Dense Processes toolbar: Inspect (primary), Suspend, Resume inline; every other action
+/// in a "More actions" overflow menu that fades in over `spec.motion.menu_ms` (~250 ms).
+fn process_action_bar(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    spec: &crate::style::StyleSpec,
+    tokens: &crate::style::ResolvedStyleTokens,
+    reduced_motion: bool,
+) -> Option<ProcessRowAction> {
+    let mut out = None;
+    for (i, &a) in PROCESS_BAR_INLINE.iter().enumerate() {
+        if process_bar_button(ui, a, enabled, i == 0, spec, tokens).clicked() {
+            out = Some(a);
+        }
+    }
+
+    let anim_id = egui::Id::unique("nexus_process_more_actions_fade");
+    let fade_secs = if reduced_motion {
+        0.0
+    } else {
+        spec.motion.menu_ms / 1000.0
+    };
+    let more = egui::Button::new("More actions \u{25BE}")
+        .min_size(Vec2::splat(24.0))
+        .corner_radius(CornerRadius::same(
+            spec.geometry.control_radius.round().clamp(0.0, 255.0) as u8,
+        ));
+    let (more_resp, menu) = ui
+        .add_enabled_ui(enabled, |ui| {
+            egui::containers::menu::MenuButton::from_button(more).ui(ui, |ui| {
+                let t = ui.ctx().animate_bool_with_time(anim_id, true, fade_secs);
+                ui.set_opacity(t);
+                let mut picked = None;
+                for &a in PROCESS_BAR_OVERFLOW {
+                    let reason = a.platform_reason();
+                    let r = ui.add_enabled(reason.is_none(), egui::Button::new(a.label()));
+                    let r = match reason {
+                        Some(why) => r.on_disabled_hover_text(why),
+                        None => r.on_hover_text(a.hint()),
+                    };
+                    if r.clicked() {
+                        picked = Some(a);
+                    }
+                }
+                if let Some(a) = efficiency_mode_menu(ui, true) {
+                    picked = Some(a);
+                }
+                if let Some(a) = signal_menu(ui, true) {
+                    picked = Some(a);
+                }
+                ui.separator();
+                for a in PROCESS_BAR_DESTRUCTIVE {
+                    let r = ui
+                        .button(RichText::new(a.label()).color(hig_red(ui)))
+                        .on_hover_text(format!("{} (hold to confirm)", a.hint()));
+                    if r.clicked() {
+                        picked = Some(a);
+                    }
+                }
+                if picked.is_some() {
+                    ui.close();
+                }
+                picked
+            })
+        })
+        .inner;
+    if menu.is_none() {
+        // Closed: reset so the next open fades in again.
+        ui.ctx().animate_bool_with_time(anim_id, false, 0.0);
+    }
+    more_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, more_resp.enabled(), "More actions")
+    });
+    if more_resp.has_focus() {
+        crate::style_painters::draw_focus_ring(
+            ui.painter(),
+            more_resp.rect,
+            spec.geometry.control_radius,
+            tokens,
+        );
+    }
+    more_resp.on_hover_text("More actions: priority, copy, signals, quit and force quit");
+    if let Some(a) = menu.and_then(|m| m.inner) {
+        out = Some(a);
+    }
+    out
+}
+
 impl ApplicationHandler<UserEvent> for GuiApp {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if cause == StartCause::Init {
@@ -15724,7 +16018,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
             }
             self.backdrop_poll_only = false;
             self.next_egui_repaint_at = None;
-            if self.window_visible
+            if self.should_render()
                 && let Some(w) = &self.window
             {
                 w.request_redraw();
@@ -15749,7 +16043,8 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 f64::from(self.window_size.0),
                 f64::from(self.window_size.1),
             ))
-            .with_window_icon(load_winit_window_icon());
+            .with_window_icon(load_winit_window_icon())
+            .with_visible(false);
         #[cfg(target_os = "windows")]
         let attrs = {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -15757,10 +16052,22 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 .with_decorations(false)
                 .with_no_redirection_bitmap(true)
         };
+        // Linux: frameless, chrome drawn by `frameless_chrome` (drag, resize, caption buttons).
+        #[cfg(target_os = "linux")]
+        let attrs = attrs.with_decorations(false);
+        // macOS: edge-to-edge content under a transparent titlebar with native traffic lights.
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs
+                .with_titlebar_transparent(true)
+                .with_fullsize_content_view(true)
+                .with_title_hidden(true)
+        };
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
-                .expect("failed to create macOS window"),
+                .expect("failed to create application window"),
         );
 
         if self
@@ -15805,17 +16112,19 @@ impl ApplicationHandler<UserEvent> for GuiApp {
 
         let meta = self.app.theme.active_preset_metadata();
         let is_dark = meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
-        let glass_on = self.app.theme.effective_nexusglass_enabled();
+        let glass_on = self.glass_active();
+        let glass_cfg = glass_config_for(&self.app.theme);
         #[cfg(target_os = "macos")]
         window.set_transparent(glass_on);
         if let Ok(handle) = window.window_handle() {
-            self.app.theme.glass_backend =
-                self.glass_controller.apply(handle, glass_on, is_dark, 10.0);
+            self.app.theme.glass_backend = self
+                .glass_controller
+                .apply_config(handle, glass_on, is_dark, 10.0, &glass_cfg);
         }
-        self.last_glass_applied = Some((glass_on, is_dark));
+        self.last_glass_applied = Some((glass_on, is_dark, glass_cfg));
 
         let max_tex_side = self.painter.max_texture_side();
-        let egui_state = egui_winit::State::new(
+        let mut egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             ViewportId::ROOT,
             event_loop,
@@ -15823,6 +16132,9 @@ impl ApplicationHandler<UserEvent> for GuiApp {
             event_loop.system_theme(),
             max_tex_side,
         );
+        // The AccessKit adapter must exist before the window is first shown.
+        egui_state.init_accesskit(event_loop, &window, self.event_proxy.clone());
+        window.set_visible(true);
         window.request_redraw();
         self.window = Some(window);
         self.egui_state = Some(egui_state);
@@ -15844,13 +16156,21 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 {
                     self.evict_hidden_view_caches();
                 }
-                if self.window_visible
+                if self.should_render()
                     && let Some(w) = &self.window
                 {
                     w.request_redraw();
                 }
                 if let Some(pop_win) = &self.popout_window {
                     pop_win.request_redraw();
+                }
+                // Hidden/occluded/minimized runs get no RedrawRequested, so the bounded
+                // auto-exit deadline is also enforced here.
+                if let Some(limit_ms) = self.auto_exit_ms
+                    && self.start_instant.elapsed().as_millis() as u64 >= limit_ms
+                {
+                    self.on_shutdown();
+                    event_loop.exit();
                 }
             }
             UserEvent::Wake => {
@@ -15911,6 +16231,46 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     }
                 }
             }
+            UserEvent::AccessKit(window_id, ak_event) => {
+                let Some(window) = self.window.as_ref().cloned() else {
+                    return;
+                };
+                if window.id() != window_id {
+                    return;
+                }
+                use egui_winit::accesskit_winit::WindowEvent as AkEvent;
+                match ak_event {
+                    AkEvent::InitialTreeRequested => {
+                        self.egui_ctx.enable_accesskit();
+                        window.request_redraw();
+                    }
+                    AkEvent::ActionRequested(request) => {
+                        if let Some(egui_state) = self.egui_state.as_mut() {
+                            egui_state.on_accesskit_action_request(request);
+                        }
+                        window.request_redraw();
+                    }
+                    AkEvent::AccessibilityDeactivated => {
+                        self.egui_ctx.disable_accesskit();
+                    }
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // WaitUntil wakes the loop but emits no RedrawRequested, so the debounced
+        // preference write runs here. Keep the loop scheduled until it is flushed.
+        self.flush_prefs_if_dirty(false);
+        if let Some(t) = self.prefs_dirty_at {
+            let due = t + PREFS_SAVE_DEBOUNCE;
+            match event_loop.control_flow() {
+                ControlFlow::Wait => event_loop.set_control_flow(ControlFlow::WaitUntil(due)),
+                ControlFlow::WaitUntil(existing) => {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(existing.min(due)));
+                }
+                ControlFlow::Poll => {}
+            }
         }
     }
 
@@ -15936,7 +16296,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 WindowEvent::CloseRequested => {
                     self.show_popout_overlay = false;
                     self.app.theme.popout_mode = PopoutMode::Off;
-                    self.save_preferences();
+                    self.mark_prefs_dirty();
                     self.sync_popout_window(event_loop);
                     if let Some(main_win) = &self.window {
                         main_win.request_redraw();
@@ -15978,13 +16338,8 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         return;
                     }
 
-                    let main_minimized = self
-                        .window
-                        .as_ref()
-                        .and_then(|w| w.is_minimized())
-                        .unwrap_or(true);
-                    let main_animating = self.window_visible
-                        && !main_minimized
+                    let main_animating = self.window.is_some()
+                        && self.should_render()
                         && self.gaming_mode.visual_throttle().visual_frame_rate != 0;
                     if !main_animating && self.gaming_mode.visual_throttle().visual_frame_rate != 0
                     {
@@ -16025,13 +16380,18 @@ impl ApplicationHandler<UserEvent> for GuiApp {
         match event {
             WindowEvent::Occluded(occluded) => {
                 self.window_occluded = occluded;
-                if !occluded && self.window_visible {
+                self.sync_cadence_lease();
+                if occluded {
+                    self.flush_prefs_if_dirty(true);
+                }
+                if self.should_render() {
                     window.request_redraw();
                 }
             }
             WindowEvent::CloseRequested => {
                 if self.tray.is_some() && self.auto_exit_ms.is_none() {
-                    self.save_preferences();
+                    self.mark_prefs_dirty();
+                    self.flush_prefs_if_dirty(true);
                     self.window_visible = false;
                     self.hidden_since = Some(Instant::now());
                     self.hidden_trimmed = false;
@@ -16059,7 +16419,12 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     pop_win.request_redraw();
                 }
             }
-            WindowEvent::Moved(_) | WindowEvent::Focused(_) => {
+            WindowEvent::Focused(true) => {
+                if self.window_visible && !self.window_occluded {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::Moved(_) | WindowEvent::Focused(false) => {
                 if self.app.theme.effective_nexusglass_enabled() && self.window_visible {
                     window.request_redraw();
                 }
@@ -16071,7 +16436,15 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 ) {
                     self.painter.on_window_resized(ViewportId::ROOT, w, h);
                 }
-                if self.window_visible {
+                if phys_size.width == 0
+                    || phys_size.height == 0
+                    || window.is_minimized() == Some(true)
+                {
+                    self.flush_prefs_if_dirty(true);
+                }
+                // Minimize/restore arrives as a resize; re-evaluate the collection cadence.
+                self.sync_cadence_lease();
+                if self.should_render() {
                     window.request_redraw();
                 }
             }
@@ -16221,7 +16594,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                 let primitives = self
                     .egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
-                let clear_color = if self.app.theme.effective_nexusglass_enabled()
+                let clear_color = if self.glass_active()
                     && self.main_surface_transparent
                     && !self.screensaver_active
                 {
@@ -16265,10 +16638,13 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     return;
                 }
 
-                let is_minimized = window.is_minimized().unwrap_or(false);
-                if !self.window_visible
-                    || is_minimized
-                    || self.window_occluded
+                // Animation/refresh frame budget: ~60 Hz on AC, ~30 Hz on battery.
+                let frame_budget = if crate::theme::os_on_battery_power() {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(16)
+                };
+                if !self.should_render()
                     || self.gaming_mode.visual_throttle().visual_frame_rate == 0
                 {
                     if let Some(pop_win) = &self.popout_window
@@ -16307,24 +16683,21 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     if needs_continuous_60hz {
                         self.backdrop_poll_only = false;
                         self.next_egui_repaint_at = None;
-                        let pace_ms = if self.app.theme.high_frequency_visuals {
-                            16
+                        let pace = if self.app.theme.high_frequency_visuals {
+                            frame_budget
                         } else {
-                            50
+                            Duration::from_millis(50)
                         };
-                        window.request_redraw();
-                        if let Some(pop_win) = &self.popout_window {
-                            pop_win.request_redraw();
-                        }
-                        event_loop.set_control_flow(ControlFlow::WaitUntil(
-                            Instant::now() + Duration::from_millis(pace_ms),
-                        ));
+                        // No immediate request_redraw: ResumeTimeReached requests the next
+                        // frame (main + popout) when this deadline expires, so WaitUntil paces.
+                        event_loop
+                            .set_control_flow(ControlFlow::WaitUntil(self.last_frame_start + pace));
                     } else {
-                        // Never start a frame sooner than MIN_FRAME_INTERVAL after the previous
+                        // Never start a frame sooner than the frame budget after the previous
                         // one, so a non-blocking present (Mailbox/Immediate, RDP) cannot spin.
                         // Graph catch-up or interactive animations use WaitUntil(deadline);
                         // otherwise sleep in ControlFlow::Wait until SnapshotReady or input arrives.
-                        const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(4);
+                        let min_frame_interval = frame_budget;
                         let poll_windows_capture = cfg!(target_os = "windows")
                             && self.app.theme.effective_nexusglass_enabled()
                             && !(self.app.theme.nexusglass_freeze_behind && !window.has_focus())
@@ -16335,7 +16708,7 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         let poll_ms = if window.has_focus() { 16 } else { 50 };
                         let now = Instant::now();
                         if root_repaint_delay <= Duration::from_secs(60) {
-                            let wait_dur = root_repaint_delay.max(MIN_FRAME_INTERVAL);
+                            let wait_dur = root_repaint_delay.max(min_frame_interval);
                             let deadline = self.last_frame_start + wait_dur;
                             if deadline <= now {
                                 self.backdrop_poll_only = false;
@@ -16491,6 +16864,7 @@ impl GuiApp {
         self.glass_controller.shutdown();
         self.latest_backdrop_frame = None;
         self.popout_pos_dirty_at = None;
+        self.prefs_dirty_at = None;
         self.save_preferences();
         if self.trace_recorder.is_recording() {
             let _ = self.trace_recorder.stop_and_save(&default_traces_dir());
@@ -16611,6 +16985,11 @@ fn load_winit_window_icon() -> Option<winit::window::Icon> {
 }
 
 fn configure_bundled_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_bundled_font_definitions());
+}
+
+/// Builds the app font set. Monospace starts with the bundled JetBrains Mono.
+fn build_bundled_font_definitions() -> FontDefinitions {
     let (michroma_bytes, led_bytes) = load_standalone_fonts(None);
     let ui_fonts = crate::assets::load_ui_font_bundle();
     let mut fonts = FontDefinitions::default();
@@ -16627,9 +17006,16 @@ fn configure_bundled_fonts(ctx: &egui::Context) {
         Arc::new(FontData::from_owned(ui_fonts.semibold)),
     );
     fonts.font_data.insert(
-        "ui-mono".to_owned(),
+        crate::assets::BUNDLED_MONO_FONT_KEY.to_owned(),
         Arc::new(FontData::from_owned(ui_fonts.mono)),
     );
+    let has_system_mono = ui_fonts.system_mono.is_some();
+    if let Some(sys_mono) = ui_fonts.system_mono {
+        fonts.font_data.insert(
+            crate::assets::SYSTEM_MONO_FONT_KEY.to_owned(),
+            Arc::new(FontData::from_owned(sys_mono)),
+        );
+    }
     fonts.font_data.insert(
         "michroma".to_owned(),
         Arc::new(FontData::from_owned(michroma_bytes)),
@@ -16641,9 +17027,15 @@ fn configure_bundled_fonts(ctx: &egui::Context) {
     if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
         prop.insert(0, "ui-regular".to_owned());
     }
-    if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-        mono.insert(0, "ui-mono".to_owned());
-    }
+    // Bundled JetBrains Mono leads the Monospace family on every platform.
+    let mono_order = crate::assets::monospace_family_order(
+        has_system_mono,
+        fonts
+            .families
+            .get(&FontFamily::Monospace)
+            .map_or(&[][..], Vec::as_slice),
+    );
+    fonts.families.insert(FontFamily::Monospace, mono_order);
 
     let prop_fallbacks = fonts
         .families
@@ -16680,7 +17072,7 @@ fn configure_bundled_fonts(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Name("led".into()), led_list);
 
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 fn save_color_image_png(image: &egui::ColorImage, path: &PathBuf) {
@@ -17381,6 +17773,17 @@ fn draw_responsive_bar_row(
 fn draw_hig_progress_bar(ui: &mut egui::Ui, width: f32, height: f32, frac: f32, fill: Color32) {
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(width.max(40.0), height), egui::Sense::hover());
+    if let Some((spec, tokens)) = crate::desktop_views::ui_style_of(ui.ctx()) {
+        crate::style_painters::draw_styled_meter(
+            &ui.painter_at(rect),
+            rect,
+            frac,
+            spec,
+            &tokens,
+            fill,
+        );
+        return;
+    }
     let track = if ui.visuals().dark_mode {
         Color32::from_rgba_unmultiplied(255, 255, 255, 22)
     } else {
@@ -18353,26 +18756,25 @@ fn format_status_bar_text(
     line
 }
 
-/// Display, VFD, refresh rate, Gaming Mode and popout controls for the Popout & Display tab.
+/// Display, VFD, refresh rate and Gaming Mode card of the Popout & Display category.
 /// Returns (prefs dirty, deferred actions).
-fn draw_chrome_controls(
+fn draw_display_cadence_card(
     ui: &mut egui::Ui,
     theme: &mut crate::theme::ThemeEngine,
     last_tint_mode: &mut DisplayMode,
     rate_ms: u64,
     gaming_active: bool,
-    popout_active: bool,
     accent: Color32,
 ) -> (bool, Vec<ChromeAction>) {
     use crate::liquid::{
-        SettingsIcon, consume_row_highlight, draw_hairline, liquid_slider, liquid_toggle,
-        settings_group_card, settings_group_header, settings_item_row,
+        SettingsIcon, consume_row_highlight, draw_hairline, settings_group_card,
+        settings_group_header, settings_item_row,
     };
 
     let mut dirty = false;
     let mut actions = Vec::new();
-    let is_glass = theme.effective_nexusglass_enabled();
     let ctx = ui.ctx().clone();
+    let mut reset = false;
 
     settings_group_card(ui, |ui| {
         settings_group_header(
@@ -18381,7 +18783,7 @@ fn draw_chrome_controls(
             "Display & Telemetry Cadence",
             "Configure display tint, VFD phosphor color, telemetry refresh cadence, and Gaming Mode.",
             accent,
-            |_| {},
+            |ui| reset = crate::settings_views::card_reset_button(ui, accent),
         );
         let is_tint = !matches!(theme.display_mode, DisplayMode::Color | DisplayMode::Mono);
         let (hl, scr) = consume_row_highlight(&ctx, "pop.display_mode");
@@ -18523,7 +18925,36 @@ fn draw_chrome_controls(
         );
     });
 
-    ui.add_space(SPACE_SM);
+    if reset {
+        dirty |= crate::settings_views::reset_theme_card("pop.display", theme);
+        let default_rate = crate::prefs::UserPreferences::default().update_interval_ms;
+        if rate_ms != default_rate {
+            actions.push(ChromeAction::SetRate(default_rate));
+        }
+        ui.ctx().request_repaint();
+    }
+
+    (dirty, actions)
+}
+
+/// Popout mini-monitor card of the Popout & Display category.
+/// Returns (prefs dirty, deferred actions).
+fn draw_popout_card(
+    ui: &mut egui::Ui,
+    theme: &mut crate::theme::ThemeEngine,
+    popout_active: bool,
+    accent: Color32,
+) -> (bool, Vec<ChromeAction>) {
+    use crate::liquid::{
+        SettingsIcon, consume_row_highlight, draw_hairline, liquid_slider, liquid_toggle,
+        settings_group_card, settings_group_header, settings_item_row,
+    };
+
+    let mut dirty = false;
+    let mut actions = Vec::new();
+    let is_glass = theme.effective_nexusglass_enabled();
+    let ctx = ui.ctx().clone();
+    let mut reset = false;
 
     settings_group_card(ui, |ui| {
         settings_group_header(
@@ -18532,7 +18963,7 @@ fn draw_chrome_controls(
             "Popout Mini-Monitor",
             "Configure the floating .nexusskin desktop mini-monitor window, skin, opacity, and placement.",
             accent,
-            |_| {},
+            |ui| reset = crate::settings_views::card_reset_button(ui, accent),
         );
         let (hl, scr) = consume_row_highlight(&ctx, "pop.window");
         settings_item_row(
@@ -18648,7 +19079,14 @@ fn draw_chrome_controls(
             scr,
             accent,
             |ui| {
-                if liquid_toggle(ui, &mut theme.popout_opaque_on_hover, is_glass).changed() {
+                if liquid_toggle(
+                    ui,
+                    &mut theme.popout_opaque_on_hover,
+                    "Full Opacity on Hover",
+                    is_glass,
+                )
+                .changed()
+                {
                     dirty = true;
                 }
             },
@@ -18676,6 +19114,11 @@ fn draw_chrome_controls(
             },
         );
     });
+
+    if reset {
+        dirty |= crate::settings_views::reset_theme_card("pop.popout", theme);
+        ui.ctx().request_repaint();
+    }
 
     (dirty, actions)
 }
@@ -18913,144 +19356,6 @@ fn top_cpu_indices(processes: &[ProcessSnapshot], limit: usize) -> Vec<usize> {
     indices
 }
 
-#[cfg(target_os = "windows")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowsCaptionKind {
-    Minimize,
-    Maximize { maximized: bool },
-    Close,
-}
-
-#[cfg(target_os = "windows")]
-fn windows_border_resize_direction(
-    pos: Pos2,
-    rect: Rect,
-    border: f32,
-) -> Option<winit::window::ResizeDirection> {
-    let left = pos.x - rect.left() <= border;
-    let right = rect.right() - pos.x <= border;
-    let top = pos.y - rect.top() <= border;
-    let bottom = rect.bottom() - pos.y <= border;
-    match (left, right, top, bottom) {
-        (true, _, true, _) => Some(winit::window::ResizeDirection::NorthWest),
-        (_, true, true, _) => Some(winit::window::ResizeDirection::NorthEast),
-        (true, _, _, true) => Some(winit::window::ResizeDirection::SouthWest),
-        (_, true, _, true) => Some(winit::window::ResizeDirection::SouthEast),
-        (true, _, _, _) => Some(winit::window::ResizeDirection::West),
-        (_, true, _, _) => Some(winit::window::ResizeDirection::East),
-        (_, _, true, _) => Some(winit::window::ResizeDirection::North),
-        (_, _, _, true) => Some(winit::window::ResizeDirection::South),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn windows_resize_cursor(dir: winit::window::ResizeDirection) -> egui::CursorIcon {
-    use winit::window::ResizeDirection;
-    match dir {
-        ResizeDirection::West | ResizeDirection::East => egui::CursorIcon::ResizeHorizontal,
-        ResizeDirection::North | ResizeDirection::South => egui::CursorIcon::ResizeVertical,
-        ResizeDirection::NorthWest | ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
-        ResizeDirection::NorthEast | ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn draw_windows_caption_button(
-    ui: &mut egui::Ui,
-    kind: WindowsCaptionKind,
-    dark_mode: bool,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(38.0, 28.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    let pressed = resp.is_pointer_button_down_on();
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let fill = match kind {
-            WindowsCaptionKind::Close => {
-                if pressed {
-                    Color32::from_rgba_unmultiplied(196, 43, 43, 235)
-                } else if hovered {
-                    Color32::from_rgba_unmultiplied(220, 58, 58, 210)
-                } else {
-                    Color32::TRANSPARENT
-                }
-            }
-            WindowsCaptionKind::Minimize | WindowsCaptionKind::Maximize { .. } => {
-                if pressed {
-                    if dark_mode {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 38)
-                    } else {
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 30)
-                    }
-                } else if hovered {
-                    if dark_mode {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
-                    } else {
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 18)
-                    }
-                } else {
-                    Color32::TRANSPARENT
-                }
-            }
-        };
-        if fill != Color32::TRANSPARENT {
-            painter.rect_filled(rect, CornerRadius::same(4), fill);
-        }
-
-        let icon_col = if matches!(kind, WindowsCaptionKind::Close) && (hovered || pressed) {
-            Color32::WHITE
-        } else if hovered || pressed {
-            ui.visuals().strong_text_color()
-        } else {
-            ui.visuals().text_color()
-        };
-        let stroke = Stroke::new(1.25, icon_col);
-        let c = rect.center();
-        match kind {
-            WindowsCaptionKind::Minimize => {
-                painter.line_segment(
-                    [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 5.0, c.y)],
-                    stroke,
-                );
-            }
-            WindowsCaptionKind::Maximize { maximized: false } => {
-                let sq = Rect::from_center_size(c, Vec2::splat(9.0));
-                painter.rect_stroke(sq, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
-            }
-            WindowsCaptionKind::Maximize { maximized: true } => {
-                let front = Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 2.5), Vec2::splat(7.0));
-                painter.rect_stroke(front, CornerRadius::ZERO, stroke, egui::StrokeKind::Middle);
-                let bx0 = front.left() + 2.0;
-                let by0 = front.top() - 2.0;
-                let bx1 = front.right() + 2.0;
-                let by1 = front.bottom() - 2.0;
-                painter.line_segment([Pos2::new(bx0, by0), Pos2::new(bx0, front.top())], stroke);
-                painter.line_segment([Pos2::new(bx0, by0), Pos2::new(bx1, by0)], stroke);
-                painter.line_segment([Pos2::new(bx1, by0), Pos2::new(bx1, by1)], stroke);
-                painter.line_segment([Pos2::new(bx1, by1), Pos2::new(front.right(), by1)], stroke);
-            }
-            WindowsCaptionKind::Close => {
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x - 4.5, c.y - 4.5),
-                        Pos2::new(c.x + 4.5, c.y + 4.5),
-                    ],
-                    stroke,
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x + 4.5, c.y - 4.5),
-                        Pos2::new(c.x - 4.5, c.y + 4.5),
-                    ],
-                    stroke,
-                );
-            }
-        }
-    }
-    resp
-}
-
 #[cfg(test)]
 fn rank_top_cpu_processes(processes: &[ProcessSnapshot], limit: usize) -> Vec<&ProcessSnapshot> {
     top_cpu_indices(processes, limit)
@@ -19072,84 +19377,6 @@ fn process_visible_limit(
         .map_or(base_limit, |idx| (idx + 10).max(base_limit))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_summary_bottom_tile(
-    ui: &mut egui::Ui,
-    min_inner_h: f32,
-    title: &str,
-    kpi: &str,
-    detail: &str,
-    kpi_color: Color32,
-    accent: Color32,
-    hover_hint: &str,
-) -> egui::Response {
-    let fill = ui.visuals().extreme_bg_color;
-    let stroke = if ui.visuals().dark_mode {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 13))
-    } else {
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 18))
-    };
-    let margin = ui.style().spacing.window_margin;
-    let inner = egui::Frame::new()
-        .fill(fill)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(margin)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.set_min_height(min_inner_h);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(title)
-                            .font(crate::theme::spacing::font_medium(TEXT_CAPTION))
-                            .color(ui.visuals().weak_text_color()),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new("›")
-                            .font(FontId::proportional(TEXT_SECTION))
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                });
-            });
-            ui.add_space(3.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(kpi)
-                        .font(crate::theme::spacing::font_semibold(TEXT_SECTION))
-                        .color(kpi_color),
-                )
-                .truncate(),
-            );
-            ui.add_space(2.0);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(detail)
-                        .font(FontId::proportional(TEXT_CAPTION))
-                        .color(ui.visuals().weak_text_color()),
-                )
-                .truncate(),
-            );
-        });
-    let resp = inner
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(hover_hint);
-    if resp.hovered() {
-        ui.painter().rect_stroke(
-            resp.rect,
-            CornerRadius::same(10),
-            Stroke::new(1.25, accent),
-            egui::StrokeKind::Inside,
-        );
-    }
-    resp
-}
-
 /// The process a context-menu action targets: the key captured when the menu opened,
 /// only if that process is still in the live set. `None` means it exited.
 fn resolve_menu_target(
@@ -19158,6 +19385,153 @@ fn resolve_menu_target(
 ) -> Option<ProcessKey> {
     let k = captured?;
     live.any(|l| l == k).then_some(k)
+}
+
+#[cfg(test)]
+mod toolbar_sidebar_tests {
+    use super::*;
+    use crate::style::{StyleCategory, UiStyle, WorkspaceLayout};
+
+    #[test]
+    fn toolbar_height_per_layout() {
+        assert_eq!(toolbar_height(WorkspaceLayout::InstrumentConsole), 38.0);
+        assert_eq!(toolbar_height(WorkspaceLayout::BentoStudio), 42.0);
+    }
+
+    #[test]
+    fn console_sidebar_auto_collapses() {
+        let w = |settings, vw, collapsed| {
+            sidebar_target_width(
+                WorkspaceLayout::InstrumentConsole,
+                settings,
+                vw,
+                collapsed,
+                false,
+                false,
+            )
+        };
+        assert_eq!(w(false, 1400.0, false), SIDEBAR_CONSOLE_W);
+        assert_eq!(w(true, 1400.0, false), 56.0);
+        assert_eq!(w(false, 959.0, false), 56.0);
+        assert_eq!(w(false, 960.0, false), SIDEBAR_CONSOLE_W);
+        assert_eq!(w(false, 1400.0, true), 56.0);
+        // Hover and pin do not expand the Console rail.
+        assert_eq!(
+            sidebar_target_width(
+                WorkspaceLayout::InstrumentConsole,
+                true,
+                1400.0,
+                false,
+                true,
+                true
+            ),
+            56.0
+        );
+    }
+
+    #[test]
+    fn bento_sidebar_is_rail_until_hover_or_pin() {
+        let w = |hovered, pinned| {
+            sidebar_target_width(
+                WorkspaceLayout::BentoStudio,
+                false,
+                1400.0,
+                false,
+                hovered,
+                pinned,
+            )
+        };
+        assert_eq!(w(false, false), 56.0);
+        assert_eq!(w(true, false), 220.0);
+        assert_eq!(w(false, true), 220.0);
+        // Narrow viewports do not change Bento behavior.
+        assert_eq!(
+            sidebar_target_width(
+                WorkspaceLayout::BentoStudio,
+                false,
+                600.0,
+                false,
+                true,
+                false
+            ),
+            220.0
+        );
+        // The Settings view forces the 56 px rail even when hovered or pinned.
+        assert_eq!(
+            sidebar_target_width(
+                WorkspaceLayout::BentoStudio,
+                true,
+                1400.0,
+                false,
+                true,
+                true
+            ),
+            56.0
+        );
+    }
+
+    #[test]
+    fn quick_style_groups_cover_every_style_once() {
+        let mut seen: Vec<UiStyle> = Vec::new();
+        for (cat, _) in crate::desktop_views::QUICK_STYLE_GROUPS {
+            for s in crate::desktop_views::quick_styles_in(cat) {
+                assert_eq!(s.category(), cat);
+                assert!(!seen.contains(&s), "{s:?} listed twice");
+                seen.push(s);
+            }
+        }
+        assert_eq!(seen.len(), 11);
+        for s in UiStyle::ALL {
+            assert!(seen.contains(&s), "{s:?} missing");
+        }
+        let cats: Vec<StyleCategory> = crate::desktop_views::QUICK_STYLE_GROUPS
+            .iter()
+            .map(|(c, _)| *c)
+            .collect();
+        assert_eq!(
+            cats,
+            [
+                StyleCategory::Modern,
+                StyleCategory::Classic,
+                StyleCategory::Aesthetic
+            ]
+        );
+    }
+
+    #[test]
+    fn sidebar_section_labels_are_sentence_case() {
+        let titles: Vec<&str> = GuiView::SIDEBAR_SECTIONS.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            titles,
+            [
+                "Overview",
+                "Apps & processes",
+                "Storage & network",
+                "Hardware & pro tools"
+            ]
+        );
+    }
+
+    #[test]
+    fn telemetry_pill_text() {
+        assert_eq!(
+            toolbar_load_text(Some(33.4), Some(77.0)),
+            "CPU 33% · MEM 77%"
+        );
+        assert_eq!(toolbar_load_text(None, Some(f64::NAN)), "CPU -- · MEM --");
+        assert_eq!(toolbar_temp_text(Some(61.6)).as_deref(), Some("62°C"));
+        assert_eq!(toolbar_temp_text(None), None);
+        assert_eq!(toolbar_temp_text(Some(0.0)), None);
+    }
+
+    #[test]
+    fn rail_icon_mapping_basics() {
+        assert_eq!(
+            rail_icons::rail_icon_for("Dashboard"),
+            rail_icons::RailIcon::Dashboard
+        );
+        assert_eq!(rail_icons::rail_icon_for(""), rail_icons::RailIcon::Page);
+    }
 }
 
 #[cfg(test)]

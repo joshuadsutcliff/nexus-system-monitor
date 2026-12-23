@@ -85,6 +85,36 @@ impl Default for NexusGlassParams {
     }
 }
 
+/// Preferred native material family for the backdrop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GlassMaterialHint {
+    /// Backend default material.
+    #[default]
+    Default,
+    /// Sidebar-style material (macOS Sidebar, Windows Mica).
+    Sidebar,
+    /// HUD-style material (macOS HudWindow, Windows Acrylic).
+    HudWindow,
+    /// No translucent backdrop.
+    Opaque,
+}
+
+/// Per-window glass configuration passed to [`GlassWindowController::apply_config`].
+///
+/// `corner_radius` overrides the radius argument of `apply` when `Some`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GlassConfig {
+    pub corner_radius: Option<f32>,
+    pub material_hint: GlassMaterialHint,
+}
+
+impl GlassConfig {
+    /// Effective corner radius: the config override, else `fallback`.
+    pub fn effective_radius(&self, fallback: f64) -> f64 {
+        self.corner_radius.map_or(fallback, f64::from)
+    }
+}
+
 use std::sync::Arc;
 
 /// Captured behind-window desktop pixels (`BGRA8`) plus UV mapping into the padded crop texture.
@@ -122,7 +152,25 @@ impl GlassWindowController {
         dark_mode: bool,
         corner_radius: f64,
     ) -> GlassBackendKind {
-        self.inner.apply(handle, enabled, dark_mode, corner_radius)
+        self.apply_config(
+            handle,
+            enabled,
+            dark_mode,
+            corner_radius,
+            &GlassConfig::default(),
+        )
+    }
+
+    pub fn apply_config(
+        &mut self,
+        handle: raw_window_handle::WindowHandle<'_>,
+        enabled: bool,
+        dark_mode: bool,
+        corner_radius: f64,
+        config: &GlassConfig,
+    ) -> GlassBackendKind {
+        self.inner
+            .apply(handle, enabled, dark_mode, corner_radius, config)
     }
 
     pub fn poll_backdrop_frame(
@@ -173,6 +221,18 @@ mod tests {
         p.freeze_behind = true;
         p.reset_defaults();
         assert_eq!(p, NexusGlassParams::default());
+    }
+
+    #[test]
+    fn glass_config_defaults_and_radius_override() {
+        let c = GlassConfig::default();
+        assert_eq!(c.material_hint, GlassMaterialHint::Default);
+        assert_eq!(c.effective_radius(10.0), 10.0);
+        let c = GlassConfig {
+            corner_radius: Some(4.0),
+            ..GlassConfig::default()
+        };
+        assert_eq!(c.effective_radius(10.0), 4.0);
     }
 
     #[test]

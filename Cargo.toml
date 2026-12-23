@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 license = "MIT"
 authors = ["Josh Sutcliff"]
@@ -44,7 +44,7 @@ winit = "0.30"
 cosmic-text = "0.15"
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = { version = "0.37", features = ["winit"] }
-egui-winit = { version = "0.37" }
+egui-winit = { version = "0.37", features = ["accesskit"] }
 png = "0.18"
 tray-icon = "0.26"
 raw-window-handle = "0.6"

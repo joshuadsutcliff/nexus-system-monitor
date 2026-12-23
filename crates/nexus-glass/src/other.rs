@@ -1,4 +1,4 @@
-use crate::{BackdropFrame, GlassBackendKind};
+use crate::{BackdropFrame, GlassBackendKind, GlassConfig, GlassMaterialHint};
 use raw_window_handle::WindowHandle;
 use std::sync::Arc;
 
@@ -34,9 +34,14 @@ impl PlatformGlassState {
         _handle: WindowHandle<'_>,
         enabled: bool,
         _dark_mode: bool,
-        _corner_radius: f64,
+        corner_radius: f64,
+        config: &GlassConfig,
     ) -> GlassBackendKind {
-        self.kind = if enabled {
+        // No native backdrop API here; the compositor owns blur and rounding. Read both
+        // fields so the configuration is observed (and not dead) on this target.
+        let _radius = config.effective_radius(corner_radius);
+        let translucent = config.material_hint != GlassMaterialHint::Opaque;
+        self.kind = if enabled && translucent {
             GlassBackendKind::LinuxCompositor
         } else {
             GlassBackendKind::Solid

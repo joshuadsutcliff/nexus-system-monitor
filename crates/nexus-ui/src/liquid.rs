@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
-use crate::theme::spacing::{SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_CAPTION, TEXT_SECTION};
+use crate::theme::spacing::{SPACE_SM, SPACE_XS, TEXT_BODY, TEXT_SECTION};
 
 // ---------------------------------------------------------------- Geometry constants (from RustyFiles `liquid.rs`)
 
@@ -32,6 +32,28 @@ pub const CONTENT_MAX_W: f32 = 880.0;
 pub const CARD_RADIUS: u8 = 12;
 pub const ROW_MIN_H: f32 = 56.0;
 pub const HIGHLIGHT_DURATION: Duration = Duration::from_millis(1600);
+
+/// egui temp-memory key for the resolved `ResolvedStyleTokens::focus_ring` colour.
+fn focus_ring_key() -> egui::Id {
+    egui::Id::unique("nexus_liquid_focus_ring_color")
+}
+
+/// Publishes the WCAG-solved `tokens.focus_ring` colour so liquid controls draw their
+/// 2.0 px focus ring with it. Call whenever style tokens are re-resolved.
+pub fn set_focus_ring_color(ctx: &egui::Context, color: Color32) {
+    ctx.data_mut(|d| d.insert_temp(focus_ring_key(), color));
+}
+
+/// Focus ring colour for liquid controls: the published token when present, otherwise
+/// the accent solved against `surface` for at least 3:1 contrast.
+pub fn focus_ring_color(ui: &egui::Ui, accent: Color32, surface: Color32) -> Color32 {
+    focus_ring_color_in(ui.ctx(), accent, surface)
+}
+
+fn focus_ring_color_in(ctx: &egui::Context, accent: Color32, surface: Color32) -> Color32 {
+    ctx.data(|d| d.get_temp::<Color32>(focus_ring_key()))
+        .unwrap_or_else(|| crate::style_painters::solve_focus_ring_color(accent, surface))
+}
 
 #[inline]
 fn white(a: f32) -> Color32 {
@@ -125,7 +147,11 @@ impl SwitchMotion {
             .is_some_and(|s| now.saturating_duration_since(s) < SW_SLIDE)
     }
 
-    fn see(&mut self, on: bool, now: Instant) -> (f32, bool) {
+    fn see(&mut self, on: bool, now: Instant, reduced_motion: bool) -> (f32, bool) {
+        if reduced_motion {
+            *self = Self::new(on, now);
+            return (self.at(now), false);
+        }
         if now.saturating_duration_since(self.seen) > SW_STALE {
             *self = Self::new(on, now);
         }
@@ -139,117 +165,177 @@ impl SwitchMotion {
     }
 }
 
-/// RustyFiles-inspired `44×20 px` capsule toggle switch with `"On"`/`"Off"` state label,
+/// Minimum interactive height of the toggle.
+const TOGGLE_MIN_HIT_H: f32 = 24.0;
+/// Squash spring angular frequency (rad/s).
+const SW_SQUASH_OMEGA: f32 = 28.0;
+/// Velocity kick applied to the squash spring when the toggle flips.
+const SW_SQUASH_KICK: f32 = 6.0;
+
+/// Squash spring state stored in egui temp memory.
+#[derive(Clone, Copy, Debug, Default)]
+struct SquashState {
+    value: f32,
+    velocity: f32,
+}
+
+/// RustyFiles-inspired `44×20 px` capsule toggle switch (no painted state text),
 /// `180 ms` cubic ease-out sliding thumb, and a `1.3x` translucent glass lens thumb while held.
-pub fn liquid_toggle(ui: &mut egui::Ui, value: &mut bool, is_glass: bool) -> egui::Response {
+///
+/// The whole control is one `>= 24 px` tall `Sense::click()` rect,
+/// so it is a single Tab stop. Motion snaps when the OS prefers reduced motion.
+///
+/// `label` is the setting name announced to AccessKit (for example "Visual bloom: On").
+/// An empty label announces only the state.
+pub fn liquid_toggle(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    label: &str,
+    is_glass: bool,
+) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let accent = ui.visuals().selection.stroke.color;
+    let focus_surface = ui.visuals().panel_fill;
     let enabled = ui.is_enabled();
+    let reduced = crate::theme::os_prefers_reduced_motion();
 
-    let mut resp = ui
-        .horizontal(|ui| {
-            let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(SW_W, SW_H), Sense::click());
-            if resp.clicked() && enabled {
-                *value = !*value;
-                resp.mark_changed();
-            }
+    // The switch paints no On/Off text: the state is conveyed by the track colour, the thumb
+    // position and the AccessKit checked state below.
+    let total = Vec2::new(SW_W, SW_H.max(TOGGLE_MIN_HIT_H));
+    let (rect, mut resp) = ui.allocate_exact_size(total, Sense::click());
+    if resp.clicked() && enabled {
+        *value = !*value;
+        resp.mark_changed();
+    }
+    let state_text = if *value { "On" } else { "Off" };
+    let a11y_label = toggle_accessible_label(label, state_text);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *value, &a11y_label)
+    });
 
-            let now = Instant::now();
-            let motion_id = resp.id.with("liquid_sw_motion");
-            let (progress, running) = ui.ctx().data_mut(|d| {
-                let mut m = d
-                    .get_temp::<SwitchMotion>(motion_id)
-                    .unwrap_or_else(|| SwitchMotion::new(*value, now));
-                let res = m.see(*value, now);
-                d.insert_temp(motion_id, m);
-                res
-            });
-            if running {
-                ui.ctx().request_repaint();
-            }
+    let track = Rect::from_min_size(
+        Pos2::new(rect.min.x, rect.center().y - SW_H * 0.5),
+        Vec2::new(SW_W, SW_H),
+    );
 
-            if ui.is_rect_visible(rect) {
-                let painter = ui.painter();
-                let track_fill = if *value {
-                    if enabled {
-                        accent
-                    } else {
-                        accent.gamma_multiply(0.5)
-                    }
-                } else {
-                    let base = if dark { white(0.16) } else { black(0.16) };
-                    if enabled {
-                        base
-                    } else {
-                        base.gamma_multiply(0.5)
-                    }
-                };
-                painter.rect_filled(rect, CornerRadius::same((SW_H * 0.5) as u8), track_fill);
+    let now = Instant::now();
+    let motion_id = resp.id.with("liquid_sw_motion");
+    let (progress, running) = ui.ctx().data_mut(|d| {
+        let mut m = d
+            .get_temp::<SwitchMotion>(motion_id)
+            .unwrap_or_else(|| SwitchMotion::new(*value, now));
+        let res = m.see(*value, now, reduced);
+        d.insert_temp(motion_id, m);
+        res
+    });
 
-                let held = enabled && resp.is_pointer_button_down_on();
-                let local_thumb = switch_thumb_rect(progress, held && is_glass);
-                let thumb_rect = local_thumb.translate(rect.min.to_vec2());
-                let thumb_cr = CornerRadius::same((thumb_rect.height() * 0.5).ceil() as u8);
+    let held = enabled && resp.is_pointer_button_down_on();
+    let squash_id = resp.id.with("liquid_sw_squash");
+    let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
+    let squash_target = if held { 1.0 } else { 0.0 };
+    let (squash, squash_busy) = ui.ctx().data_mut(|d| {
+        let mut s = d.get_temp::<SquashState>(squash_id).unwrap_or_default();
+        if resp.changed() && !reduced {
+            s.velocity += SW_SQUASH_KICK;
+        }
+        let v = crate::style_painters::critically_damped_step(
+            s.value,
+            &mut s.velocity,
+            squash_target,
+            dt,
+            SW_SQUASH_OMEGA,
+            reduced,
+        );
+        s.value = v;
+        let busy = (v - squash_target).abs() > 0.002 || s.velocity.abs() > 0.002;
+        d.insert_temp(squash_id, s);
+        (v, busy)
+    });
+    if running || squash_busy {
+        ui.ctx().request_repaint();
+    }
 
-                // Soft drop shadow beneath the thumb.
-                let shadow_offset = if held && is_glass { 2.5 } else { 1.0 };
-                let shadow_alpha = if held && is_glass { 0.28 } else { 0.18 };
-                painter.rect_filled(
-                    thumb_rect.translate(Vec2::new(0.0, shadow_offset)),
-                    thumb_cr,
-                    black(shadow_alpha),
-                );
-
-                if !enabled {
-                    painter.rect_filled(thumb_rect, thumb_cr, Color32::from_rgb(200, 200, 200));
-                } else if held && is_glass {
-                    painter.rect(
-                        thumb_rect,
-                        thumb_cr,
-                        white(0.55),
-                        Stroke::new(1.0, white(0.90)),
-                        egui::StrokeKind::Inside,
-                    );
-                } else {
-                    painter.rect_filled(thumb_rect, thumb_cr, Color32::WHITE);
-                }
-            }
-
-            if enabled && resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-
-            ui.add_space(6.0);
-            let state_text = if *value { "On" } else { "Off" };
-            let state_col = if *value {
-                ui.visuals().text_color()
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let track_fill = if *value {
+            if enabled {
+                accent
             } else {
-                ui.visuals().weak_text_color()
-            };
-            let lbl_resp = ui
-                .add_sized(
-                    Vec2::new(24.0, SW_H),
-                    egui::Label::new(
-                        RichText::new(state_text)
-                            .font(FontId::proportional(TEXT_CAPTION))
-                            .color(state_col),
-                    )
-                    .selectable(false),
-                )
-                .interact(Sense::click());
-            if lbl_resp.clicked() && enabled {
-                *value = !*value;
-                resp.mark_changed();
+                accent.gamma_multiply(0.5)
             }
-            resp
-        })
-        .inner;
+        } else {
+            let base = if dark { white(0.16) } else { black(0.16) };
+            if enabled {
+                base
+            } else {
+                base.gamma_multiply(0.5)
+            }
+        };
+        painter.rect_filled(track, CornerRadius::same((SW_H * 0.5) as u8), track_fill);
 
+        let local_thumb = switch_thumb_rect(progress, held && is_glass);
+        let mut thumb_rect = local_thumb.translate(track.min.to_vec2());
+        // Squash: widen slightly and flatten as the spring moves toward 1.
+        let sq = squash.clamp(-0.5, 1.5);
+        thumb_rect = Rect::from_center_size(
+            thumb_rect.center(),
+            Vec2::new(
+                thumb_rect.width() * (1.0 + 0.12 * sq),
+                thumb_rect.height() * (1.0 - 0.06 * sq),
+            ),
+        );
+        let thumb_cr = CornerRadius::same((thumb_rect.height() * 0.5).ceil() as u8);
+
+        // Soft drop shadow beneath the thumb.
+        let shadow_offset = if held && is_glass { 2.5 } else { 1.0 };
+        let shadow_alpha = if held && is_glass { 0.28 } else { 0.18 };
+        painter.rect_filled(
+            thumb_rect.translate(Vec2::new(0.0, shadow_offset)),
+            thumb_cr,
+            black(shadow_alpha),
+        );
+
+        if !enabled {
+            painter.rect_filled(thumb_rect, thumb_cr, Color32::from_rgb(200, 200, 200));
+        } else if held && is_glass {
+            painter.rect(
+                thumb_rect,
+                thumb_cr,
+                white(0.55),
+                Stroke::new(1.0, white(0.90)),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_filled(thumb_rect, thumb_cr, Color32::WHITE);
+        }
+
+        if resp.has_focus() {
+            crate::style_painters::draw_focus_ring_color(
+                painter,
+                rect,
+                SW_H * 0.5,
+                focus_ring_color(ui, accent, focus_surface),
+            );
+        }
+    }
+
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if resp.changed() {
         ui.ctx().request_repaint();
     }
-    let _ = &mut resp;
     resp
+}
+
+/// AccessKit label for a toggle: `"<label>: <state>"`, or just the state when unlabeled.
+fn toggle_accessible_label(label: &str, state_text: &str) -> String {
+    let label = label.trim();
+    if label.is_empty() {
+        state_text.to_owned()
+    } else {
+        format!("{label}: {state_text}")
+    }
 }
 
 /// Numeric types supported by [`liquid_slider`].
@@ -378,6 +464,7 @@ pub fn liquid_slider<T: LiquidSliderValue>(
 ) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let accent = ui.visuals().selection.stroke.color;
+    let focus_surface = ui.visuals().panel_fill;
     let enabled = ui.is_enabled();
 
     let min_v = range.start().to_f64();
@@ -443,6 +530,9 @@ pub fn liquid_slider<T: LiquidSliderValue>(
 
         let frac = ((value.to_f64() - min_v) / (max_v - min_v)).clamp(0.0, 1.0) as f32;
         let thumb_cx = track_left + frac * track_w;
+        resp.widget_info(|| {
+            egui::WidgetInfo::slider(enabled, value.to_f64(), value.format_readout(suffix))
+        });
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
@@ -510,6 +600,15 @@ pub fn liquid_slider<T: LiquidSliderValue>(
                 );
             } else {
                 painter.rect_filled(thumb_rect, thumb_cr, Color32::WHITE);
+            }
+
+            if resp.has_focus() {
+                crate::style_painters::draw_focus_ring_color(
+                    painter,
+                    rect,
+                    SL_BOX_H * 0.5,
+                    focus_ring_color(ui, accent, focus_surface),
+                );
             }
         }
 
@@ -919,6 +1018,15 @@ pub fn settings_expander_card(
             .response
             .interact(Sense::click());
 
+        header_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+        if header_resp.has_focus() {
+            crate::style_painters::draw_focus_ring_color(
+                ui.painter(),
+                header_resp.rect,
+                8.0,
+                focus_ring_color(ui, accent, ui.visuals().panel_fill),
+            );
+        }
         if header_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -926,19 +1034,73 @@ pub fn settings_expander_card(
             *is_open = !*is_open;
         }
 
-        if *is_open {
-            ui.add_space(SPACE_XS);
-            draw_hairline(ui);
-            ui.add_space(SPACE_SM);
-            ui.horizontal(|ui| {
-                ui.add_space(24.0);
-                ui.vertical(|ui| {
-                    ui.set_min_width(ui.available_width());
-                    add_children(ui);
-                });
-            });
+        // Smooth reveal: animate openness, clip the body to `full_height * openness`.
+        let reduced = crate::theme::os_prefers_reduced_motion();
+        let anim_id = header_resp.id.with("expander_openness");
+        let height_id = header_resp.id.with("expander_body_height");
+        let anim_secs = if reduced { 0.0 } else { EXPANDER_ANIM_SECS };
+        let openness = ui
+            .ctx()
+            .animate_bool_with_time(anim_id, *is_open, anim_secs);
+        let openness = if reduced {
+            if *is_open { 1.0 } else { 0.0 }
+        } else {
+            openness
+        };
+        if openness <= 0.0 {
+            return;
         }
+
+        let top = ui.cursor().min;
+        let width = ui.available_width();
+        let prev_full = ui
+            .ctx()
+            .data(|d| d.get_temp::<f32>(height_id))
+            .unwrap_or(0.0);
+        let clip_h = if openness >= 1.0 {
+            f32::INFINITY
+        } else {
+            expander_visible_height(prev_full, openness)
+        };
+        let mut body = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(Rect::from_min_size(top, Vec2::new(width, f32::INFINITY)))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let clip = Rect::from_min_size(top, Vec2::new(width, clip_h));
+        body.set_clip_rect(body.clip_rect().intersect(clip));
+        body.add_space(SPACE_XS);
+        draw_hairline(&mut body);
+        body.add_space(SPACE_SM);
+        body.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.vertical(|ui| {
+                ui.set_min_width(ui.available_width());
+                add_children(ui);
+            });
+        });
+        let full = body.min_rect().height().max(0.0);
+        ui.ctx().data_mut(|d| d.insert_temp(height_id, full));
+        let shown = expander_visible_height(full, openness);
+        ui.allocate_exact_size(Vec2::new(width, shown), Sense::hover());
     });
+}
+
+/// Expander reveal duration, in seconds.
+const EXPANDER_ANIM_SECS: f32 = 0.18;
+
+/// Visible body height for an expander at `openness` in `[0, 1]`. Fully open shows
+/// everything; non-finite input collapses to 0.
+fn expander_visible_height(full_height: f32, openness: f32) -> f32 {
+    if !full_height.is_finite() || !openness.is_finite() {
+        return 0.0;
+    }
+    let o = openness.clamp(0.0, 1.0);
+    if o >= 1.0 {
+        full_height.max(0.0)
+    } else {
+        full_height.max(0.0) * o
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -983,13 +1145,23 @@ pub fn consume_row_highlight(ctx: &egui::Context, row_id: &str) -> (f32, bool) {
             return (0.0, false);
         }
         let t = elapsed.as_secs_f32() / HIGHLIGHT_DURATION.as_secs_f32();
-        let alpha = (1.0 - t * t).clamp(0.0, 1.0);
+        let reduced = crate::theme::os_prefers_reduced_motion();
+        // Reduced motion: hold a steady highlight, no per-frame fade or repaint loop.
+        let alpha = if reduced {
+            1.0
+        } else {
+            (1.0 - t * t).clamp(0.0, 1.0)
+        };
         let should_scroll = !st.scrolled;
         if should_scroll {
             st.scrolled = true;
             d.insert_temp(highlight_storage_id(), st);
         }
-        ctx.request_repaint();
+        if reduced {
+            ctx.request_repaint_after(HIGHLIGHT_DURATION.saturating_sub(elapsed));
+        } else {
+            ctx.request_repaint();
+        }
         (alpha, should_scroll)
     })
 }
@@ -997,6 +1169,42 @@ pub fn consume_row_highlight(ctx: &egui::Context, row_id: &str) -> (f32, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_accessible_label_includes_setting_name() {
+        assert_eq!(
+            toggle_accessible_label("Visual bloom", "On"),
+            "Visual bloom: On"
+        );
+        assert_eq!(toggle_accessible_label("  ", "Off"), "Off");
+        assert_eq!(toggle_accessible_label("", "On"), "On");
+    }
+
+    #[test]
+    fn expander_visible_height_scales_and_clamps() {
+        assert_eq!(expander_visible_height(100.0, 0.0), 0.0);
+        assert_eq!(expander_visible_height(100.0, 0.5), 50.0);
+        assert_eq!(expander_visible_height(100.0, 1.0), 100.0);
+        assert_eq!(expander_visible_height(100.0, 2.0), 100.0);
+        assert_eq!(expander_visible_height(f32::NAN, 0.5), 0.0);
+        assert_eq!(expander_visible_height(-5.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn focus_ring_color_prefers_published_token() {
+        let ctx = egui::Context::default();
+        let token = Color32::from_rgb(1, 2, 3);
+        let fallback = focus_ring_color_in(&ctx, Color32::WHITE, Color32::BLACK);
+        assert_eq!(
+            fallback,
+            crate::style_painters::solve_focus_ring_color(Color32::WHITE, Color32::BLACK)
+        );
+        set_focus_ring_color(&ctx, token);
+        assert_eq!(
+            focus_ring_color_in(&ctx, Color32::WHITE, Color32::BLACK),
+            token
+        );
+    }
 
     #[test]
     fn switch_thumb_is_a_capsule_inside_44x20_track() {

@@ -2,6 +2,22 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.14.0] - 2026-12-23
+
+### Added
+- **UiStyle Engine:** 11-style `UiStyle` engine with orthogonal composition across all 23 themes, backed by a WCAG 2.2 AA contrast solver.
+- **Workspace Layouts:** Concept A (Instrument Console) as the default layout, plus opt-in Concept B (Bento Studio).
+- **Quick Style/Theme Popover:** Toolbar popover for fast Style and Theme switching.
+- **Liquid Settings:** Two-column searchable Settings with a live widget preview strip and per-card reset.
+- **Accessibility:** Full AccessKit screen-reader support.
+- **Process Table:** Dense process bar with 700 ms hold-to-confirm kill.
+
+### Changed
+- **Glass:** Cross-OS frameless, edge-to-edge glass.
+- **Preferences:** 400 ms debounced atomic writes (preferences schema v7).
+- **Performance:** Zero-idle rendering with AC/battery frame pacing (macOS and Linux; Windows defaults to 60 Hz), and reduced-motion gating.
+- **Dialogs:** Converted dialogs to `egui::Modal`.
+
 ## [v0.13.0] - 2026-12-17
 
 ### Added
