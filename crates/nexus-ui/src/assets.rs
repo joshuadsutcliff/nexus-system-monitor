@@ -57,6 +57,7 @@ pub fn monospace_family_order(has_system_mono: bool, existing: &[String]) -> Vec
     out
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn read_nonempty_font(path: &str) -> Option<Vec<u8>> {
     let bytes = fs::read(path).ok()?;
     if bytes.is_empty() { None } else { Some(bytes) }
