@@ -1,19 +1,27 @@
-# Nexus System Monitor
+<a id="readme-top"></a>
 
-<p align="center">
-  <img src="Nexus System Monitor.png" width="128" alt="Nexus System Monitor icon">
-</p>
+<div align="center">
+  <img src="Nexus System Monitor.png" width="112" alt="Nexus System Monitor icon">
+  <h1>Nexus System Monitor</h1>
+  <p><strong>A native Rust system monitor, process controller, disk analyzer, and terminal dashboard for macOS, Windows, and Linux.</strong></p>
 
-<p align="center">
-  <strong>A fast, honest system monitor and process manager for macOS, Windows, and Linux.</strong>
-</p>
+[![Latest release][release-shield]][release-url]
+[![License][license-shield]][license-url]
+[![Platforms][platforms-shield]][install-anchor]
+[![Rust][rust-shield]][build-anchor]
 
-<p align="center">
-  <a href="https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest"><img src="https://img.shields.io/github/v/release/joshuadsutcliff/nexus-system-monitor?label=latest%20release" alt="Latest release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0A84FF" alt="Platforms: macOS, Windows, Linux">
-  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.100.0-orange" alt="Rust 1.100.0"></a>
-</p>
+  <p>
+    <a href="#install"><strong>Download</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="https://joshuasutcliff.com/projects/nexus-system-monitor"><strong>Project Page</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="CHANGELOG.md"><strong>Changelog</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="https://github.com/joshuadsutcliff/nexus-system-monitor/issues/new?template=bug_report.md"><strong>Report Bug</strong></a>
+    &nbsp;&middot;&nbsp;
+    <a href="https://github.com/joshuadsutcliff/nexus-system-monitor/issues/new?template=feature_request.md"><strong>Request Feature</strong></a>
+  </p>
+</div>
 
 <p align="center">
   <img src="docs/screenshots/dashboard-macos.png" alt="Nexus System Monitor main dashboard on macOS in the Modern Glass style with the Instrument Console layout, showing VFD meters, a health summary, and live hardware cards">
@@ -27,23 +35,41 @@
   <sub>Animated tour of the UiStyle presets, Bento Studio, and Liquid Settings.</sub>
 </p>
 
-<p align="center">
-  <a href="https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest"><strong>Download the latest release</strong></a>
-</p>
+<details>
+  <summary><strong>Table of Contents</strong></summary>
+  <ol>
+    <li><a href="#what-nexus-does">What Nexus Does</a></li>
+    <li><a href="#why-use-nexus">Why Use Nexus</a></li>
+    <li><a href="#core-features-ready-out-of-the-box">Core Features</a></li>
+    <li><a href="#v0140-visual-styles--layouts">Visual Styles &amp; Layouts</a></li>
+    <li><a href="#themes-visuals--customization">Themes, Visuals &amp; Customization</a></li>
+    <li><a href="#opt-in-features-off-by-default">Opt-In Features</a></li>
+    <li><a href="#more-views">More Views</a></li>
+    <li><a href="#power-users-cli--technical-details">CLI, TUI &amp; Security</a></li>
+    <li><a href="#install">Install &amp; Build from Source</a></li>
+    <li><a href="#requirements--keyboard-shortcuts">Requirements &amp; Shortcuts</a></li>
+    <li><a href="#credits">Credits</a></li>
+  </ol>
+</details>
 
 ---
 
-## Why Nexus?
+## What Nexus Does
 
-Built-in tools like Activity Monitor and Task Manager hide useful hardware details behind sparse menus. Third-party monitors often swing the other way, shipping heavy Electron shells, background telemetry, or unsigned kernel drivers that clash with anti-cheat software.
+1. **Live hardware monitoring:** Track CPU, per-core load, memory pressure, GPU/VRAM, network throughput, disk I/O, and unprivileged NVMe/SSD SMART health in one native window.
+2. **Safe process control:** Search, sort, inspect, throttle (Efficiency Mode), pin CPU affinity, and find which process locks a file, with double PID-reuse checks and 700 ms hold-to-confirm kills.
+3. **On-demand disk analysis:** Map folders with a squarified treemap, find exact SHA-256 duplicates, and diff saved snapshots without slowing down app startup.
+4. **Time-travel health history:** Click or drag across local SQLite history to see which processes drove past CPU, memory, GPU, disk, or network spikes.
+5. **Customizable workspace & popouts:** Combine 11 UI styles, 23 color themes, 2 layouts (Instrument Console and Bento Studio), composable pages, and transparent `.nexusskin` mini-monitors.
+6. **Terminal & automation ready:** Run the 8-pane `nexus tui`, script via CLI, export CSV or Prometheus metrics, or turn on the read-only local `nexus --mcp` server.
 
-Nexus System Monitor is a native desktop app and terminal tool for macOS, Windows, and Linux. It opens fast, idles with a small memory and CPU footprint, and gives you clear answers about what your machine is doing right now.
+## Why Use Nexus
 
-- **Works under a standard account:** Core CPU, memory, GPU, network, storage, process, and disk health monitoring run with no admin prompts.
-- **No bundled kernel drivers:** Nexus ships zero `.sys` or `.kext` drivers, avoiding anti-cheat conflicts and driver signing issues.
-- **Honest sensor readouts:** When a sensor is unsupported on your hardware, needs an OS permission, or needs a second sample to compute a rate, Nexus labels that state plainly instead of showing a fake zero.
-- **Zero background tracking:** The app sends no analytics, telemetry, or crash reports. Outbound traffic happens only when you trigger a network benchmark, check for updates, or enable a remote feature.
-- **Calm defaults:** Fresh installs start with the Modern Glass style and a dismissible 4-step welcome tour. Heavy visual effects, process automation, optional Windows sensor bridges, and local AI access stay off until you enable them.
+- **Clearer than built-in monitors, lighter than Electron tools:** Activity Monitor and Task Manager hide useful hardware details behind sparse menus, while third-party tools often ship heavy shells or background tracking. Nexus stays fast and native.
+- **Works under a standard account:** Core CPU, memory, GPU, network, storage, process, and standard disk SMART views run without admin prompts.
+- **No bundled kernel drivers:** Ships zero `.sys` or `.kext` drivers, avoiding anti-cheat conflicts and driver signing issues.
+- **Honest sensor readouts:** When a sensor is unsupported, needs an OS permission, or needs a second sample, Nexus labels that state plainly instead of faking zero.
+- **Zero tracking, calm defaults:** Sends no analytics, telemetry, or crash reports. Heavy glass effects, process automation, Windows sensor bridges, remote access, and local AI access stay off until you enable them.
 
 ---
 
@@ -367,3 +393,15 @@ On Windows and Linux, use `Ctrl` where the shortcut lists `Cmd`.
 ## Credits
 
 Built with [egui](https://github.com/emilk/egui), [wgpu](https://github.com/gfx-rs/wgpu), [winit](https://github.com/rust-windowing/winit), [ratatui](https://github.com/ratatui/ratatui), and [minisign-verify](https://github.com/jedisct1/rust-minisign-verify). KDE Breeze theme colors are adapted from the KDE Breeze color scheme files (LGPL-2.0-or-later, KDE contributors).
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[release-shield]: https://img.shields.io/github/v/release/joshuadsutcliff/nexus-system-monitor?label=latest%20release
+[release-url]: https://github.com/joshuadsutcliff/nexus-system-monitor/releases/latest
+[license-shield]: https://img.shields.io/badge/license-MIT-green
+[license-url]: LICENSE
+[platforms-shield]: https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-0A84FF
+[install-anchor]: #install
+[rust-shield]: https://img.shields.io/badge/rust-1.100.0-orange
+[build-anchor]: #build-from-source
