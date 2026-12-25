@@ -3,7 +3,7 @@
 <div align="center">
   <img src="Nexus System Monitor.png" width="112" alt="Nexus System Monitor icon">
   <h1>Nexus System Monitor</h1>
-  <p><strong>A native Rust system monitor, process controller, disk analyzer, and terminal dashboard for macOS, Windows, and Linux.</strong></p>
+  <p><strong>A fast, native system monitor and process manager for macOS, Windows, and Linux.</strong></p>
 
 [![Latest release][release-shield]][release-url]
 [![License][license-shield]][license-url]
@@ -56,20 +56,28 @@
 
 ## What Nexus Does
 
-1. **Live hardware monitoring:** Track CPU, per-core load, memory pressure, GPU/VRAM, network throughput, disk I/O, and unprivileged NVMe/SSD SMART health in one native window.
-2. **Safe process control:** Search, sort, inspect, throttle (Efficiency Mode), pin CPU affinity, and find which process locks a file, with double PID-reuse checks and 700 ms hold-to-confirm kills.
-3. **On-demand disk analysis:** Map folders with a squarified treemap, find exact SHA-256 duplicates, and diff saved snapshots without slowing down app startup.
-4. **Time-travel health history:** Click or drag across local SQLite history to see which processes drove past CPU, memory, GPU, disk, or network spikes.
-5. **Customizable workspace & popouts:** Combine 11 UI styles, 23 color themes, 2 layouts (Instrument Console and Bento Studio), composable pages, and transparent `.nexusskin` mini-monitors.
-6. **Terminal & automation ready:** Run the 8-pane `nexus tui`, script via CLI, export CSV or Prometheus metrics, or turn on the read-only local `nexus --mcp` server.
+- **Monitors hardware live:** Tracks CPU, memory, GPU, disk, network, and drive health in one window.
+- **Manages processes safely:** Searches, throttles, pins, and closes apps with double safety checks.
+- **Finds locked files:** Drop a locked file on the window to see what holds it.
+- **Maps disk space:** Visualizes large folders and finds exact duplicate files on demand.
+- **Shows past spikes:** Click any point on the history chart to see what caused it.
+- **Adapts to your workflow:** Runs as a desktop app, terminal UI, CLI, or AI bridge.
+
+### Built-In Modes & Extras
+
+- Desktop app with 11 UI styles and 23 color themes
+- Transparent floating mini-monitors (`.nexusskin`)
+- 8-pane terminal dashboard (`nexus tui`) and scriptable CLI
+- Prometheus and CSV metric export
+- Opt-in read-only MCP server for local AI agents
 
 ## Why Use Nexus
 
-- **Clearer than built-in monitors, lighter than Electron tools:** Activity Monitor and Task Manager hide useful hardware details behind sparse menus, while third-party tools often ship heavy shells or background tracking. Nexus stays fast and native.
-- **Works under a standard account:** Core CPU, memory, GPU, network, storage, process, and standard disk SMART views run without admin prompts.
-- **No bundled kernel drivers:** Ships zero `.sys` or `.kext` drivers, avoiding anti-cheat conflicts and driver signing issues.
-- **Honest sensor readouts:** When a sensor is unsupported, needs an OS permission, or needs a second sample, Nexus labels that state plainly instead of faking zero.
-- **Zero tracking, calm defaults:** Sends no analytics, telemetry, or crash reports. Heavy glass effects, process automation, Windows sensor bridges, remote access, and local AI access stay off until you enable them.
+- **Clearer than built-in tools:** Shows real hardware depth without cluttered menus or heavy web shells.
+- **No admin prompts needed:** Core monitoring, process control, and standard drive health run unprivileged.
+- **No kernel drivers:** Avoids anti-cheat conflicts and driver-signing risks on every OS.
+- **Honest sensor readouts:** Labels unsupported or warming-up sensors plainly instead of showing fake zeros.
+- **Zero tracking, calm defaults:** Sends no telemetry, keeping heavy effects and automation off by default.
 
 ---
 
