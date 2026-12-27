@@ -102,6 +102,8 @@ enum UserEvent {
     SnapshotReady,
     Wake,
     Ipc(IpcCommand),
+    #[cfg(target_os = "macos")]
+    OpenSettings,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     TrayMenu(MenuId),
     AccessKit(WindowId, egui_winit::accesskit_winit::WindowEvent),
@@ -4747,6 +4749,14 @@ impl GuiApp {
         }
     }
 
+    fn open_settings_view(&mut self) {
+        self.command_palette_open = false;
+        self.screensaver_active = false;
+        self.active_view = GuiView::Dest(Destination::Settings);
+        self.platform_cache
+            .ensure_loaded_sync_for_view(self.active_view);
+    }
+
     fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let now = Instant::now();
         let dt_s = now
@@ -4778,11 +4788,15 @@ impl GuiApp {
         let esc_was_free =
             !self.command_palette_open && !self.welcome_tour.open && !self.screensaver_active;
 
-        // Global Keyboard Shortcuts: Cmd/Ctrl+K Command Palette & F12 Screensaver & Escape
+        // Global Keyboard Shortcuts: Cmd/Ctrl+K Command Palette, Cmd/Ctrl+, Settings, F12 Screensaver & Escape
+        let mut open_settings_shortcut = false;
         ui.ctx().input(|inp| {
             if (inp.modifiers.command || inp.modifiers.ctrl) && inp.key_pressed(Key::K) {
                 self.command_palette_open = !self.command_palette_open;
                 self.command_palette_query.clear();
+            }
+            if (inp.modifiers.command || inp.modifiers.ctrl) && inp.key_pressed(Key::Comma) {
+                open_settings_shortcut = true;
             }
             if inp.key_pressed(Key::F12) {
                 self.screensaver_active = !self.screensaver_active;
@@ -4802,6 +4816,9 @@ impl GuiApp {
                 }
             }
         });
+        if open_settings_shortcut {
+            self.open_settings_view();
+        }
 
         // Fullscreen F12 VFD Vector Tunnel Screensaver with 5s honesty & 8s auto-fade HUD
         if self.screensaver_active {
@@ -4844,6 +4861,8 @@ impl GuiApp {
         let active_meta = self.app.theme.active_preset_metadata();
         let active_dark =
             active_meta.is_dark || self.app.theme.display_mode.forces_dark_appearance();
+        // Refresh live OS Reduced Transparency on the UI thread via native AppKit probe.
+        self.app.theme.os_reduced_transparency = crate::theme::os_prefers_reduced_transparency();
         // OS reduced transparency: `glass_active()` goes through
         // `effective_nexusglass_enabled()`, so the saved preference stays untouched.
         let glass_on = self.glass_active();
@@ -15964,6 +15983,12 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                         let _ = reopen_proxy.send_event(UserEvent::Ipc(IpcCommand::ActivateWindow));
                     },
                 ));
+                let settings_proxy = self.event_proxy.clone();
+                nexus_collectors_macos::macos_app::install_macos_settings_handler(Box::new(
+                    move || {
+                        let _ = settings_proxy.send_event(UserEvent::OpenSettings);
+                    },
+                ));
             }
         } else if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             // Reset expired WaitUntil immediately so winit does not spin at 100% CPU
@@ -16197,6 +16222,14 @@ impl ApplicationHandler<UserEvent> for GuiApp {
                     }
                 }
             },
+            #[cfg(target_os = "macos")]
+            UserEvent::OpenSettings => {
+                self.activate_main_window();
+                self.open_settings_view();
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             UserEvent::TrayMenu(menu_id) => {
                 let (open_id, pop_id, gm_id, quit_id, update_id) = match &self.tray {

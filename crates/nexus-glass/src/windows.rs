@@ -815,3 +815,7 @@ fn capture_loop(shared: Arc<Mutex<CaptureShared>>, stop: Arc<AtomicBool>) {
         }
     }
 }
+
+pub(crate) fn os_prefers_reduced_transparency() -> bool {
+    false
+}

@@ -11,6 +11,40 @@ use objc2_foundation::MainThreadMarker;
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 use std::sync::Arc;
 
+/// Queries AppKit's native `NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency`.
+/// Returns `false` if `NSWorkspace` is unavailable or does not respond to the selector.
+pub(crate) fn os_prefers_reduced_transparency() -> bool {
+    let Some(cls) = AnyClass::get("NSWorkspace") else {
+        return false;
+    };
+    // SAFETY: `NSWorkspace.sharedWorkspace` is a documented AppKit singleton and
+    // `accessibilityDisplayShouldReduceTransparency` returns a `BOOL`. Null and
+    // selector checks guard every message send.
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![cls, sharedWorkspace];
+        if workspace.is_null() {
+            return false;
+        }
+        let responds: Bool = msg_send![
+            workspace,
+            respondsToSelector: sel!(accessibilityDisplayShouldReduceTransparency)
+        ];
+        if !responds.as_bool() {
+            return false;
+        }
+        let reduced: Bool = msg_send![workspace, accessibilityDisplayShouldReduceTransparency];
+        reduced.as_bool()
+    }
+}
+
+pub(crate) fn effective_glass_enabled(
+    enabled: bool,
+    material_hint: GlassMaterialHint,
+    reduced_transparency: bool,
+) -> bool {
+    enabled && material_hint != GlassMaterialHint::Opaque && !reduced_transparency
+}
+
 pub(crate) struct PlatformGlassState {
     kind: GlassBackendKind,
     backdrop_view: Option<Retained<NSView>>,
@@ -51,8 +85,12 @@ impl PlatformGlassState {
         config: &GlassConfig,
     ) -> GlassBackendKind {
         let corner_radius = config.effective_radius(corner_radius);
-        // `Opaque` disables vibrancy entirely.
-        let enabled = enabled && config.material_hint != GlassMaterialHint::Opaque;
+        // `Opaque` or OS Reduced Transparency disables vibrancy and swaps to a solid surface.
+        let enabled = effective_glass_enabled(
+            enabled,
+            config.material_hint,
+            os_prefers_reduced_transparency(),
+        );
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
             self.kind = GlassBackendKind::Solid;
             return self.kind;
@@ -195,5 +233,39 @@ impl PlatformGlassState {
         }
 
         self.kind
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_transparency_forces_solid_fallback() {
+        assert!(effective_glass_enabled(
+            true,
+            GlassMaterialHint::Default,
+            false
+        ));
+        assert!(!effective_glass_enabled(
+            true,
+            GlassMaterialHint::Default,
+            true
+        ));
+        assert!(!effective_glass_enabled(
+            true,
+            GlassMaterialHint::Opaque,
+            false
+        ));
+        assert!(!effective_glass_enabled(
+            false,
+            GlassMaterialHint::Sidebar,
+            false
+        ));
+    }
+
+    #[test]
+    fn os_reduced_transparency_probe_succeeds() {
+        let _ = os_prefers_reduced_transparency();
     }
 }

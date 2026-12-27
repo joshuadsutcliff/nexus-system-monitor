@@ -777,30 +777,10 @@ pub fn detect_system_dark_mode() -> bool {
 pub const DEFAULT_NEXUSGLASS_ENABLED: bool = false;
 
 /// Queries whether the OS prefers reduced transparency.
-/// On macOS, checks `defaults read com.apple.universalaccess reduceTransparency` once at startup
-/// via `Command::new("defaults")`, returning `false` on error.
+/// On macOS, reads `NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency`
+/// natively via `nexus_glass` so live Accessibility changes apply without spawning subprocesses.
 pub fn os_prefers_reduced_transparency() -> bool {
-    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| {
-        #[cfg(target_os = "macos")]
-        {
-            std::process::Command::new("defaults")
-                .args(["read", "com.apple.universalaccess", "reduceTransparency"])
-                .output()
-                .map(|o| {
-                    o.status.success()
-                        && matches!(
-                            String::from_utf8_lossy(&o.stdout).trim(),
-                            "1" | "true" | "YES" | "yes"
-                        )
-                })
-                .unwrap_or(false)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
-    })
+    nexus_glass::os_prefers_reduced_transparency()
 }
 
 /// Poll interval for the OS environment probes.
@@ -1257,7 +1237,7 @@ impl ThemeEngine {
         raw_json: &str,
     ) -> Result<ThemePresetMetadata, serde_json::Error> {
         let parsed = ThemePresetMetadata::from_json(raw_json)?;
-        self.nexusglass_enabled = parsed.is_glass_enabled && !self.os_reduced_transparency;
+        self.nexusglass_enabled = parsed.is_glass_enabled;
         self.custom_preset = Some(parsed.clone());
         Ok(parsed)
     }

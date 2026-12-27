@@ -1502,8 +1502,7 @@ pub fn draw_hsv_color_wheel(
                     .clicked()
                 {
                     theme.custom_preset = Some(cp.clone());
-                    theme.nexusglass_enabled =
-                        cp.is_glass_enabled && !theme.os_reduced_transparency;
+                    theme.nexusglass_enabled = cp.is_glass_enabled;
                     state.sync_from_meta(cp);
                     dirty = true;
                 }

@@ -2,6 +2,10 @@ use crate::{BackdropFrame, GlassBackendKind, GlassConfig, GlassMaterialHint};
 use raw_window_handle::WindowHandle;
 use std::sync::Arc;
 
+pub(crate) fn os_prefers_reduced_transparency() -> bool {
+    false
+}
+
 pub(crate) struct PlatformGlassState {
     kind: GlassBackendKind,
 }

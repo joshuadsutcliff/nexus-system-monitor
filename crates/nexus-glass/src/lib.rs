@@ -6,11 +6,25 @@ mod other;
 mod windows;
 
 #[cfg(target_os = "macos")]
-use macos::PlatformGlassState;
+use macos::{
+    PlatformGlassState, os_prefers_reduced_transparency as platform_prefers_reduced_transparency,
+};
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-use other::PlatformGlassState;
+use other::{
+    PlatformGlassState, os_prefers_reduced_transparency as platform_prefers_reduced_transparency,
+};
 #[cfg(target_os = "windows")]
-use windows::PlatformGlassState;
+use windows::{
+    PlatformGlassState, os_prefers_reduced_transparency as platform_prefers_reduced_transparency,
+};
+
+/// Queries the native OS Reduced Transparency accessibility setting.
+///
+/// On macOS this reads `NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency`
+/// directly via AppKit; on other platforms it currently returns `false`.
+pub fn os_prefers_reduced_transparency() -> bool {
+    platform_prefers_reduced_transparency()
+}
 
 /// Active platform backdrop implementation backing a Nexus window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

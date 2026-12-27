@@ -11,8 +11,10 @@ use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSString, ns_string};
 
 static REOPEN_CALLBACK: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+static SETTINGS_CALLBACK: Mutex<Option<Box<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
 type ReopenFn = extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool;
+type MenuActionFn = extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
 
 extern "C" fn handle_application_reopen(
     _this: *mut AnyObject,
@@ -26,6 +28,14 @@ extern "C" fn handle_application_reopen(
         cb();
     }
     Bool::YES
+}
+
+extern "C" fn handle_open_settings(_this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
+    if let Ok(guard) = SETTINGS_CALLBACK.lock()
+        && let Some(cb) = guard.as_ref()
+    {
+        cb();
+    }
 }
 
 fn make_menu_item(
@@ -66,6 +76,14 @@ pub fn install_macos_app_menu() {
         Some(sel!(orderFrontStandardAboutPanel:)),
         empty_key,
         None,
+    );
+    let sep_about = NSMenuItem::separatorItem(mtm);
+    let settings_item = make_menu_item(
+        mtm,
+        ns_string!("Settings..."),
+        Some(sel!(nexusOpenSettings:)),
+        ns_string!(","),
+        Some(NSEventModifierFlags::NSEventModifierFlagCommand),
     );
     let sep_top = NSMenuItem::separatorItem(mtm);
 
@@ -108,6 +126,8 @@ pub fn install_macos_app_menu() {
     );
 
     app_menu.addItem(&about_item);
+    app_menu.addItem(&sep_about);
+    app_menu.addItem(&settings_item);
     app_menu.addItem(&sep_top);
     app_menu.addItem(&services_item);
     app_menu.addItem(&sep_mid);
@@ -164,6 +184,61 @@ pub fn install_macos_reopen_handler(on_reopen: Box<dyn Fn() + Send + Sync + 'sta
             // and `cls` is `WinitApplicationDelegate` retrieved on the main thread.
             unsafe {
                 let imp: Imp = mem::transmute::<ReopenFn, Imp>(handle_application_reopen);
+                let _ = ffi::class_addMethod(
+                    (cls as *const AnyClass)
+                        .cast_mut()
+                        .cast::<ffi::objc_class>(),
+                    sel.as_ptr(),
+                    Some(imp),
+                    c_types.as_ptr(),
+                );
+            }
+        }
+    }
+
+    // Refresh AppKit's cached delegate selector flags while keeping `delegate` strongly retained.
+    app.setDelegate(None);
+    app.setDelegate(Some(&*delegate));
+}
+
+/// Registers `nexusOpenSettings:` on `winit`'s `WinitApplicationDelegate` class so the native
+/// macOS App menu `Settings...` (`Cmd+,`) item invokes `on_settings`.
+pub fn install_macos_settings_handler(on_settings: Box<dyn Fn() + Send + Sync + 'static>) {
+    if let Ok(mut guard) = SETTINGS_CALLBACK.lock() {
+        *guard = Some(on_settings);
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: `app` is the shared `NSApplication` on the main thread, and `delegate` is retained immediately.
+    let Some(delegate) = (unsafe { app.delegate() }) else {
+        return;
+    };
+
+    let sel = sel!(nexusOpenSettings:);
+    // SAFETY: `delegate` is a valid Objective-C object conforming to `NSApplicationDelegate`,
+    // so querying `-class` and `-respondsToSelector:` on the main thread is valid.
+    let (cls, already_responds): (&AnyClass, Bool) = unsafe {
+        (
+            msg_send![&*delegate, class],
+            msg_send![&*delegate, respondsToSelector: sel],
+        )
+    };
+    if !already_responds.as_bool() {
+        let encoding = format!(
+            "v{}{}{}",
+            <*mut AnyObject>::ENCODING,
+            Sel::ENCODING,
+            <*mut AnyObject>::ENCODING,
+        );
+        if let Ok(c_types) = CString::new(encoding) {
+            // SAFETY: `handle_open_settings` matches the Objective-C signature
+            // `-(void)nexusOpenSettings:(id)sender`, and `cls` is `WinitApplicationDelegate`
+            // retrieved on the main thread.
+            unsafe {
+                let imp: Imp = mem::transmute::<MenuActionFn, Imp>(handle_open_settings);
                 let _ = ffi::class_addMethod(
                     (cls as *const AnyClass)
                         .cast_mut()
