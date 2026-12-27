@@ -85,12 +85,6 @@ impl PlatformGlassState {
         config: &GlassConfig,
     ) -> GlassBackendKind {
         let corner_radius = config.effective_radius(corner_radius);
-        // `Opaque` or OS Reduced Transparency disables vibrancy and swaps to a solid surface.
-        let enabled = effective_glass_enabled(
-            enabled,
-            config.material_hint,
-            os_prefers_reduced_transparency(),
-        );
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
             self.kind = GlassBackendKind::Solid;
             return self.kind;
@@ -98,6 +92,12 @@ impl PlatformGlassState {
         let Some(mtm) = MainThreadMarker::new() else {
             return self.kind;
         };
+        // `Opaque` or OS Reduced Transparency disables vibrancy and swaps to a solid surface.
+        let enabled = effective_glass_enabled(
+            enabled,
+            config.material_hint,
+            os_prefers_reduced_transparency(),
+        );
 
         // SAFETY: `appkit.ns_view` is a valid non-null `NSView` pointer for the duration of
         // `WindowHandle<'_>` borrow on the AppKit main thread.
