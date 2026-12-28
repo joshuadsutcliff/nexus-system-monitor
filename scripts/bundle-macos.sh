@@ -78,6 +78,9 @@ cat > "${CONTENTS_DIR}/Info.plist" << EOF
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <!-- Opt into below-notch safe-area compatibility mode until explicit safeAreaInsets layout support is added. -->
+    <key>NSPrefersDisplaySafeAreaCompatibilityMode</key>
+    <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSRequiresAquaSystemAppearance</key>

@@ -1539,7 +1539,7 @@ fn sidebar_nav_row(
     row: SidebarRowStyle<'_>,
 ) -> egui::Response {
     let is_dark = ui.visuals().dark_mode;
-    let h = if row.rail { 32.0 } else { 30.0 };
+    let h = if row.rail { 32.0 } else { 26.5 };
     let w = ui.available_width().max(28.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -4974,11 +4974,16 @@ impl GuiApp {
                 crate::theme::glass_washes(is_dark, self.app.theme.nexusglass_surface_wash);
             let (win_alpha, card_alpha) = if glass_on {
                 let raw_win = (win_wash * 255.0).round().clamp(0.0, 255.0) as u8;
-                let raw_card = (card_wash * 255.0).round().clamp(0.0, 255.0) as u8;
-                // Keep vibrancy on the sidebar/backdrop while keeping content cards calm and readable.
-                let min_card = if is_dark { 222 } else { 236 };
+                let card_alpha = if self.app.theme.ui_style == crate::style::UiStyle::ModernGlass {
+                    255
+                } else {
+                    let raw_card = (card_wash * 255.0).round().clamp(0.0, 255.0) as u8;
+                    // Keep vibrancy on the sidebar/backdrop while keeping content cards calm and readable.
+                    let min_card = if is_dark { 222 } else { 236 };
+                    raw_card.max(min_card)
+                };
                 // Luminance floor: never let the window surface drop below the wallpaper floor.
-                (raw_win.max(opacity_floor_q), raw_card.max(min_card))
+                (raw_win.max(opacity_floor_q), card_alpha)
             } else {
                 (255, 255)
             };
@@ -5602,7 +5607,12 @@ impl GuiApp {
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(win_bg)
-                    .inner_margin(egui::Margin::symmetric(SPACE_MD as i8, SPACE_XS as i8)),
+                    .inner_margin(egui::Margin {
+                        left: SPACE_MD as i8,
+                        right: SPACE_MD as i8,
+                        top: SPACE_XS as i8,
+                        bottom: SPACE_SM as i8,
+                    }),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -5743,7 +5753,7 @@ impl GuiApp {
                             left: 0,
                             right: 0,
                             top: SPACE_SM as i8,
-                            bottom: 0,
+                            bottom: if floating { 0 } else { SPACE_SM as i8 },
                         },
                     ))
                     .show(ui, |ui| {
@@ -5806,7 +5816,7 @@ impl GuiApp {
                                 }
                             } else {
                                 if sec_idx > 0 {
-                                    ui.add_space(SPACE_MD);
+                                    ui.add_space(SPACE_SM);
                                 }
                                 sidebar_section_title(ui, section_title);
                             }
@@ -5846,7 +5856,7 @@ impl GuiApp {
                                 }
                             }
                         }
-                        ui.add_space(SPACE_MD);
+                        ui.add_space(SPACE_XS);
                     });
             });
         self.sidebar_last_rect = Some(sidebar_resp.response.rect);

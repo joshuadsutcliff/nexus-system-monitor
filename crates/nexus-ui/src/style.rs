@@ -1166,8 +1166,12 @@ pub fn resolve_surface_tokens(
         condition_surface(window, surf_alpha(0.0), pole, SURFACE_TARGET);
     let (sidebar_fill, sidebar_alpha) =
         condition_surface(sidebar, surf_alpha(-0.04), pole, SURFACE_TARGET);
-    let (card_fill, card_alpha) =
-        condition_surface(surface, surf_alpha(0.04), pole, SURFACE_TARGET);
+    let card_base_alpha = if style == UiStyle::ModernGlass {
+        1.0
+    } else {
+        surf_alpha(0.04)
+    };
+    let (card_fill, card_alpha) = condition_surface(surface, card_base_alpha, pole, SURFACE_TARGET);
     let (toolbar_fill, toolbar_alpha) =
         condition_surface(toolbar, surf_alpha(-0.02), pole, SURFACE_TARGET);
     let (elevated_fill, elevated_alpha) =
@@ -1474,6 +1478,24 @@ mod tests {
             EnvFlags::default(),
         );
         assert!(t.glass_enabled);
+    }
+
+    #[test]
+    fn modern_glass_cards_are_opaque_while_floating_chrome_stays_translucent() {
+        let mut meta = CrystalGlassPreset::NexusDefault.metadata();
+        meta.is_glass_enabled = true;
+        let t = resolve_surface_tokens(
+            UiStyle::ModernGlass,
+            &meta,
+            DisplayMode::Color,
+            1.0,
+            EnvFlags::default(),
+        );
+        assert!(t.glass_enabled);
+        assert_eq!(t.card_alpha, 1.0);
+        assert!(t.sidebar_alpha < 1.0);
+        assert!(t.window_alpha < 1.0);
+        assert!(t.toolbar_alpha < 1.0);
     }
 
     #[test]
