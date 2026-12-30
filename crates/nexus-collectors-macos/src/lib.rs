@@ -1987,7 +1987,7 @@ mod tests {
     use nexus_core::ValueState;
 
     #[test]
-    fn live_sigmamini_collection_produces_coherent_snapshot() {
+    fn live_macos_collection_produces_coherent_snapshot() {
         let collector = MacCollector::new();
         let snap1 = collector.collect();
         assert_eq!(snap1.first_coherence_fault(), None);

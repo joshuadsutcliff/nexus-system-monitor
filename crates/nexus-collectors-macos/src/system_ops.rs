@@ -1646,7 +1646,7 @@ pub fn scan_wifi() -> WirelessScanReport {
     }
 }
 
-/// Detects the primary local IPv4 subnet CIDR (e.g. `10.0.0.0/24`).
+/// Detects the primary local IPv4 subnet CIDR (e.g. `192.0.2.0/24`).
 pub fn detect_local_subnet() -> String {
     #[cfg(target_os = "macos")]
     if let Ok(out) = Command::new("/sbin/ifconfig")
@@ -2013,7 +2013,7 @@ pub fn parse_macos_arp_output(
 ) -> HashMap<String, (Option<CompactString>, Option<CompactString>)> {
     let mut map = HashMap::new();
     for line in arp_out.lines() {
-        // Format: ? (10.0.0.1) at 74:83:c2:b:15:a1 on en0 ifscope [ethernet]
+        // Format: ? (192.0.2.1) at 02:00:00:00:00:01 on en0 ifscope [ethernet]
         let Some((lp, rp)) = line.find('(').zip(line.find(')')) else {
             continue;
         };
@@ -5435,7 +5435,7 @@ mod tests {
 Active Internet connections (including servers)
 Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)      rxbytes   txbytes  rhiwat  shiwat  process:pid  state options gencnt flags flags1 usecnt rtncnt fltrs
 tcp4       0      0  127.0.0.1.9182         *.*                    LISTEN            0         0  131072  131072  nexus:4200      0001  0000    1234  0000  0000   1      0      0000
-tcp46      0      0  *.8080                 *.*                    LISTEN            0         0  131072  131072  Obsidian Helper:900 0001 0000 1235 0000 0000 1 0 0000
+tcp46      0      0  *.8080                 *.*                    LISTEN            0         0  131072  131072  NotesApp Helper:900 0001 0000 1235 0000 0000 1 0 0000
 udp4       0      0  *.5353                 *.*                                      0         0  786896    9216  mDNSResponder:222 0000 0000 1236 0000 0000 1 0 0000
 ";
         let tcp4 = parse_macos_netstat_output(sample, ConnectionProtocol::Tcp4);
@@ -5506,8 +5506,8 @@ udp4       0      0  *.5353                 *.*                                 
         <nmaprun>
           <host>
             <status state="up"/>
-            <address addr="10.0.0.1" addrtype="ipv4"/>
-            <address addr="AA:BB:CC:DD:EE:FF" addrtype="mac" vendor="Ubiquiti"/>
+            <address addr="192.0.2.1" addrtype="ipv4"/>
+            <address addr="02:00:00:00:00:01" addrtype="mac" vendor="RouterVendor"/>
             <hostnames><hostname name="router.lan" type="PTR"/></hostnames>
             <ports><port protocol="tcp" portid="443"><state state="open"/><service name="https" product="nginx"/></port></ports>
             <times srtt="1200"/>
@@ -5515,7 +5515,7 @@ udp4       0      0  *.5353                 *.*                                 
         </nmaprun>"#;
         let lan = parse_nmap_xml(xml, 100, 1_000, SourceId(1));
         assert_eq!(lan.hosts.len(), 1);
-        assert_eq!(lan.hosts[0].ip.as_str(), "10.0.0.1");
+        assert_eq!(lan.hosts[0].ip.as_str(), "192.0.2.1");
         assert_eq!(lan.hosts[0].open_ports[0].port, 443);
         assert_eq!(lan.hosts[0].latency_ms.format_with_unit(1, "ms"), "1.2 ms");
 
@@ -5542,29 +5542,29 @@ udp4       0      0  *.5353                 *.*                                 
         assert!(!disabled.contains("com.apple.foo"));
         assert!(disabled.contains("com.example.bar"));
 
-        let ifconfig_sample = "lo0: flags=8049<UP,LOOPBACK,RUNNING>\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST,SMART,RUNNING>\n\tinet 10.0.0.40 netmask 0xffffff00 broadcast 10.0.0.255\n";
+        let ifconfig_sample = "lo0: flags=8049<UP,LOOPBACK,RUNNING>\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST,SMART,RUNNING>\n\tinet 192.0.2.40 netmask 0xffffff00 broadcast 192.0.2.255\n";
         let subnet = parse_ifconfig_primary_subnet(ifconfig_sample);
-        assert_eq!(subnet.as_deref(), Some("10.0.0.0/24"));
+        assert_eq!(subnet.as_deref(), Some("192.0.2.0/24"));
         assert_eq!(
             parse_ifconfig_primary_ip(ifconfig_sample).as_deref(),
-            Some("10.0.0.40")
+            Some("192.0.2.40")
         );
 
         let arp_sample = "\
-? (10.0.0.0) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]
-? (10.0.0.1) at 74:83:c2:b:15:a1 on en0 ifscope [ethernet]
-? (10.0.0.3) at (incomplete) on en0 ifscope [ethernet]
-? (10.0.0.10) at 0:11:32:86:ca:a4 on en0 ifscope [ethernet]
+? (192.0.2.0) at ff:ff:ff:ff:ff:ff on en0 ifscope [ethernet]
+? (192.0.2.1) at 02:00:00:00:00:01 on en0 ifscope [ethernet]
+? (192.0.2.3) at (incomplete) on en0 ifscope [ethernet]
+? (192.0.2.10) at 02:00:00:00:00:0a on en0 ifscope [ethernet]
 ? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]
 ";
         let arp = parse_macos_arp_output(arp_sample);
         assert_eq!(arp.len(), 2);
         assert_eq!(
-            arp.get("10.0.0.1").and_then(|v| v.1.as_deref()),
-            Some("74:83:c2:b:15:a1")
+            arp.get("192.0.2.1").and_then(|v| v.1.as_deref()),
+            Some("02:00:00:00:00:01")
         );
-        assert!(!arp.contains_key("10.0.0.0"));
-        assert!(!arp.contains_key("10.0.0.3"));
+        assert!(!arp.contains_key("192.0.2.0"));
+        assert!(!arp.contains_key("192.0.2.3"));
         assert!(!arp.contains_key("224.0.0.251"));
     }
 
@@ -5677,8 +5677,8 @@ Active Connections
         let sample = "\
 p1234\n\
 cCode Helper (Renderer)\n\
-n/Users/josh/My Project/file with spaces (1).lock\n\
-n/Users/josh/My Project/sub dir/data & log.sqlite\n\
+n/Users/demo/My Project/file with spaces (1).lock\n\
+n/Users/demo/My Project/sub dir/data & log.sqlite\n\
 p5678\n\
 cdaemon-worker\n\
 n/tmp/app [v2].sock\n\
@@ -5690,7 +5690,7 @@ n/tmp/app [v2].sock\n\
             (
                 1234,
                 "Code Helper (Renderer)".to_string(),
-                "/Users/josh/My Project/file with spaces (1).lock".to_string()
+                "/Users/demo/My Project/file with spaces (1).lock".to_string()
             )
         );
         assert_eq!(
@@ -5698,7 +5698,7 @@ n/tmp/app [v2].sock\n\
             (
                 1234,
                 "Code Helper (Renderer)".to_string(),
-                "/Users/josh/My Project/sub dir/data & log.sqlite".to_string()
+                "/Users/demo/My Project/sub dir/data & log.sqlite".to_string()
             )
         );
         assert_eq!(

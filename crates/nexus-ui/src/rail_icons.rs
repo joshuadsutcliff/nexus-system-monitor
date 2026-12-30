@@ -1,6 +1,7 @@
 //! Minimal vector icons for the collapsed sidebar rail, drawn with `egui::Painter` primitives.
 //! Every icon uses a uniform 1.5 px stroke inside an 18 px box centered on the rail button.
 
+use crate::views::{Destination, GuiView};
 use egui::{Color32, Painter, Pos2, Rect, Stroke};
 
 /// Icon box edge in points.
@@ -9,7 +10,7 @@ const BOX: f32 = 18.0;
 const STROKE_W: f32 = 1.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RailIcon {
+pub(crate) enum RailIcon {
     Dashboard,
     Performance,
     SystemInfo,
@@ -28,37 +29,37 @@ pub(super) enum RailIcon {
     Benchmarks,
     Honesty,
     Settings,
-    /// Generic page glyph for custom pages and unknown titles.
+    /// Generic page glyph for custom user pages.
     Page,
 }
 
-/// Maps a sidebar row title to its icon. Unknown titles (custom pages) get `Page`.
-pub(super) fn rail_icon_for(title: &str) -> RailIcon {
-    match title {
-        "Dashboard" | "Summary" => RailIcon::Dashboard,
-        "Performance" => RailIcon::Performance,
-        "System Info" => RailIcon::SystemInfo,
-        "Processes" => RailIcon::Processes,
-        "Installed Apps" => RailIcon::InstalledApps,
-        "Services" => RailIcon::Services,
-        "Startup Apps" => RailIcon::Startup,
-        "Users" => RailIcon::Users,
-        "Disk Space" => RailIcon::DiskSpace,
-        "Connections" => RailIcon::Connections,
-        "Wireless & LAN Radar" => RailIcon::Wireless,
-        "Apple Silicon" | "SoC & Thermals" => RailIcon::Chip,
-        "Power & Freq" => RailIcon::Power,
-        "Drivers" => RailIcon::Drivers,
-        "Flight Recorder" => RailIcon::FlightRecorder,
-        "Benchmarks" => RailIcon::Benchmarks,
-        "Honesty & Provenance" => RailIcon::Honesty,
-        "Settings" => RailIcon::Settings,
-        _ => RailIcon::Page,
+/// Maps a built-in [`GuiView`] exhaustively to its vector rail icon without relying on
+/// localized or mutable English title strings. Custom user pages use [`RailIcon::Page`].
+pub(crate) const fn rail_icon_for_view(view: GuiView) -> RailIcon {
+    match view {
+        GuiView::Dest(Destination::Summary) => RailIcon::Dashboard,
+        GuiView::Dest(Destination::Performance) => RailIcon::Performance,
+        GuiView::Dest(Destination::SystemInfo) => RailIcon::SystemInfo,
+        GuiView::Dest(Destination::Processes) => RailIcon::Processes,
+        GuiView::Dest(Destination::InstalledApps) => RailIcon::InstalledApps,
+        GuiView::Dest(Destination::Services) => RailIcon::Services,
+        GuiView::Dest(Destination::Startup) => RailIcon::Startup,
+        GuiView::Dest(Destination::Users) => RailIcon::Users,
+        GuiView::Dest(Destination::DiskSpace) => RailIcon::DiskSpace,
+        GuiView::Dest(Destination::Connections) => RailIcon::Connections,
+        GuiView::WirelessRadar => RailIcon::Wireless,
+        GuiView::Dest(Destination::AppleSilicon) => RailIcon::Chip,
+        GuiView::Dest(Destination::PowerAndFreq) => RailIcon::Power,
+        GuiView::Dest(Destination::Drivers) => RailIcon::Drivers,
+        GuiView::Dest(Destination::FlightRecorder) => RailIcon::FlightRecorder,
+        GuiView::Dest(Destination::Benchmarks) => RailIcon::Benchmarks,
+        GuiView::Honesty => RailIcon::Honesty,
+        GuiView::Dest(Destination::Settings) => RailIcon::Settings,
     }
 }
 
 /// Paints `icon` centered at `center` in `color`.
-pub(super) fn paint_rail_icon(painter: &Painter, icon: RailIcon, center: Pos2, color: Color32) {
+pub(crate) fn paint_rail_icon(painter: &Painter, icon: RailIcon, center: Pos2, color: Color32) {
     let st = Stroke::new(STROKE_W, color);
     let h = BOX / 2.0 - STROKE_W / 2.0; // half extent of drawable area (8.25)
     let p = |x: f32, y: f32| Pos2::new(center.x + x, center.y + y);
@@ -245,20 +246,22 @@ mod tests {
     use crate::views::Destination;
 
     #[test]
-    fn every_sidebar_title_has_distinct_non_fallback_icon() {
+    fn every_sidebar_view_and_settings_has_distinct_non_page_icon() {
         let mut seen = Vec::new();
-        let mut titles: Vec<&str> = crate::desktop_views::GuiView::SIDEBAR_SECTIONS
-            .iter()
-            .flat_map(|(_, views)| views.iter().map(|v| v.title()))
-            .collect();
-        titles.push(crate::desktop_views::GuiView::Dest(Destination::Settings).title());
-        for t in titles {
-            let icon = rail_icon_for(t);
-            assert_ne!(icon, RailIcon::Page, "{t} fell back");
-            assert!(!seen.contains(&icon), "{t} reuses an icon");
+        let mut views: Vec<GuiView> = GuiView::ALL_SIDEBAR.to_vec();
+        views.push(GuiView::Dest(Destination::Settings));
+        for view in views {
+            let icon = rail_icon_for_view(view);
+            assert_ne!(icon, RailIcon::Page, "{view:?} fell back to Page");
+            assert!(!seen.contains(&icon), "{view:?} reuses icon {icon:?}");
             seen.push(icon);
         }
-        assert_eq!(rail_icon_for("My custom page"), RailIcon::Page);
+        assert_eq!(seen.len(), GuiView::ALL_SIDEBAR.len() + 1);
+        for (_, section_views) in GuiView::SIDEBAR_SECTIONS {
+            for &view in section_views {
+                assert_ne!(rail_icon_for_view(view), RailIcon::Page);
+            }
+        }
     }
 
     #[test]

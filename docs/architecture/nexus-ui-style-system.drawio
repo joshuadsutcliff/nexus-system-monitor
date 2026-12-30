@@ -7,56 +7,56 @@
         <mxCell id="1" parent="0" />
 
         <!-- Title Banner -->
-        <mxCell id="title" value="&lt;b&gt;Nexus System Monitor: UiStyle x Theme, nexus-glass, AccessKit &amp;amp; Layout Architecture&lt;/b&gt;&#xa;Phase 1 Proposal (v0.13.0 -&amp;gt; Next) · 11 Orthogonal Visual Styles x 23 Color Themes · Strict #![forbid(unsafe_code)] Quarantine · WCAG 2.2 AA &amp;gt;= 4.5:1" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0f172a;strokeColor=#334155;fontColor=#f8fafc;fontSize=14;align=left;spacingLeft=20;verticalAlign=middle;" vertex="1" parent="1">
+        <mxCell id="title" value="&lt;b&gt;Nexus System Monitor: 13-Style StyleManifest, ShellArchetype, WidgetKit &amp;amp; nexus-glass Architecture&lt;/b&gt;&#xa;Phases 0-7 Studio UI/UX · 13 Visual Styles x 23 Color Themes (299 WCAG 2.2 AA Pairs &amp;gt;= 4.5:1) · 5 Shell Archetypes · #![forbid(unsafe_code)] Quarantine" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0f172a;strokeColor=#334155;fontColor=#f8fafc;fontSize=14;align=left;spacingLeft=20;verticalAlign=middle;" vertex="1" parent="1">
           <mxGeometry x="40" y="20" width="1720" height="60" as="geometry" />
         </mxCell>
 
         <!-- Boundary Container A: Safe Rust UI Crate -->
-        <mxCell id="crate_ui" value="crates/nexus-ui  [ #![forbid(unsafe_code)]  ·  Pure Rust egui 0.37 + wgpu 30 ]" style="swimlane;startSize=30;rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fafc;strokeColor=#3b82f6;strokeWidth=2;fontColor=#1e3a8a;fontStyle=1;fontSize=12;container=1;pointerEvents=0;collapsible=0;" vertex="1" parent="1">
+        <mxCell id="crate_ui" value="crates/nexus-ui  [ #![forbid(unsafe_code)]  ·  Pure Rust egui + wgpu  ·  Modular shell/ + widgets/ + views/ ]" style="swimlane;startSize=30;rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fafc;strokeColor=#3b82f6;strokeWidth=2;fontColor=#1e3a8a;fontStyle=1;fontSize=12;container=1;pointerEvents=0;collapsible=0;" vertex="1" parent="1">
           <mxGeometry x="40" y="100" width="1160" height="700" as="geometry" />
         </mxCell>
 
         <!-- Row 1: Inputs & Persistence -->
-        <mxCell id="prefs" value="&lt;b&gt;UserPreferences (v7)&lt;/b&gt;&#xa;prefs.rs · additive serde default&#xa;ui_style: UiStyle (ModernGlass)&#xa;instrument_style override&#xa;400 ms debounce (prefs_dirty_at)&#xa;atomic tmp + sync_all + rename" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1e293b;fontSize=11;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="40" y="60" width="230" height="120" as="geometry" />
+        <mxCell id="prefs" value="&lt;b&gt;UserPreferences (v7)&lt;/b&gt;&#xa;prefs.rs · additive serde default&#xa;Host-OS auto-match on first launch&#xa;  (macOS 27 / Win 11 / KDE 6.8)&#xa;400 ms debounce + atomic save&#xa;SIL OFL 1.1 fonts (Inter/JB/Michroma/Silkscreen)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="40" y="60" width="240" height="120" as="geometry" />
         </mxCell>
 
-        <mxCell id="uistyle" value="&lt;b&gt;UiStyle (11 Presets)&lt;/b&gt;&#xa;data-driven StyleSpec tokens:&#xa;• Modern: ModernGlass, macOS,&#xa;  KDE Plasma, Windows 11&#xa;• Classic: Win 7, Vista, XP&#xa;• Aesthetic: Retro, Futuristic,&#xa;  Minimalist, Fancy" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#1e293b;fontSize=11;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="310" y="60" width="250" height="120" as="geometry" />
+        <mxCell id="uistyle" value="&lt;b&gt;StyleManifest + StyleSpec (13)&lt;/b&gt;&#xa;style.rs · 5 ShellArchetypes&#xa;• Tier-1 Anchors: macOS 27, Win 11,&#xa;  KDE Plasma 6.8, Nexus Modern&#xa;• Tier-2 (9): Win 7, Vista, Minimalist,&#xa;  Retro, SteamOS, JARVIS, Anime,&#xa;  Sakura, SteamPunk" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="310" y="60" width="260" height="120" as="geometry" />
         </mxCell>
 
-        <mxCell id="themes" value="&lt;b&gt;CrystalGlassPreset (23)&lt;/b&gt;&#xa;theme.rs · ThemePresetMetadata&#xa;20 built-in + 3 KDE schemes&#xa;(BreezeDark/Light, System)&#xa;+ Custom HSV / JSON presets&#xa;Supplies hue ramp &amp;amp; text_accent" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#1e293b;fontSize=11;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
+        <mxCell id="themes" value="&lt;b&gt;CrystalGlassPreset (23)&lt;/b&gt;&#xa;theme.rs · ThemePresetMetadata&#xa;20 built-in + 3 KDE schemes&#xa;(BreezeDark/Light, System)&#xa;+ Custom HSV / JSON presets&#xa;Supplies hue ramp &amp;amp; text_accent" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
           <mxGeometry x="600" y="60" width="250" height="120" as="geometry" />
         </mxCell>
 
-        <mxCell id="env" value="&lt;b&gt;EnvFlags (OS &amp;amp; Power)&lt;/b&gt;&#xa;os_dark_mode()&#xa;os_prefers_reduced_motion()&#xa;os_prefers_reduced_transparency()&#xa;WallpaperLuminanceAnalyzer&#xa;  current_opacity_floor [0.50..0.87]&#xa;AC (60 fps) vs Battery (30 fps)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#1e293b;fontSize=11;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="890" y="60" width="230" height="120" as="geometry" />
+        <mxCell id="env" value="&lt;b&gt;EnvFlags (OS &amp;amp; Power)&lt;/b&gt;&#xa;os_dark_mode()&#xa;os_prefers_reduced_motion()&#xa;os_prefers_reduced_transparency()&#xa;WallpaperLuminanceAnalyzer&#xa;0 Hz idle settle across 13 styles&#xa;AC (60 fps) vs Battery (30 fps)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="880" y="60" width="240" height="120" as="geometry" />
         </mxCell>
 
-        <!-- Row 2: Resolution Pipeline & Painters -->
-        <mxCell id="resolver" value="&lt;b&gt;resolve_surface_tokens(StyleSpec, Theme, EnvFlags)&lt;/b&gt;&#xa;• Orthogonal merge: Theme owns hue ramp; StyleSpec owns radii, bevels, glass, motion, type&#xa;• WCAG 2.2 AA Solver: guarantees &amp;gt;= 4.5:1 across all 11 x 23 = 253 pairs &amp;amp; glass wash floors&#xa;• Applies meta.text_accent_srgb for text/pills + floors win_alpha &amp;amp; sidebar_alpha&#xa;• Nested radius math: R_inner = max(0, R_outer - pad)&#xa;• Reduced motion: animation_time = 0.0, snaps switches/odometers, freezes scanlines" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e2e8f0;strokeColor=#475569;strokeWidth=1.5;fontColor=#0f172a;fontSize=11;align=left;spacingLeft=12;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="140" y="230" width="520" height="130" as="geometry" />
+        <!-- Row 2: Resolution Pipeline & Painters / WidgetKit -->
+        <mxCell id="resolver" value="&lt;b&gt;resolve_surface_tokens(StyleSpec, Theme, EnvFlags)&lt;/b&gt;&#xa;• Orthogonal merge: Theme owns hue ramp; StyleManifest + StyleSpec own chrome, gauges, motion, type&#xa;• WCAG 2.2 AA Solver: guarantees &amp;gt;= 4.5:1 muted floor across all 13 x 23 = 299 pairs&#xa;• Ergonomics floors: 14 px body, 12 px caption, 24 px compact row height, 2.0 px focus ring&#xa;• Nested radius math: R_inner = max(0, R_outer - pad) · GlassPreference::Opaque enforcement&#xa;• Reduced motion: snaps springs/odometers and freezes ambient accents to 0 Hz idle" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e2e8f0;strokeColor=#475569;strokeWidth=1.5;fontColor=#0f172a;fontSize=10.5;align=left;spacingLeft=12;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="80" y="230" width="560" height="130" as="geometry" />
         </mxCell>
 
-        <mxCell id="painters" value="&lt;b&gt;StylePainters (liquid.rs + Chrome)&lt;/b&gt;&#xa;• liquid_toggle (single Tab stop, squash)&#xa;• liquid_slider &amp;amp; style-aware tabs/cards&#xa;• Live meters (Modern/VFD/Gloss/HUD)&#xa;• 2.0 px focus ring on resp.has_focus()&#xa;• &amp;gt;= 24x24 hit targets · 700 ms hold-to-kill&#xa;• Critically damped springs (no bounce)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e2e8f0;strokeColor=#475569;strokeWidth=1.5;fontColor=#0f172a;fontSize=11;align=left;spacingLeft=12;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="740" y="230" width="380" height="130" as="geometry" />
+        <mxCell id="painters" value="&lt;b&gt;SurfacePainter &amp;amp; WidgetKit (widgets/)&lt;/b&gt;&#xa;• style_painters.rs: 13 CardChrome treatments,&#xa;  AmbientChromeAccent, NavIndicatorStyle&#xa;• widgets/kit.rs: 8 style-driven primitives&#xa;  (AnalogDial, ArcRing, SegmentedVfd, GlossBar)&#xa;• liquid.rs + widgets/motion.rs: critically damped&#xa;  springs (zero bounce) &amp;amp; 700 ms hold-to-kill" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e2e8f0;strokeColor=#475569;strokeWidth=1.5;fontColor=#0f172a;fontSize=10.5;align=left;spacingLeft=12;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="690" y="230" width="430" height="130" as="geometry" />
         </mxCell>
 
-        <!-- Row 3: App Shell, Views, Settings, Modals -->
-        <mxCell id="shell" value="&lt;b&gt;Frameless App Shell&lt;/b&gt;&#xa;Top unified toolbar (win_bg)&#xa;• macOS traffic-light inset&#xa;• Title + health dot + Cmd+K&#xa;&#xa;Sidebar (Floating / Expanding)&#xa;• Overview&#xa;• Apps &amp;amp; processes&#xa;• Storage &amp;amp; network&#xa;• Hardware &amp;amp; pro tools&#xa;• Optical row highlight bleed&#xa;• Pinned Settings footer" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontColor=#1e293b;fontSize=11;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="40" y="440" width="250" height="200" as="geometry" />
+        <!-- Row 3: Modular shell/, views/, settings, modals -->
+        <mxCell id="shell" value="&lt;b&gt;Modular Shell (shell/)&lt;/b&gt;&#xa;5 ShellArchetypes (archetypes.rs):&#xa;• FloatingSidebar (macOS 27, Nexus, Sakura)&#xa;• DockedSidebar (Win11, KDE, Win7, Vista, Min)&#xa;• TopConsoleNav (SteamOS, JARVIS)&#xa;• HardwareRack (Retro, SteamPunk)&#xa;• AngledDeck (Anime)&#xa;chrome.rs · slideover.rs · popout.rs&#xa;command_palette.rs · gpu_passes.rs" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="40" y="430" width="260" height="210" as="geometry" />
         </mxCell>
 
-        <mxCell id="views" value="&lt;b&gt;Core Telemetry Views&lt;/b&gt;&#xa;• Dashboard (KPI strip, dominant&#xa;  chart, ranked procs, mem bar)&#xa;• Processes (Inspect primary,&#xa;  max 3 inline actions, overflow,&#xa;  700 ms hold-to-confirm kill)&#xa;• Performance &amp;amp; System Info&#xa;• Disk Space &amp;amp; Connections&#xa;• Wireless/LAN Radar&#xa;• Apple Silicon &amp;amp; Power/Freq&#xa;• Flight Recorder &amp;amp; Benchmarks" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontColor=#1e293b;fontSize=11;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="320" y="440" width="260" height="200" as="geometry" />
+        <mxCell id="views" value="&lt;b&gt;Modular Views (views/)&lt;/b&gt;&#xa;• DashboardBlueprint (unified slot grid&#xa;  + opt-in Custom Pages under sidebar)&#xa;• Processes (single-row toolbar + slideover)&#xa;• Network Radar (dotted-canvas latency rings)&#xa;• Sensors · Power (60/40) · Performance&#xa;• Activity Recorder (stacked tracks)&#xa;• Data Accuracy · Disk Space · System Info&#xa;• redact.rs (--screenshot-redact allowlist)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="325" y="430" width="275" height="210" as="geometry" />
         </mxCell>
 
-        <mxCell id="settings" value="&lt;b&gt;Two-Column Liquid Settings&lt;/b&gt;&#xa;• Search bar + category rail&#xa;  (single-rail ergonomic focus)&#xa;• Visual 11-Style Live Picker&#xa;  (grouped Modern / Classic /&#xa;  Aesthetic preview cards)&#xa;• 23-Theme swatch dropdown&#xa;• &amp;quot;Reset to defaults&amp;quot; on ALL cards&#xa;• Glass sliders, Popout, Alerts,&#xa;  Automation, Remote &amp;amp; AI MCP&#xa;• Live-apply frame 0 + debounce" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontColor=#1e293b;fontSize=11;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="610" y="440" width="270" height="200" as="geometry" />
+        <mxCell id="settings" value="&lt;b&gt;Settings &amp;amp; Frosted Live Preview&lt;/b&gt;&#xa;settings_views.rs · views/settings_cards.rs&#xa;• Search bar + segmented tabs&#xa;• 13-Style Picker (Modern / Classic / Custom)&#xa;• Frosted Live Preview glass card&#xa;• 23-Theme swatch picker + HSV studio&#xa;• &amp;quot;Reset to defaults&amp;quot; on all tunable cards&#xa;• NexusGlass, Popout, Alerts, Automation,&#xa;  Layer 2 bridges, AI MCP, Updates" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="625" y="430" width="265" height="210" as="geometry" />
         </mxCell>
 
-        <mxCell id="modals" value="&lt;b&gt;egui::Modal Overlays&lt;/b&gt;&#xa;Dimmed backdrop&#xa;(17.4:1 -&amp;gt; 2.5:1)&#xa;&#xa;• Command Palette&#xa;  (Cmd/Ctrl+K, auto-&#xa;  focused input)&#xa;• File Lock Finder&#xa;  (drop/pick + kill)&#xa;• Welcome Tour &amp;amp;&#xa;  Hold-to-Confirm Kill" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontColor=#1e293b;fontSize=11;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
-          <mxGeometry x="910" y="440" width="210" height="200" as="geometry" />
+        <mxCell id="modals" value="&lt;b&gt;Modals &amp;amp; Slideover&lt;/b&gt;&#xa;widgets/modals.rs&#xa;shell/slideover.rs&#xa;&#xa;• Command Palette (Cmd/Ctrl+K)&#xa;• Process &amp;amp; LAN Host Slideover&#xa;• File Lock Finder (drop/pick)&#xa;• Welcome Tour &amp;amp; Hold-to-Kill&#xa;• Page Edit Drawer (.nexuspage)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#64748b;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=10;verticalAlign=middle;" vertex="1" parent="crate_ui">
+          <mxGeometry x="915" y="430" width="205" height="210" as="geometry" />
         </mxCell>
 
         <!-- Edges inside crate_ui -->
@@ -66,64 +66,64 @@
         <mxCell id="e_prefs_theme" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#64748b;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="prefs" target="themes">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="155" y="44" />
+              <mxPoint x="160" y="44" />
               <mxPoint x="725" y="44" />
             </Array>
           </mxGeometry>
         </mxCell>
-        <mxCell id="e_style_res" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#3b82f6;strokeWidth=1.5;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5673;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="uistyle" target="resolver">
+        <mxCell id="e_style_res" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#3b82f6;strokeWidth=1.5;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.6428;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="uistyle" target="resolver">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
-        <mxCell id="e_theme_res" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#3b82f6;strokeWidth=1.5;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.875;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="themes" target="resolver">
+        <mxCell id="e_theme_res" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#3b82f6;strokeWidth=1.5;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.86;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="themes" target="resolver">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
               <mxPoint x="725" y="196" />
-              <mxPoint x="595" y="196" />
+              <mxPoint x="562" y="196" />
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="e_env_res" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#d6b656;strokeWidth=1.5;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.95;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="env" target="resolver">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="1005" y="210" />
-              <mxPoint x="634" y="210" />
+              <mxPoint x="1000" y="210" />
+              <mxPoint x="612" y="210" />
             </Array>
           </mxGeometry>
         </mxCell>
-        <mxCell id="e_res_paint" value="Resolved&#xa;Tokens" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#334155;strokeWidth=1.5;fontSize=10;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="resolver" target="painters">
+        <mxCell id="e_res_paint" value="Tokens" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#334155;strokeWidth=1.5;fontSize=10;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="resolver" target="painters">
           <mxGeometry relative="1" as="geometry" />
         </mxCell>
 
-        <!-- Fan-out from Painters to Row 3 via clean y=400 corridor -->
+        <!-- Fan-out from Painters to Row 3 via clean y=395 corridor -->
         <mxCell id="e_paint_shell" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#475569;exitX=0.2;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="painters" target="shell">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="816" y="400" />
-              <mxPoint x="165" y="400" />
+              <mxPoint x="776" y="395" />
+              <mxPoint x="170" y="395" />
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="e_paint_views" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#475569;exitX=0.4;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="painters" target="views">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="892" y="400" />
-              <mxPoint x="450" y="400" />
+              <mxPoint x="862" y="395" />
+              <mxPoint x="462" y="395" />
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="e_paint_settings" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#475569;exitX=0.6;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="painters" target="settings">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="968" y="400" />
-              <mxPoint x="745" y="400" />
+              <mxPoint x="948" y="395" />
+              <mxPoint x="757" y="395" />
             </Array>
           </mxGeometry>
         </mxCell>
         <mxCell id="e_paint_modals" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#475569;exitX=0.8;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="painters" target="modals">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="1044" y="400" />
-              <mxPoint x="1015" y="400" />
+              <mxPoint x="1034" y="395" />
+              <mxPoint x="1017" y="395" />
             </Array>
           </mxGeometry>
         </mxCell>
@@ -132,7 +132,7 @@
         <mxCell id="e_settings_prefs" value="live-apply + 400 ms debounced save" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#82b366;strokeWidth=1.5;dashed=1;fontSize=10;fontColor=#166534;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="crate_ui" source="settings" target="prefs">
           <mxGeometry relative="1" as="geometry">
             <Array as="points">
-              <mxPoint x="745" y="670" />
+              <mxPoint x="757" y="670" />
               <mxPoint x="18" y="670" />
               <mxPoint x="18" y="120" />
             </Array>
@@ -145,19 +145,19 @@
           <mxGeometry x="1260" y="100" width="500" height="430" as="geometry" />
         </mxCell>
 
-        <mxCell id="glass_ctrl" value="&lt;b&gt;GlassWindowController (Safe Public Facade)&lt;/b&gt;&#xa;apply(handle, enabled, dark_mode, corner_radius) · poll_backdrop_frame()" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#1e293b;fontSize=11;align=center;verticalAlign=middle;" vertex="1" parent="crate_glass">
+        <mxCell id="glass_ctrl" value="&lt;b&gt;GlassWindowController (Safe Public Facade)&lt;/b&gt;&#xa;GlassConfig + GlassMaterialHint::Opaque · os_prefers_reduced_transparency()" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#1e293b;fontSize=10.5;align=center;verticalAlign=middle;" vertex="1" parent="crate_glass">
           <mxGeometry x="30" y="50" width="440" height="60" as="geometry" />
         </mxCell>
 
-        <mxCell id="glass_mac" value="&lt;b&gt;macOS (macos.rs)&lt;/b&gt;&#xa;NSGlassEffectView (26+)&#xa;NSVisualEffectView fallback&#xa;WindowAttributesExtMacOS&#xa;fullsize transparent titlebar" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=8;verticalAlign=middle;" vertex="1" parent="crate_glass">
+        <mxCell id="glass_mac" value="&lt;b&gt;macOS (macos.rs)&lt;/b&gt;&#xa;NSGlassEffectView (26+)&#xa;NSVisualEffectView fallback&#xa;Reduced Transparency probe&#xa;Opaque material solid gate" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=8;verticalAlign=middle;" vertex="1" parent="crate_glass">
           <mxGeometry x="30" y="140" width="210" height="90" as="geometry" />
         </mxCell>
 
-        <mxCell id="glass_win" value="&lt;b&gt;Windows (windows.rs)&lt;/b&gt;&#xa;DWM Acrylic / DXGI Capture&#xa;WDA_EXCLUDEFROMCAPTURE&#xa;DWMWCP_ROUND&#xa;DWMWA_BORDER_COLOR=NONE" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=8;verticalAlign=middle;" vertex="1" parent="crate_glass">
+        <mxCell id="glass_win" value="&lt;b&gt;Windows (windows.rs)&lt;/b&gt;&#xa;DWM Acrylic / Mica / DXGI&#xa;WDA_EXCLUDEFROMCAPTURE&#xa;EnableTransparency probe&#xa;GlassMaterialHint::Opaque" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=8;verticalAlign=middle;" vertex="1" parent="crate_glass">
           <mxGeometry x="260" y="140" width="210" height="90" as="geometry" />
         </mxCell>
 
-        <mxCell id="glass_lin" value="&lt;b&gt;Linux (other.rs)&lt;/b&gt;&#xa;Vulkan compositor glass&#xa;with_decorations(false)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=8;verticalAlign=middle;" vertex="1" parent="crate_glass">
+        <mxCell id="glass_lin" value="&lt;b&gt;Linux (other.rs + linux_probe.rs)&lt;/b&gt;&#xa;Vulkan compositor glass&#xa;KDE kwinrc + GNOME probe" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontColor=#1e293b;fontSize=10.5;align=left;spacingLeft=8;verticalAlign=middle;" vertex="1" parent="crate_glass">
           <mxGeometry x="30" y="250" width="210" height="70" as="geometry" />
         </mxCell>
 
@@ -165,7 +165,7 @@
           <mxGeometry x="260" y="250" width="210" height="70" as="geometry" />
         </mxCell>
 
-        <mxCell id="cadence" value="&lt;b&gt;Frame Pacing &amp;amp; Idle Gate (desktop.rs -&amp;gt; poll_backdrop_frame)&lt;/b&gt;&#xa;Skip redraw when minimized / occluded · AC 60 / Battery 30 fps · freeze on reduced motion" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fde68a;strokeColor=#b45309;fontColor=#1e293b;fontSize=10.5;align=center;verticalAlign=middle;" vertex="1" parent="crate_glass">
+        <mxCell id="cadence" value="&lt;b&gt;Frame Pacing &amp;amp; 0 Hz Idle Gate (desktop.rs -&amp;gt; poll_backdrop_frame)&lt;/b&gt;&#xa;Skip redraw when minimized / occluded · AC 60 / Battery 30 fps · 0 Hz idle settle on all 13 styles" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fde68a;strokeColor=#b45309;fontColor=#1e293b;fontSize=10.5;align=center;verticalAlign=middle;" vertex="1" parent="crate_glass">
           <mxGeometry x="30" y="340" width="440" height="60" as="geometry" />
         </mxCell>
 
@@ -232,7 +232,7 @@
         </mxCell>
 
         <!-- Bottom Core Engine Crate Row (Unchanged) -->
-        <mxCell id="core_engine" value="&lt;b&gt;Unchanged Backend Engine (Kept Intact)&lt;/b&gt;&#xa;nexus-core · nexus-disk · nexus-automation · nexus-cli  [ #![forbid(unsafe_code)] ]   |   nexus-collectors-{macos, windows, linux}  [ FFI quarantined ]   |   nexus-update&#xa;Feeds Arc&amp;lt;SystemSnapshot&amp;gt; via UserEvent::SnapshotReady · Executes ProcessKey-verified actions (Quit / ForceQuit / Efficiency / Priority)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#475569;strokeWidth=2;fontColor=#0f172a;fontSize=11;align=left;spacingLeft=18;verticalAlign=middle;" vertex="1" parent="1">
+        <mxCell id="core_engine" value="&lt;b&gt;Backend Telemetry &amp;amp; Automation Engine (10-Crate Rust Workspace)&lt;/b&gt;&#xa;nexus-core · nexus-disk · nexus-automation · nexus-cli  [ #![forbid(unsafe_code)] ]   |   nexus-collectors-{macos, windows, linux}  [ FFI quarantined ]   |   nexus-update&#xa;Feeds Arc&amp;lt;SystemSnapshot&amp;gt; via UserEvent::SnapshotReady · Executes ProcessKey-verified actions (Quit / ForceQuit / Efficiency / Priority)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#475569;strokeWidth=2;fontColor=#0f172a;fontSize=11;align=left;spacingLeft=18;verticalAlign=middle;" vertex="1" parent="1">
           <mxGeometry x="40" y="840" width="1160" height="100" as="geometry" />
         </mxCell>
 
@@ -251,7 +251,7 @@
         <mxCell id="leg1" value="" style="rounded=0;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="legend">
           <mxGeometry x="15" y="32" width="28" height="16" as="geometry" />
         </mxCell>
-        <mxCell id="leg1t" value="Style &amp;amp; Theme Token Source" style="text;html=1;align=left;verticalAlign=middle;fontSize=11;fontColor=#1e293b;" vertex="1" parent="legend">
+        <mxCell id="leg1t" value="StyleManifest &amp;amp; Theme Tokens" style="text;html=1;align=left;verticalAlign=middle;fontSize=11;fontColor=#1e293b;" vertex="1" parent="legend">
           <mxGeometry x="52" y="30" width="190" height="20" as="geometry" />
         </mxCell>
 
@@ -272,7 +272,7 @@
         <mxCell id="leg4" value="" style="rounded=0;html=1;fillColor=#e2e8f0;strokeColor=#475569;" vertex="1" parent="legend">
           <mxGeometry x="15" y="110" width="28" height="16" as="geometry" />
         </mxCell>
-        <mxCell id="leg4t" value="Composition &amp;amp; Painter Pipeline" style="text;html=1;align=left;verticalAlign=middle;fontSize=11;fontColor=#1e293b;" vertex="1" parent="legend">
+        <mxCell id="leg4t" value="SurfacePainter &amp;amp; WidgetKit" style="text;html=1;align=left;verticalAlign=middle;fontSize=11;fontColor=#1e293b;" vertex="1" parent="legend">
           <mxGeometry x="52" y="108" width="190" height="20" as="geometry" />
         </mxCell>
 
@@ -293,7 +293,7 @@
         <mxCell id="leg7" value="" style="rounded=0;html=1;fillColor=#f1f5f9;strokeColor=#64748b;" vertex="1" parent="legend">
           <mxGeometry x="260" y="84" width="28" height="16" as="geometry" />
         </mxCell>
-        <mxCell id="leg7t" value="UI Shell, Views &amp;amp; Backend" style="text;html=1;align=left;verticalAlign=middle;fontSize=11;fontColor=#1e293b;" vertex="1" parent="legend">
+        <mxCell id="leg7t" value="Modular Shell, Views &amp;amp; Backend" style="text;html=1;align=left;verticalAlign=middle;fontSize=11;fontColor=#1e293b;" vertex="1" parent="legend">
           <mxGeometry x="298" y="82" width="190" height="20" as="geometry" />
         </mxCell>
 
@@ -308,7 +308,7 @@
         </mxCell>
 
         <!-- Footer Note -->
-        <mxCell id="footer" value="Craft note: Default Modern Glass obeys unslop restraint (graphite neutrals, quiet hairlines, sentence-case labels, zero bounce). Heritage/Aesthetic styles opt into signature chrome inside StyleSpec while preserving WCAG 2.2 AA, focus rings, hit targets, and reduced-motion gates." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fafc;strokeColor=#cbd5e1;fontColor=#475569;fontSize=10.5;align=left;spacingLeft=14;verticalAlign=middle;" vertex="1" parent="1">
+        <mxCell id="footer" value="Architecture invariant: zero `match spec.style` branches in views or widgets. Every style configures shell archetype, dashboard blueprint, surface chrome, gauge metaphor, typography, and motion through StyleManifest + StyleSpec while preserving WCAG 2.2 AA (&gt;= 4.5:1), 24 px targets, and 0 Hz idle settling." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8fafc;strokeColor=#cbd5e1;fontColor=#475569;fontSize=10.5;align=left;spacingLeft=14;verticalAlign=middle;" vertex="1" parent="1">
           <mxGeometry x="40" y="960" width="1160" height="40" as="geometry" />
         </mxCell>
       </root>

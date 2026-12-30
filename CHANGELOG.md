@@ -2,6 +2,23 @@
 
 All notable changes to **Nexus System Monitor** are documented in this file.
 
+## [v0.15.0] - 2026-12-29
+
+Studio UI/UX overhaul (Phases 0 through 8): 13 styles across 5 shell archetypes, unified `DashboardBlueprint`, 5 renamed views with permanent CLI/slug aliases, cross-OS Reduced Transparency, 100% SIL OFL 1.1 bundled fonts, and hardened `--screenshot-redact`.
+
+### Added
+- **13-Style Slot-Driven Style Kit & 5 Shell Archetypes (`style.rs`, `style_painters.rs`, `shell/archetypes.rs`):** Expanded the orthogonal `UiStyle` system to 13 `StyleManifest`-driven styles across 5 reusable `ShellArchetype` frames (`FloatingSidebar`, `DockedSidebar`, `TopConsoleNav`, `HardwareRack`, `AngledDeck`): 4 Tier-1 Anchor Styles (`macOS 27`, `Windows 11`, `KDE Plasma 6.8`, `Nexus Modern`) and 9 Tier-2 Styles (`Windows 7`, `Windows Vista`, `Minimalist`, `Retro`, `SteamOS`, `JARVIS`, `Anime`, `Sakura`, `SteamPunk`).
+- **Host-OS Auto-Matching & Serde Compatibility (`style.rs`, `prefs.rs`):** Fresh launches automatically match the host operating system (`macOS 27` on macOS, `Windows 11` on Windows, `KDE Plasma 6.8` on Linux) while preserving saved preferences and backward-compatible serde/CLI aliases for retired style names.
+- **Unified `DashboardBlueprint` & `WidgetKit` (`views/dashboard.rs`, `widgets/kit.rs`):** Replaced the separate `InstrumentConsole` and `BentoStudio` layouts with one declarative `DashboardBlueprint` driven by each style's manifest, while keeping opt-in `Custom Pages` available under the sidebar. Added `WidgetKit` with 8 style-driven primitives including `AnalogDial`, `ArcRing`, and `SegmentedVfd`, plus a frosted Settings `Live Preview` glass card.
+- **Cross-OS Reduced Transparency & `GlassMaterialHint::Opaque` (`nexus-glass`, `linux_probe.rs`):** Added explicit opaque material gating for styles that mandate solid surfaces and cross-OS Reduced Transparency probes on macOS, Windows, and Linux.
+- **Hardened `--screenshot-redact` Privacy Mode (`views/redact.rs`, `views/platform_cache.rs`, `desktop.rs`):** Expanded `--screenshot-redact` (`NEXUS_SCREENSHOT_REDACT=1`) to scrub live process lists, services, startup items, sockets, user sessions, installed apps, drivers, mounted volumes, disk scans, process details, and wireless/LAN radar reports to RFC 5737 (`192.0.2.x`) and generic workstation identifiers without altering normal execution.
+
+### Changed
+- **Modular `nexus-ui` Architecture (`shell/`, `widgets/`, `views/`):** Split the monolithic desktop views into modular `shell/`, `widgets/`, and `views/` modules while keeping `#![forbid(unsafe_code)]` across `nexus-ui`, `nexus-core`, `nexus-disk`, `nexus-automation`, and `nexus-cli`.
+- **Plain-English View Names & Redesigned Screens (`views/`):** Renamed tabs to `Network Radar` (with a concentric dotted-canvas latency ring layout), `Sensors`, `Power` (60/40 layout), `Activity Recorder` (stacked multi-track timeline), and `Data Accuracy`, while retaining permanent CLI `--view` aliases for all legacy slugs. Streamlined `Processes` to a single-row toolbar.
+- **100% SIL OFL 1.1 Bundled Font Suite (`assets/fonts/`):** Replaced `LED Dot-Matrix.ttf` with SIL OFL 1.1 `Silkscreen-Regular.ttf` alongside `Inter`, `JetBrains Mono`, and `Michroma` with bundled license texts.
+- **Accessibility & Idle-Power Guarantees (`style.rs`, `theme/spacing.rs`):** Verified all `299` (`13 x 23`) style-by-theme combinations against WCAG 2.2 AA (`4.5:1` muted text floor), raised ergonomics floors (`14 px` body, `12 px` caption, `24 px` compact row height), and verified 0 Hz idle settling across all 13 styles.
+
 ## [v0.14.0] - 2026-12-23
 
 ### Added

@@ -95,8 +95,10 @@ where
 /// migrates legacy all-visible `app_columns` to the slim 2-column default (`App Name`, `Size`);
 /// 6 adds NexusGlass optical tuning fields (`frost`, `tint`, `refraction`, `saturation`,
 /// `surface_wash`, `freeze_behind`); 7 adds `ui_style`, `workspace_layout` and
-/// `instrument_style_override` (legacy RetroVfd `instrument_style` migrates to an explicit override).
-pub const SCHEMA_REVISION: u32 = 7;
+/// `instrument_style_override` (legacy RetroVfd `instrument_style` migrates to an explicit override);
+/// 8 adopts the locked 13-style `UiStyle` roster with serde alias migration, host-OS first-launch
+/// default, and preserves existing `dashboard_uses_custom_tiles` users without data loss.
+pub const SCHEMA_REVISION: u32 = 8;
 
 /// Persistent user configuration storing active `DisplayMode`, `VfdTextColor`, `CrystalGlassPreset`,
 /// custom preset JSON, workspace profile, `.nexusskin` selection, update cadence, text scale,
@@ -242,7 +244,7 @@ impl Default for UserPreferences {
             schema_revision: SCHEMA_REVISION,
             display_mode: DisplayMode::Color,
             instrument_style: nexus_core::InstrumentStyle::Modern,
-            ui_style: UiStyle::default(),
+            ui_style: UiStyle::default_for_host_os(),
             workspace_layout: WorkspaceLayout::default(),
             instrument_style_override: None,
             vfd_text_color: VfdTextColor::Automatic,
@@ -473,6 +475,11 @@ impl UserPreferences {
                 prefs.instrument_style_override = Some(InstrumentStyleOverride::RetroVfd);
             }
             prefs.schema_revision = 7;
+        }
+        if prefs.schema_revision < 8 {
+            // 7 -> 8 adopts the 13-style `UiStyle` roster via serde aliases and keeps
+            // existing `dashboard_uses_custom_tiles` layouts untouched.
+            prefs.schema_revision = 8;
         }
         for missing_col in default_app_columns() {
             if !prefs.app_columns.iter().any(|c| c.id == missing_col.id) {
@@ -769,7 +776,7 @@ mod tests {
         let migrated = UserPreferences::load_from(&path).expect("load rev6");
         let _ = std::fs::remove_file(&path);
         assert_eq!(migrated.schema_revision, SCHEMA_REVISION);
-        assert_eq!(migrated.ui_style, UiStyle::ModernGlass);
+        assert_eq!(migrated.ui_style, UiStyle::NexusModern);
         assert_eq!(
             migrated.workspace_layout,
             WorkspaceLayout::InstrumentConsole
@@ -1021,5 +1028,57 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(loaded.welcome_seen);
         assert!(loaded.nexusglass_enabled);
+    }
+
+    #[test]
+    fn fresh_profile_uses_host_os_style_default() {
+        let def = UserPreferences::default();
+        assert_eq!(def.schema_revision, 8);
+        assert_eq!(def.ui_style, UiStyle::default_for_host_os());
+
+        let missing = tmp_file("missing_host_os_style");
+        let loaded = UserPreferences::load_from(&missing).expect("fresh default");
+        assert_eq!(loaded.schema_revision, 8);
+        assert_eq!(loaded.ui_style, UiStyle::default_for_host_os());
+    }
+
+    #[test]
+    fn legacy_v6_and_v7_prefs_migrate_to_revision_8_preserving_aliases_and_custom_tiles() {
+        let cases = [
+            (7, "ModernGlass", UiStyle::NexusModern),
+            (7, "WindowsXp", UiStyle::Windows7),
+            (7, "Fancy", UiStyle::NexusModern),
+            (7, "MacOs", UiStyle::MacOs27),
+            (7, "KdePlasma", UiStyle::KdePlasma68),
+            (7, "Futuristic", UiStyle::Jarvis),
+            (6, "ModernGlass", UiStyle::NexusModern),
+            (6, "WindowsXp", UiStyle::Windows7),
+        ];
+        for (rev, raw_style, expected_style) in cases {
+            let mut v = serde_json::to_value(UserPreferences::default()).expect("to value");
+            let obj = v.as_object_mut().expect("object");
+            obj.insert("schemaRevision".to_string(), serde_json::json!(rev));
+            obj.insert("uiStyle".to_string(), serde_json::json!(raw_style));
+            obj.insert(
+                "dashboardUsesCustomTiles".to_string(),
+                serde_json::json!(true),
+            );
+            obj.insert("updateIntervalMs".to_string(), serde_json::json!(750));
+            obj.insert("quietHoursEnabled".to_string(), serde_json::json!(true));
+
+            let path = tmp_file(&format!("v{rev}_{raw_style}"));
+            std::fs::write(&path, v.to_string()).expect("write legacy");
+            let loaded = UserPreferences::load_from(&path).expect("load legacy");
+            let _ = std::fs::remove_file(&path);
+
+            assert_eq!(loaded.schema_revision, 8, "v{rev} {raw_style}");
+            assert_eq!(loaded.ui_style, expected_style, "v{rev} {raw_style}");
+            assert!(
+                loaded.dashboard_uses_custom_tiles,
+                "v{rev} {raw_style} must preserve dashboard_uses_custom_tiles"
+            );
+            assert_eq!(loaded.update_interval_ms, 750);
+            assert!(loaded.quiet_hours_enabled);
+        }
     }
 }

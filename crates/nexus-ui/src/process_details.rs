@@ -283,10 +283,10 @@ mod tests {
     #[test]
     fn parses_ps_line_with_spaces_in_command() {
         let d = parse_ps_line(
-            "josh Mon Nov 23 10:00:01 2026 /Applications/My App.app/Contents/MacOS/app --flag x\n",
+            "demo Mon Nov 23 10:00:01 2026 /Applications/My App.app/Contents/MacOS/app --flag x\n",
         )
         .unwrap();
-        assert_eq!(d.user.as_deref(), Some("josh"));
+        assert_eq!(d.user.as_deref(), Some("demo"));
         assert_eq!(d.started.as_deref(), Some("Mon Nov 23 10:00:01 2026"));
         assert_eq!(
             d.command.as_deref(),
@@ -297,7 +297,7 @@ mod tests {
     #[test]
     fn short_or_empty_ps_lines_give_none() {
         assert!(parse_ps_line("").is_none());
-        assert!(parse_ps_line("josh Mon Nov").is_none());
+        assert!(parse_ps_line("demo Mon Nov").is_none());
         let d = parse_ps_line("root Mon Nov 23 10:00:01 2026").unwrap();
         assert!(d.command.is_none());
     }

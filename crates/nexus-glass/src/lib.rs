@@ -1,3 +1,5 @@
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+mod linux_probe;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -20,8 +22,11 @@ use windows::{
 
 /// Queries the native OS Reduced Transparency accessibility setting.
 ///
-/// On macOS this reads `NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency`
-/// directly via AppKit; on other platforms it currently returns `false`.
+/// - macOS: reads `NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency`.
+/// - Windows: reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\EnableTransparency`
+///   (`0` means reduced transparency).
+/// - Linux / other: reads bounded desktop config files (`kwinrc`, `xfwm4.xml`) and
+///   optional `NEXUS_REDUCED_TRANSPARENCY` env override, failing open to `false`.
 pub fn os_prefers_reduced_transparency() -> bool {
     platform_prefers_reduced_transparency()
 }

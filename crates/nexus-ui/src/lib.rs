@@ -14,15 +14,18 @@ pub mod prefs;
 pub mod process_details;
 pub mod process_keys;
 pub mod process_tree;
+pub(crate) mod rail_icons;
 pub mod selection;
 pub mod settings_views;
 pub mod shaders;
+pub(crate) mod shell;
 pub mod style;
 pub mod style_painters;
 pub mod table_header;
 pub mod theme;
 pub mod update_ui;
 pub mod views;
+pub mod widgets;
 
 use nexus_automation::GamingModeVisualThrottle;
 use nexus_core::SystemSnapshot;
@@ -221,7 +224,7 @@ mod tests {
             .expect("import preset");
         assert_eq!(imported.id.as_str(), "crystal-glass");
 
-        // Verify Michroma and LED Dot-Matrix fonts were loaded into cosmic-text fontdb
+        // Verify Michroma and Silkscreen fonts were loaded into cosmic-text fontdb
         let face_count = theme.font_system().db().faces().count();
         assert!(
             face_count >= 2,
@@ -429,7 +432,7 @@ mod tests {
         snap.processes.push(ProcessSnapshot {
             key: live_key,
             ppid: 1,
-            name: CompactString::const_new("Obsidian Helper (Renderer)"),
+            name: CompactString::const_new("NotesApp Helper (Renderer)"),
             cpu_percent: Metric::measured(75.0, prov),
             phys_footprint_bytes: Metric::measured(500_000_000.0, prov),
             resident_bytes: Metric::measured(500_000_000.0, prov),
@@ -459,7 +462,7 @@ mod tests {
         let rows = app.process_table.build_rows(&snap);
         assert_eq!(rows.len(), 2);
         assert_eq!(app.process_table.collapsed_process_ids.len(), 1);
-        assert_eq!(rows[0].group_name.as_str(), "Obsidian");
+        assert_eq!(rows[0].group_name.as_str(), "NotesApp");
         assert!(rows[0].rank_glow_rgba.is_some());
         assert!(rows[1].exited_wash.is_some());
         assert_eq!(
@@ -471,7 +474,7 @@ mod tests {
             .process_table
             .inspect_process(&snap, live_key)
             .expect("dossier must resolve");
-        assert_eq!(dossier.group_key.as_str(), "Obsidian");
+        assert_eq!(dossier.group_key.as_str(), "NotesApp");
         assert_eq!(dossier.status_label.as_str(), "Running");
         assert!(
             dossier.phys_footprint_formatted.contains("MiB"),
@@ -498,19 +501,19 @@ mod tests {
             exited_at_ns: None,
         });
 
-        // Default sort: Memory descending (2048 MiB AlphaWorker before 512 MiB Obsidian Helper)
+        // Default sort: Memory descending (2048 MiB AlphaWorker before 512 MiB NotesApp Helper)
         let rows_mem_desc = app.process_table.build_rows(&snap);
         assert_eq!(rows_mem_desc[0].snapshot.key, second_key);
         assert_eq!(rows_mem_desc[1].snapshot.key, live_key);
 
-        // Toggle Memory sort -> ascending (low-to-high: 512 MiB Obsidian Helper first)
+        // Toggle Memory sort -> ascending (low-to-high: 512 MiB NotesApp Helper first)
         app.process_table.toggle_sort(ProcessSortColumn::Memory);
         assert!(!app.process_table.sort_descending);
         let rows_mem_asc = app.process_table.build_rows(&snap);
         assert_eq!(rows_mem_asc[0].snapshot.key, live_key);
         assert_eq!(rows_mem_asc[1].snapshot.key, second_key);
 
-        // Click CPU % -> defaults to descending (high-to-low: 65% Obsidian Helper before 5% AlphaWorker)
+        // Click CPU % -> defaults to descending (high-to-low: 65% NotesApp Helper before 5% AlphaWorker)
         app.process_table.toggle_sort(ProcessSortColumn::Cpu);
         assert!(app.process_table.sort_descending);
         let rows_cpu_desc = app.process_table.build_rows(&snap);
@@ -529,7 +532,7 @@ mod tests {
     fn standalone_assets_preferences_and_single_instance_ipc_roundtrip() {
         let (m_ttf, l_ttf) = load_standalone_fonts(None);
         assert_eq!(m_ttf.len(), 64_344);
-        assert_eq!(l_ttf.len(), 46_436);
+        assert_eq!(l_ttf.len(), 32_220);
         let skins = load_standalone_skins(None).expect("standalone skins must validate");
         assert_eq!(skins.len(), 5);
 
@@ -1153,24 +1156,24 @@ mod tests {
             }
             let all_rendered = rendered_texts.join("\n");
             assert!(
-                all_rendered.contains("Processor, GPU & Thermal Architecture"),
-                "Expected cross-platform heading in rendered UI, got:\n{all_rendered}"
+                all_rendered.contains("Sensors"),
+                "Expected unified Sensors heading in rendered UI, got:\n{all_rendered}"
             );
             assert!(
-                all_rendered.contains("CPU Core & Thread Topology"),
-                "Expected CPU Core & Thread Topology card in rendered UI"
+                all_rendered.contains("CPU Clusters"),
+                "Expected CPU Clusters card in rendered UI"
             );
             assert!(
-                all_rendered.contains("Dedicated & Integrated GPU Telemetry"),
-                "Expected Dedicated & Integrated GPU Telemetry card in rendered UI"
+                all_rendered.contains("GPU & NPU"),
+                "Expected GPU & NPU card in rendered UI"
             );
             assert!(
-                all_rendered.contains("Compute & Media Engines"),
-                "Expected Compute & Media Engines card in rendered UI"
+                all_rendered.contains("Thermal Sensors"),
+                "Expected Thermal Sensors card in rendered UI"
             );
             assert!(
-                all_rendered.contains("Hardware Thermal Sensors"),
-                "Expected Hardware Thermal Sensors card in rendered UI"
+                all_rendered.contains("Fans & Media Engines"),
+                "Expected Fans & Media Engines card in rendered UI"
             );
             assert!(
                 all_rendered.contains("NVIDIA GeForce RTX 4070 Ti SUPER"),

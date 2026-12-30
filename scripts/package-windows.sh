@@ -26,7 +26,7 @@ cp "${RELEASE_DIR}/nexus-cli.exe"     "${STAGE_DIR}/nexus-cli.exe"
 cp "${REPO_ROOT}/crates/nexus-ui/assets/AppIcon.png" "${STAGE_DIR}/Resources/AppIcon.png"
 cp "${REPO_ROOT}/crates/nexus-ui/assets/nexus-icon.ico" "${STAGE_DIR}/Resources/nexus-icon.ico"
 cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/Michroma-Regular.ttf" "${STAGE_DIR}/Resources/Michroma-Regular.ttf"
-cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/LED Dot-Matrix.ttf" "${STAGE_DIR}/Resources/LED Dot-Matrix.ttf"
+cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/Silkscreen-Regular.ttf" "${STAGE_DIR}/Resources/Silkscreen-Regular.ttf"
 cp -R "${REPO_ROOT}/crates/nexus-ui/assets/skins/"* "${STAGE_DIR}/Resources/Skins/"
 
 if [[ -f "${REPO_ROOT}/README.md" ]]; then

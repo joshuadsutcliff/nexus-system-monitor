@@ -31,8 +31,8 @@ cp "${REPO_ROOT}/crates/nexus-ui/assets/AppIcon.png" \
    "${APPDIR}/usr/share/icons/hicolor/512x512/apps/nexus-monitor.png"
 cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/Michroma-Regular.ttf" \
    "${APPDIR}/usr/share/nexus-system-monitor/Resources/Michroma-Regular.ttf"
-cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/LED Dot-Matrix.ttf" \
-   "${APPDIR}/usr/share/nexus-system-monitor/Resources/LED Dot-Matrix.ttf"
+cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/Silkscreen-Regular.ttf" \
+   "${APPDIR}/usr/share/nexus-system-monitor/Resources/Silkscreen-Regular.ttf"
 cp -R "${REPO_ROOT}/crates/nexus-ui/assets/skins/"* \
    "${APPDIR}/usr/share/nexus-system-monitor/Resources/Skins/"
 

@@ -100,14 +100,8 @@ impl TuiState {
         let mut app = TaskManagerApp::new();
         app.apply_snapshot(&initial, 0.25);
 
-        let scan_dir = std::path::Path::new("/Users/josh/Github/nexus-system-monitor-rs/crates");
-        let fallback = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let scan_target = if scan_dir.exists() {
-            scan_dir
-        } else {
-            fallback.as_path()
-        };
-        let cached_disk_report = scan_directory_parallel(scan_target, 4);
+        let scan_target = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let cached_disk_report = scan_directory_parallel(scan_target.as_path(), 4);
 
         Self {
             active_pane: 0,

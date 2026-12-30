@@ -12,7 +12,7 @@ pub enum InstrumentStyle {
     /// Clean contemporary bars and crisp tabular typography (default).
     #[default]
     Modern,
-    /// Classic 16-segment phosphor VFD bars with Michroma and LED Dot-Matrix typography.
+    /// Classic 16-segment phosphor VFD bars with Michroma and `Silkscreen-Regular.ttf` (SIL OFL 1.1) typography.
     RetroVfd,
 }
 
@@ -617,13 +617,17 @@ impl PopoutSkin {
     }
 }
 
-/// Bundled fonts (`Michroma-Regular.ttf`, `LED Dot-Matrix.ttf`) and all 5 `.nexusskin` definitions.
+/// Bundled fonts (`Michroma-Regular.ttf`, `Silkscreen-Regular.ttf`, both SIL OFL 1.1) and all 5 `.nexusskin` definitions.
 pub mod bundled {
     use super::{PopoutSkin, SkinValidationError, validate_skin_image_bytes};
 
     pub const FONT_MICHROMA_REGULAR_TTF: &[u8] =
         include_bytes!("../assets/fonts/Michroma-Regular.ttf");
-    pub const FONT_LED_DOT_MATRIX_TTF: &[u8] = include_bytes!("../assets/fonts/LED Dot-Matrix.ttf");
+    /// Compile-time embedded `Silkscreen-Regular.ttf` (SIL OFL 1.1) dot-matrix / pixel display font.
+    pub const FONT_SILKSCREEN_REGULAR_TTF: &[u8] =
+        include_bytes!("../assets/fonts/Silkscreen-Regular.ttf");
+    /// Backward-compatible alias for the bundled dot-matrix / retro display font bytes.
+    pub const FONT_LED_DOT_MATRIX_TTF: &[u8] = FONT_SILKSCREEN_REGULAR_TTF;
 
     pub const SKIN_CONSOLE_JSON: &str = include_str!("../assets/skins/Console.nexusskin");
     pub const SKIN_TRACES_JSON: &str = include_str!("../assets/skins/Traces.nexusskin");

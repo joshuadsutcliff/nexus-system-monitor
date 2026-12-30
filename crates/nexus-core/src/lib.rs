@@ -872,7 +872,12 @@ mod tests {
     #[test]
     fn bundled_skins_and_7_security_validators_pass_all_rules() {
         assert!(!bundled::FONT_MICHROMA_REGULAR_TTF.is_empty());
+        assert!(!bundled::FONT_SILKSCREEN_REGULAR_TTF.is_empty());
         assert!(!bundled::FONT_LED_DOT_MATRIX_TTF.is_empty());
+        assert_eq!(
+            bundled::FONT_LED_DOT_MATRIX_TTF,
+            bundled::FONT_SILKSCREEN_REGULAR_TTF
+        );
 
         let skins = bundled::load_bundled_skins().expect("all 5 bundled skins must validate");
         assert_eq!(skins.len(), 5);
@@ -939,6 +944,77 @@ mod tests {
         );
         assert!(DisplayMode::Green.forces_dark_appearance());
         assert!(!DisplayMode::Color.forces_dark_appearance());
+    }
+
+    #[test]
+    fn every_bundled_core_font_has_a_non_empty_license_file() {
+        let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+        assert!(
+            !fonts_dir.join("LED Dot-Matrix.ttf").exists(),
+            "non-commercial 'LED Dot-Matrix.ttf' must not be present in crates/nexus-core/assets/fonts/"
+        );
+
+        let mut audited = Vec::new();
+        for entry in std::fs::read_dir(&fonts_dir).expect("read assets/fonts") {
+            let path = entry.expect("dir entry").path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("ttf") && !ext.eq_ignore_ascii_case("otf") {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("font file name")
+                .to_owned();
+            audited.push(file_name);
+
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("font file stem");
+            let family = stem.split('-').next().unwrap_or(stem);
+            let candidates = [
+                fonts_dir.join(format!("OFL-{family}.txt")),
+                fonts_dir.join(format!("LICENSE-{family}.txt")),
+                fonts_dir.join(format!("{stem}.LICENSE.txt")),
+            ];
+            let found = candidates.iter().find(|p| p.is_file()).unwrap_or_else(|| {
+                panic!(
+                    "font '{}' is missing a bundled SPDX license file (checked: {:?})",
+                    path.display(),
+                    candidates
+                )
+            });
+            let text = std::fs::read_to_string(found).expect("read license text");
+            assert!(
+                !text.trim().is_empty(),
+                "license file '{}' must be non-empty",
+                found.display()
+            );
+            assert!(
+                text.contains("SIL OPEN FONT LICENSE")
+                    || text.contains("Apache License")
+                    || text.contains("MIT License"),
+                "license file '{}' must contain a recognized permissive font license",
+                found.display()
+            );
+        }
+
+        assert!(
+            audited.len() >= 2,
+            "expected at least 2 bundled font files to be audited, found {}",
+            audited.len()
+        );
+        assert!(
+            audited.iter().any(|name| name == "Michroma-Regular.ttf"),
+            "expected Michroma-Regular.ttf to be audited, found {audited:?}"
+        );
+        assert!(
+            audited.iter().any(|name| name == "Silkscreen-Regular.ttf"),
+            "expected Silkscreen-Regular.ttf to be audited, found {audited:?}"
+        );
     }
 
     #[test]

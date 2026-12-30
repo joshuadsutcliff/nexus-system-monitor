@@ -3,7 +3,7 @@ use raw_window_handle::WindowHandle;
 use std::sync::Arc;
 
 pub(crate) fn os_prefers_reduced_transparency() -> bool {
-    false
+    crate::linux_probe::os_prefers_reduced_transparency()
 }
 
 pub(crate) struct PlatformGlassState {

@@ -116,7 +116,7 @@ stage_app() {
 
   cp "crates/nexus-ui/assets/nexus-icon.icns" "${APP_DEST}/Contents/Resources/AppIcon.icns"
   cp "crates/nexus-ui/assets/fonts/Michroma-Regular.ttf" "${APP_DEST}/Contents/Resources/Michroma-Regular.ttf"
-  cp "crates/nexus-ui/assets/fonts/LED Dot-Matrix.ttf" "${APP_DEST}/Contents/Resources/LED Dot-Matrix.ttf"
+  cp "crates/nexus-ui/assets/fonts/Silkscreen-Regular.ttf" "${APP_DEST}/Contents/Resources/Silkscreen-Regular.ttf"
   cp -R crates/nexus-ui/assets/skins/* "${APP_DEST}/Contents/Resources/Skins/"
 
   echo "→ Signing bundle ..."

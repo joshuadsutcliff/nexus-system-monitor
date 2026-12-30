@@ -2,12 +2,17 @@ use nexus_core::{PopoutSkin, SkinValidationError, validate_skin_image_bytes};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Compile-time embedded `Michroma-Regular.ttf` inside `crates/nexus-ui/assets/fonts/`.
+/// Compile-time embedded `Michroma-Regular.ttf` (SIL OFL 1.1) inside `crates/nexus-ui/assets/fonts/`.
 pub const UI_FONT_MICHROMA_REGULAR_TTF: &[u8] =
     include_bytes!("../assets/fonts/Michroma-Regular.ttf");
 
-/// Compile-time embedded `LED Dot-Matrix.ttf` inside `crates/nexus-ui/assets/fonts/`.
-pub const UI_FONT_LED_DOT_MATRIX_TTF: &[u8] = include_bytes!("../assets/fonts/LED Dot-Matrix.ttf");
+/// Compile-time embedded `Silkscreen-Regular.ttf` (SIL OFL 1.1) dot-matrix / pixel display font
+/// inside `crates/nexus-ui/assets/fonts/` (replaces non-commercial `LED Dot-Matrix.ttf`).
+pub const UI_FONT_SILKSCREEN_REGULAR_TTF: &[u8] =
+    include_bytes!("../assets/fonts/Silkscreen-Regular.ttf");
+
+/// Backward-compatible alias for the bundled dot-matrix / retro display font bytes.
+pub const UI_FONT_LED_DOT_MATRIX_TTF: &[u8] = UI_FONT_SILKSCREEN_REGULAR_TTF;
 
 /// Compile-time embedded `Inter-Regular.ttf` (SIL OFL 1.1) for primary UI copy.
 pub const UI_FONT_INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
@@ -136,7 +141,7 @@ pub fn resolve_bundle_resources_dir() -> Option<PathBuf> {
     }
 }
 
-/// Loads `(michroma_ttf, led_dot_matrix_ttf)` from the `.app` bundle `Contents/Resources/` if available,
+/// Loads `(michroma_ttf, silkscreen_ttf)` from the `.app` bundle `Contents/Resources/` if available,
 /// falling back to the compile-time bytes embedded directly in `crates/nexus-ui/assets/fonts/`.
 pub fn load_standalone_fonts(override_resources_dir: Option<&Path>) -> (Vec<u8>, Vec<u8>) {
     let res_dir = override_resources_dir
@@ -145,8 +150,8 @@ pub fn load_standalone_fonts(override_resources_dir: Option<&Path>) -> (Vec<u8>,
 
     if let Some(dir) = res_dir {
         let michroma_path = dir.join("Michroma-Regular.ttf");
-        let led_path = dir.join("LED Dot-Matrix.ttf");
-        if let (Ok(m), Ok(l)) = (fs::read(&michroma_path), fs::read(&led_path))
+        let display_path = dir.join("Silkscreen-Regular.ttf");
+        if let (Ok(m), Ok(l)) = (fs::read(&michroma_path), fs::read(&display_path))
             && !m.is_empty()
             && !l.is_empty()
         {
@@ -155,7 +160,7 @@ pub fn load_standalone_fonts(override_resources_dir: Option<&Path>) -> (Vec<u8>,
     }
     (
         UI_FONT_MICHROMA_REGULAR_TTF.to_vec(),
-        UI_FONT_LED_DOT_MATRIX_TTF.to_vec(),
+        UI_FONT_SILKSCREEN_REGULAR_TTF.to_vec(),
     )
 }
 
@@ -222,5 +227,55 @@ mod font_order_tests {
     fn bundle_mono_is_jetbrains_on_every_platform() {
         let bundle = load_ui_font_bundle();
         assert_eq!(bundle.mono.as_slice(), UI_FONT_JETBRAINS_MONO_REGULAR_TTF);
+    }
+
+    #[test]
+    fn every_bundled_font_has_a_non_empty_license_file() {
+        let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/fonts");
+        let mut audited = 0usize;
+        for entry in fs::read_dir(&fonts_dir).expect("read assets/fonts") {
+            let path = entry.expect("dir entry").path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("ttf") && !ext.eq_ignore_ascii_case("otf") {
+                continue;
+            }
+            audited += 1;
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("font file stem");
+            let family = stem.split('-').next().unwrap_or(stem);
+            let candidates = [
+                fonts_dir.join(format!("OFL-{family}.txt")),
+                fonts_dir.join(format!("LICENSE-{family}.txt")),
+                fonts_dir.join(format!("{stem}.LICENSE.txt")),
+            ];
+            let found = candidates.iter().find(|p| p.is_file()).unwrap_or_else(|| {
+                panic!(
+                    "font '{}' is missing a bundled SPDX license file (checked: {:?})",
+                    path.display(),
+                    candidates
+                )
+            });
+            let text = fs::read_to_string(found).expect("read license text");
+            assert!(
+                !text.trim().is_empty(),
+                "license file '{}' must be non-empty",
+                found.display()
+            );
+            assert!(
+                text.contains("SIL OPEN FONT LICENSE")
+                    || text.contains("Apache License")
+                    || text.contains("MIT License"),
+                "license file '{}' must contain a recognized permissive font license",
+                found.display()
+            );
+        }
+        assert!(
+            audited >= 6,
+            "expected at least 6 bundled font files to be audited, found {audited}"
+        );
     }
 }

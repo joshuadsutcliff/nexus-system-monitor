@@ -1061,7 +1061,7 @@ pub fn glass_bar_wash(_is_dark: bool, surface_wash: u8) -> f32 {
 
 /// Unified `ThemeEngine` combining 7 `DisplayMode` phosphor palettes, 4 `VfdTextColor`s,
 /// 16-step positional VFD ramp, 23 Crystal-Glass presets + custom preset import/export +
-/// BT.601 luminance analyzer, `cosmic-text` font database (`Michroma-Regular.ttf` + `LED Dot-Matrix.ttf`),
+/// BT.601 luminance analyzer, `cosmic-text` font database (`Michroma-Regular.ttf` + `Silkscreen-Regular.ttf`),
 /// and 5 `.nexusskin` v1 definitions.
 pub struct ThemeEngine {
     pub display_mode: DisplayMode,
@@ -1143,7 +1143,7 @@ impl ThemeEngine {
             skins,
             font_system: std::sync::OnceLock::new(),
             kde_user_scheme: std::sync::OnceLock::new(),
-            ui_style: UiStyle::default(),
+            ui_style: UiStyle::default_for_host_os(),
             workspace_layout: WorkspaceLayout::default(),
             instrument_style_override: InstrumentStyleOverride::default(),
         }

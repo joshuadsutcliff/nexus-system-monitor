@@ -193,11 +193,24 @@ pub fn liquid_toggle(
     label: &str,
     is_glass: bool,
 ) -> egui::Response {
+    let reduced = crate::theme::os_prefers_reduced_motion();
+    liquid_toggle_with_motion(ui, value, label, is_glass, reduced, None)
+}
+
+/// Variant of [`liquid_toggle`] accepting explicit `reduced_motion` and an optional
+/// style/view-salted motion ID so switching styles or views never inherits stale velocity.
+pub fn liquid_toggle_with_motion(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    label: &str,
+    is_glass: bool,
+    reduced: bool,
+    motion_salt: Option<egui::Id>,
+) -> egui::Response {
     let dark = ui.visuals().dark_mode;
     let accent = ui.visuals().selection.stroke.color;
     let focus_surface = ui.visuals().panel_fill;
     let enabled = ui.is_enabled();
-    let reduced = crate::theme::os_prefers_reduced_motion();
 
     // The switch paints no On/Off text: the state is conveyed by the track colour, the thumb
     // position and the AccessKit checked state below.
@@ -219,7 +232,11 @@ pub fn liquid_toggle(
     );
 
     let now = Instant::now();
-    let motion_id = resp.id.with("liquid_sw_motion");
+    let salt_base = match motion_salt {
+        Some(salt) => resp.id.with(salt),
+        None => resp.id,
+    };
+    let motion_id = salt_base.with("liquid_sw_motion");
     let (progress, running) = ui.ctx().data_mut(|d| {
         let mut m = d
             .get_temp::<SwitchMotion>(motion_id)
@@ -230,7 +247,7 @@ pub fn liquid_toggle(
     });
 
     let held = enabled && resp.is_pointer_button_down_on();
-    let squash_id = resp.id.with("liquid_sw_squash");
+    let squash_id = salt_base.with("liquid_sw_squash");
     let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.1);
     let squash_target = if held { 1.0 } else { 0.0 };
     let (squash, squash_busy) = ui.ctx().data_mut(|d| {
@@ -295,18 +312,54 @@ pub fn liquid_toggle(
             black(shadow_alpha),
         );
 
+        let thumb_fill = if *value {
+            toggle_thumb_fill(track_fill)
+        } else {
+            Color32::WHITE
+        };
+        let thumb_stroke = toggle_thumb_stroke(thumb_fill);
+
         if !enabled {
-            painter.rect_filled(thumb_rect, thumb_cr, Color32::from_rgb(200, 200, 200));
-        } else if held && is_glass {
+            let disabled_fill = if *value {
+                toggle_thumb_fill(accent)
+            } else {
+                Color32::from_rgb(200, 200, 200)
+            };
             painter.rect(
                 thumb_rect,
                 thumb_cr,
-                white(0.55),
-                Stroke::new(1.0, white(0.90)),
+                disabled_fill,
+                toggle_thumb_stroke(disabled_fill),
+                egui::StrokeKind::Inside,
+            );
+        } else if held && is_glass {
+            let glass_fill = Color32::from_rgba_unmultiplied(
+                thumb_fill.r(),
+                thumb_fill.g(),
+                thumb_fill.b(),
+                184,
+            );
+            let glass_rim = Color32::from_rgba_unmultiplied(
+                thumb_fill.r(),
+                thumb_fill.g(),
+                thumb_fill.b(),
+                240,
+            );
+            painter.rect(
+                thumb_rect,
+                thumb_cr,
+                glass_fill,
+                Stroke::new(1.0, glass_rim),
                 egui::StrokeKind::Inside,
             );
         } else {
-            painter.rect_filled(thumb_rect, thumb_cr, Color32::WHITE);
+            painter.rect(
+                thumb_rect,
+                thumb_cr,
+                thumb_fill,
+                thumb_stroke,
+                egui::StrokeKind::Inside,
+            );
         }
 
         if resp.has_focus() {
@@ -326,6 +379,30 @@ pub fn liquid_toggle(
         ui.ctx().request_repaint();
     }
     resp
+}
+
+/// Dark slate ink used for ON toggle knobs over light-accent tracks (e.g. `ObsidianGlass`).
+const TOGGLE_THUMB_DARK_INK: Color32 = Color32::from_rgb(15, 23, 42);
+
+/// Returns a WCAG-safe (`>= 3.0:1`) toggle thumb fill against an active `track_fill`.
+/// Prefers pure white when it clears `3.0:1` (standard blue/dark accents) and switches
+/// to dark slate ink on high-luminance accents such as `ObsidianGlass` (`#FFFFFF`).
+pub(crate) fn toggle_thumb_fill(track_fill: Color32) -> Color32 {
+    if crate::style::contrast_ratio(Color32::WHITE, track_fill) >= 3.0 {
+        Color32::WHITE
+    } else {
+        TOGGLE_THUMB_DARK_INK
+    }
+}
+
+/// Crisp `1.0 px` outline stroke pairing with [`toggle_thumb_fill`] so the knob edge
+/// remains distinct across all light and dark theme presets.
+pub(crate) fn toggle_thumb_stroke(thumb_fill: Color32) -> Stroke {
+    if crate::style::relative_luminance(thumb_fill) > 0.5 {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 72))
+    } else {
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 96))
+    }
 }
 
 /// AccessKit label for a toggle: `"<label>: <state>"`, or just the state when unlabeled.
@@ -471,7 +548,7 @@ pub fn liquid_slider<T: LiquidSliderValue>(
     let max_v = range.end().to_f64().max(min_v + f64::EPSILON);
 
     ui.horizontal(|ui| {
-        let track_box_w = (ui.available_width() - 48.0).clamp(110.0, SL_W);
+        let track_box_w = (ui.available_width() - 56.0).clamp(110.0, SL_W);
         let (rect, mut resp) =
             ui.allocate_exact_size(Vec2::new(track_box_w, SL_BOX_H), Sense::click_and_drag());
 
@@ -619,14 +696,20 @@ pub fn liquid_slider<T: LiquidSliderValue>(
         ui.add_space(6.0);
         let readout = value.format_readout(suffix);
         ui.allocate_ui_with_layout(
-            Vec2::new(40.0, SL_BOX_H),
+            Vec2::new(48.0, SL_BOX_H),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
+                let readout_color = if enabled {
+                    ui.visuals().strong_text_color()
+                } else {
+                    ui.visuals().weak_text_color()
+                };
                 ui.add(
                     egui::Label::new(
                         RichText::new(readout)
-                            .font(FontId::proportional(TEXT_BODY))
-                            .color(ui.visuals().weak_text_color()),
+                            .font(FontId::monospace(TEXT_BODY))
+                            .strong()
+                            .color(readout_color),
                     )
                     .selectable(false),
                 );
@@ -927,7 +1010,7 @@ pub fn settings_item_row(
                     ui.add_space(4.0);
                 }
                 let avail = ui.available_width();
-                let reserve = (avail * 0.50).clamp(168.0, 260.0);
+                let reserve = (avail * 0.50).clamp(168.0, 270.0);
                 let max_text_w = (avail - reserve).max(110.0).min(avail);
                 ui.vertical(|ui| {
                     ui.set_max_width(max_text_w);
@@ -1235,5 +1318,62 @@ mod tests {
         assert!(!nav_is_strip(680.0));
         assert!(nav_is_strip(679.0));
         assert!(!nav_is_strip(0.0));
+    }
+
+    #[test]
+    fn toggle_thumb_clears_wcag_3_to_1_across_all_23_presets() {
+        use crate::theme::CrystalGlassPreset;
+
+        let to_c32 = |srgb: [f32; 3]| -> Color32 {
+            Color32::from_rgb(
+                (srgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (srgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (srgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        };
+
+        assert_eq!(CrystalGlassPreset::ALL.len(), 23);
+        for preset in CrystalGlassPreset::ALL {
+            let meta = preset.metadata();
+            let track_fill = to_c32(meta.accent_srgb);
+            let thumb = toggle_thumb_fill(track_fill);
+            let ratio = crate::style::contrast_ratio(thumb, track_fill);
+            assert!(
+                ratio >= 3.0,
+                "preset {:?} ({}) thumb {:?} vs track {:?} contrast {ratio:.2}:1 < 3.0:1",
+                preset,
+                meta.accent_hex,
+                thumb,
+                track_fill
+            );
+            let stroke = toggle_thumb_stroke(thumb);
+            assert!((stroke.width - 1.0).abs() < f32::EPSILON);
+        }
+
+        // Pure white accent (e.g. ObsidianGlass / custom light accent) and bright built-in
+        // presets must select dark slate ink rather than white-on-white.
+        let white_thumb = toggle_thumb_fill(Color32::WHITE);
+        assert_eq!(white_thumb, TOGGLE_THUMB_DARK_INK);
+        assert!(crate::style::contrast_ratio(white_thumb, Color32::WHITE) >= 15.0);
+
+        for light_preset in [
+            CrystalGlassPreset::Neon,
+            CrystalGlassPreset::Techno,
+            CrystalGlassPreset::Futuristic,
+            CrystalGlassPreset::Nord,
+            CrystalGlassPreset::KdeBreezeDark,
+        ] {
+            let track = to_c32(light_preset.metadata().accent_srgb);
+            assert_eq!(
+                toggle_thumb_fill(track),
+                TOGGLE_THUMB_DARK_INK,
+                "{light_preset:?} should select dark ink thumb"
+            );
+        }
+
+        // Standard blue accents keep the crisp white thumb while clearing >= 3.0:1.
+        let blue_track = to_c32(CrystalGlassPreset::NexusDefault.metadata().accent_srgb);
+        assert_eq!(toggle_thumb_fill(blue_track), Color32::WHITE);
+        assert!(crate::style::contrast_ratio(Color32::WHITE, blue_track) >= 3.0);
     }
 }

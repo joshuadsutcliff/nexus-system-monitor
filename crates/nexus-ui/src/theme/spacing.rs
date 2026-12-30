@@ -27,9 +27,9 @@ pub const TEXT_TITLE: f32 = 18.0;
 /// Card and section headings.
 pub const TEXT_SECTION: f32 = 15.0;
 /// All normal text and table cells.
-pub const TEXT_BODY: f32 = 13.0;
+pub const TEXT_BODY: f32 = 14.0;
 /// Axis labels, hints, secondary values.
-pub const TEXT_CAPTION: f32 = 11.0;
+pub const TEXT_CAPTION: f32 = 12.0;
 /// The four allowed text sizes, largest first.
 pub const TEXT_SIZES: [f32; 4] = [TEXT_TITLE, TEXT_SECTION, TEXT_BODY, TEXT_CAPTION];
 
@@ -99,11 +99,11 @@ impl Density {
         }
     }
 
-    /// Table row height: 28 px Comfortable, 22 px Compact.
+    /// Table row height: 28 px Comfortable, 24 px Compact (matching `MIN_TARGET = 24.0`).
     pub fn row_height(self) -> f32 {
         match self {
             Self::Comfortable => ROW_HEIGHT,
-            Self::Compact => 22.0,
+            Self::Compact => 24.0,
         }
     }
 
@@ -200,7 +200,11 @@ mod tests {
     fn tokens_match_adopted_values() {
         assert_eq!(SPACE_MD, 12.0);
         assert_eq!(SPACE_LG, 16.0);
-        assert_eq!(TEXT_SIZES, [18.0, 15.0, 13.0, 11.0]);
+        assert_eq!(TEXT_SIZES, [18.0, 15.0, 14.0, 12.0]);
+        const {
+            assert!(TEXT_BODY >= 14.0);
+            assert!(TEXT_CAPTION >= 12.0);
+        }
         assert!(TEXT_SIZES.iter().all(|s| s.fract() == 0.0));
     }
 
@@ -227,7 +231,8 @@ mod tests {
         let k = Density::Compact;
         assert_eq!((c.card_padding(), k.card_padding()), (12.0, 8.0));
         assert_eq!((c.card_gap(), k.card_gap()), (8.0, 6.0));
-        assert_eq!((c.row_height(), k.row_height()), (28.0, 22.0));
+        assert_eq!((c.row_height(), k.row_height()), (28.0, 24.0));
+        assert!(k.row_height() >= 24.0);
         assert_eq!(
             (
                 c.page_margin(PageMargin::Large),

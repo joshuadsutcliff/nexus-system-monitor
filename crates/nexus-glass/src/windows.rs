@@ -2,9 +2,9 @@ use crate::{BackdropFrame, GlassBackendKind, GlassConfig, GlassMaterialHint};
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0,
@@ -27,13 +27,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, IsIconic, IsWindow, SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY,
 };
 use windows::core::Interface;
-use windows_sys::Win32::Foundation::HWND as SYS_HWND;
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND as SYS_HWND};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmExtendFrameIntoClientArea,
     DwmSetWindowAttribute,
 };
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::Controls::MARGINS;
 
 const WDA_NONE: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0000);
@@ -816,6 +817,55 @@ fn capture_loop(shared: Arc<Mutex<CaptureShared>>, stop: Arc<AtomicBool>) {
     }
 }
 
+const REDUCED_TRANSPARENCY_CACHE_TTL: Duration = Duration::from_secs(1);
+
+static REDUCED_TRANSPARENCY_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+
+fn encode_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn query_enable_transparency_registry() -> Option<u32> {
+    let subkey = encode_wide_nul(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value_name = encode_wide_nul("EnableTransparency");
+    let mut data: u32 = 0;
+    let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `subkey` and `value_name` are NUL-terminated UTF-16 buffers, `data` is a
+    // stack-allocated `u32` whose byte size is passed in `data_len`, and `RegGetValueW`
+    // queries `HKEY_CURRENT_USER` without opening a handle that needs closing.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut data).cast(),
+            &raw mut data_len,
+        )
+    };
+    if status == ERROR_SUCCESS && data_len as usize == std::mem::size_of::<u32>() {
+        Some(data)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn os_prefers_reduced_transparency() -> bool {
-    false
+    let now = Instant::now();
+    let cache = REDUCED_TRANSPARENCY_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, cached)) = *guard
+            && now.saturating_duration_since(checked_at) < REDUCED_TRANSPARENCY_CACHE_TTL
+        {
+            return cached;
+        }
+    }
+    // `EnableTransparency == 0` indicates Windows Transparency Effects are disabled.
+    // Fail open to `false` if the registry value is absent or unreadable.
+    let reduced = matches!(query_enable_transparency_registry(), Some(0));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((now, reduced));
+    reduced
 }

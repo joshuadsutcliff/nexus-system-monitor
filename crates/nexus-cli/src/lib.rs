@@ -280,8 +280,8 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
         format: OutputFormat,
     },
-    /// Scans Wi-Fi RF spectrum and local LAN subnet devices (alias: `radar`)
-    #[command(visible_alias = "radar")]
+    /// Scans Wi-Fi RF spectrum and local LAN subnet devices (aliases: `radar`, `network-radar`)
+    #[command(visible_aliases = ["radar", "network-radar"])]
     Wireless {
         #[arg(long, default_value_t = false)]
         wifi_only: bool,
@@ -374,13 +374,14 @@ pub enum Commands {
         #[arg(long, default_value_t = 6)]
         max_depth: usize,
     },
-    /// Audits every metric state, provenance source, quality tier, coherence repairs, WGSL shaders, and bundled skins (alias: `doctor`)
-    #[command(visible_alias = "doctor")]
+    /// Audits every metric state, provenance source, quality tier, coherence repairs, WGSL shaders, and bundled skins (aliases: `doctor`, `data-accuracy`)
+    #[command(visible_aliases = ["doctor", "data-accuracy"])]
     Honesty {
         #[arg(long, default_value_t = 250)]
         interval_ms: u64,
     },
-    /// Records, verifies, or inspects portable .nexustrace flight recorder captures
+    /// Records, verifies, or inspects portable .nexustrace activity recorder captures (alias: `activity-recorder`)
+    #[command(visible_alias = "activity-recorder")]
     Trace {
         #[command(subcommand)]
         cmd: TraceSubcommand,
@@ -2230,6 +2231,10 @@ mod tests {
         assert!(Cli::try_parse_from(["nexus", "netstat"]).is_ok());
         assert!(Cli::try_parse_from(["nexus", "wireless", "--wifi-only"]).is_ok());
         assert!(Cli::try_parse_from(["nexus", "radar", "--lan-only"]).is_ok());
+        assert!(Cli::try_parse_from(["nexus", "network-radar", "--lan-only"]).is_ok());
+        assert!(Cli::try_parse_from(["nexus", "honesty"]).is_ok());
+        assert!(Cli::try_parse_from(["nexus", "doctor"]).is_ok());
+        assert!(Cli::try_parse_from(["nexus", "data-accuracy"]).is_ok());
         assert!(Cli::try_parse_from(["nexus", "health", "--format", "json"]).is_ok());
         assert!(Cli::try_parse_from(["nexus", "alerts", "list"]).is_ok());
         assert!(Cli::try_parse_from(["nexus", "rules", "status"]).is_ok());
@@ -2243,7 +2248,14 @@ mod tests {
         assert!(Cli::try_parse_from(["nexus", "disk", "snapshots", "list"]).is_ok());
         assert!(Cli::try_parse_from(["nexus", "disk", "duplicates", "."]).is_ok());
         assert!(Cli::try_parse_from(["nexus", "trace", "record", "--seconds", "1"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["nexus", "activity-recorder", "record", "--seconds", "1"]).is_ok()
+        );
         assert!(Cli::try_parse_from(["nexus", "trace", "verify", "test.nexustrace"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["nexus", "activity-recorder", "verify", "test.nexustrace"])
+                .is_ok()
+        );
         assert!(Cli::try_parse_from(["nexus", "trace", "inspect", "test.nexustrace"]).is_ok());
         assert!(
             Cli::try_parse_from([

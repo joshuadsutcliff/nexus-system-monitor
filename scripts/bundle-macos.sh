@@ -23,7 +23,7 @@ cp "${REPO_ROOT}/target/release/nexus" "${MACOS_DIR}/nexus"
 chmod +x "${MACOS_DIR}/nexus-monitor" "${MACOS_DIR}/nexus"
 
 cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/Michroma-Regular.ttf" "${RESOURCES_DIR}/Michroma-Regular.ttf"
-cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/LED Dot-Matrix.ttf" "${RESOURCES_DIR}/LED Dot-Matrix.ttf"
+cp "${REPO_ROOT}/crates/nexus-ui/assets/fonts/Silkscreen-Regular.ttf" "${RESOURCES_DIR}/Silkscreen-Regular.ttf"
 cp -R "${REPO_ROOT}/crates/nexus-ui/assets/skins/"* "${SKINS_DIR}/"
 
 if [[ -f "${ICON_SRC}" ]]; then
